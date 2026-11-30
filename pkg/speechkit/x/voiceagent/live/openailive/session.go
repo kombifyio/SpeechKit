@@ -244,7 +244,14 @@ func (p *Provider) Receive(ctx context.Context) (*live.LiveMessage, error) {
 		var settle <-chan time.Time
 		var timer *time.Timer
 		if p.outputOpen {
-			timer = time.NewTimer(turnSettleDelay)
+			// Audio streams continuously, so only the transcript's own
+			// quiet deadline counts; other reads must not restart it.
+			wait := time.Until(p.outputQuietAt)
+			if wait <= 0 {
+				p.outputOpen = false
+				return normalize(&live.LiveMessage{EventType: live.LiveEventTurnEnd, Done: true}, "synthetic.turn_end"), nil
+			}
+			timer = time.NewTimer(wait)
 			settle = timer.C
 		}
 		var read wsRead
@@ -327,6 +334,7 @@ func (p *Provider) parseEvent(data []byte) (*live.LiveMessage, error) {
 		}
 		p.noteOutputSpan(ev.StartMs, ev.EndMs)
 		p.outputOpen = true
+		p.outputQuietAt = time.Now().Add(turnSettleDelay)
 		return normalize(&live.LiveMessage{EventType: live.LiveEventOutputText, OutputTranscript: ev.Delta}, ev.Type), nil
 	case "response.event":
 		return p.parseResponseEvent(ev.DelegationID, ev.Event)

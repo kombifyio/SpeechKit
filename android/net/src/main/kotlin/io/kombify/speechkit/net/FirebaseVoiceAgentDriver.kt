@@ -48,6 +48,7 @@ class FirebaseVoiceAgentDriver(
     private var job: Job? = null
     @Volatile private var session: LiveSession? = null
     private var holding = false
+    @Volatile private var generating = false
     private var input = ""
     private var output = ""
 
@@ -88,6 +89,12 @@ class FirebaseVoiceAgentDriver(
                     .setOutputAudioTranscription(AudioTranscriptionConfig())
                     // Gemini's own end-of-speech detection decides when a turn is over: the hands-free
                     // Voice Agent never sends an explicit end, and speaking over an answer interrupts it.
+                    // A sensitive end detector with a short silence answers like a dialog, not after a pause.
+                    .setRealtimeInputConfig(RealtimeInputConfig.builder()
+                        .setAutomaticActivityDetection(ActivityDetectionConfig.builder()
+                            .setEndSensitivity(ActivityDetectionConfig.Sensitivity.HIGH)
+                            .setSilenceDurationMs(END_OF_SPEECH_SILENCE_MS).build())
+                        .setActivityHandling(RealtimeInputConfig.ActivityHandling.INTERRUPT).build())
                     .build()
                 val ai = FirebaseAiServices.get(context, FirebaseAiProject(profile.applicationId, profile.projectId, profile.apiKey, true, profile.debugAppCheck))
                 val live = ai.liveModel(profile.liveModel, config).connect()
@@ -98,6 +105,7 @@ class FirebaseVoiceAgentDriver(
                 live.receive().collect { message ->
                     if (message is LiveServerContent) {
                         if (message.interrupted) {
+                            generating = false
                             output = ""
                             queue.offer(VoiceAgentEvent.Interrupted)
                             queue.offer(VoiceAgentEvent.State(VoiceAgentStates.LISTENING))
@@ -112,10 +120,13 @@ class FirebaseVoiceAgentDriver(
                         }
                         message.content?.parts?.filterIsInstance<InlineDataPart>()?.forEach { part ->
                             require(part.mimeType.startsWith("audio/pcm", ignoreCase = true)) { "Unsupported Firebase audio format" }
+                            generating = true
                             queue.offer(VoiceAgentEvent.State(VoiceAgentStates.SPEAKING))
                             if (!queue.offer(VoiceAgentEvent.Audio(part.inlineData))) throw IllegalStateException("Voice stream capacity exceeded")
                         }
                         if (message.turnComplete) {
+                            generating = false
+                            queue.settle()
                             if (input.isNotEmpty()) queue.offer(VoiceAgentEvent.Transcript(true, input, true))
                             if (output.isNotEmpty()) queue.offer(VoiceAgentEvent.Transcript(false, output, true))
                             input = ""; output = ""
@@ -191,7 +202,9 @@ class FirebaseVoiceAgentDriver(
     override suspend fun respondToTool(id: String, name: String, response: Map<String, Any?>) { throw UnsupportedOperationException("Tools are unavailable for Firebase Live") }
     override suspend fun advanceStep(reason: String?) { throw UnsupportedOperationException("Sequences are unavailable for Firebase Live") }
     // Speaking over the answer interrupts it on the server; locally the queued speech is dropped at once.
-    override suspend fun cancelReply() { requireCurrent(); queue.interrupt() }
+    // Only a reply still being generated waits for the server's acknowledgement: a finished one gets
+    // none, and muting until then would silence every later answer.
+    override suspend fun cancelReply() { requireCurrent(); if (generating) queue.interrupt() else queue.offer(VoiceAgentEvent.Interrupted) }
     override suspend fun stop() {
         withContext(NonCancellable) { job?.cancelAndJoin(); job = null; listener?.close(); listener = null; scope.cancel() }
         queue.finish(VoiceAgentEndReasons.CLIENT)
@@ -201,7 +214,9 @@ class FirebaseVoiceAgentDriver(
     private companion object {
         /** 100 ms of 16 kHz PCM16 silence. */
         const val SILENCE_FRAME_BYTES = 3_200
-        const val END_OF_TURN_SILENCE_FRAMES = 12
+        /** Trailing silence after a released push-to-talk turn; longer than [END_OF_SPEECH_SILENCE_MS]. */
+        const val END_OF_TURN_SILENCE_FRAMES = 6
+        const val END_OF_SPEECH_SILENCE_MS = 400
     }
 }
 

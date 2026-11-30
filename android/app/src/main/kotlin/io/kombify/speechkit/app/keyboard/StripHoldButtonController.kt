@@ -1,6 +1,5 @@
 package io.kombify.speechkit.app.keyboard
 
-import android.animation.ValueAnimator
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.ColorFilter
@@ -12,10 +11,10 @@ import android.graphics.Typeface
 import android.graphics.drawable.Drawable
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
 import android.view.View
-import android.view.animation.LinearInterpolator
 import kotlin.math.roundToInt
 
 /**
@@ -28,6 +27,7 @@ import kotlin.math.roundToInt
 internal object StripHoldButtonController {
 
     private const val HOLD_DURATION_MS = 650L
+    private const val TAP_GRACE_MS = 150L
     private const val FLASH_MS = 160L
 
     data class HoldTarget(
@@ -63,7 +63,7 @@ internal object StripHoldButtonController {
         view.isLongClickable = false
 
         val mainHandler = Handler(Looper.getMainLooper())
-        var animator: ValueAnimator? = null
+        var frameTick: Runnable? = null
         var holdRunnable: Runnable? = null
         var active = false
         var triggered = false
@@ -83,8 +83,8 @@ internal object StripHoldButtonController {
         }
 
         fun resetIndicator() {
-            animator?.cancel()
-            animator = null
+            frameTick?.let { view.removeCallbacks(it) }
+            frameTick = null
             holdRunnable?.let { mainHandler.removeCallbacks(it) }
             holdRunnable = null
             flashClear?.let { mainHandler.removeCallbacks(it) }
@@ -116,42 +116,37 @@ internal object StripHoldButtonController {
                     triggered = false
                     v.isPressed = true
                     val target = targetProvider()
-                    updateIndicatorBounds()
-                    // Ask the animator itself, not the global setting: the process keeps the scale it
-                    // started with, so after a settings change a zero-scale animator would finish at
-                    // once and turn every tap into a hold.
-                    val reducedMotion = !ValueAnimator.areAnimatorsEnabled()
-
-                    if (reducedMotion) {
-                        indicator.update(progress = 1f, visible = true, label = target.label, isCloud = target.isCloud, completed = false)
-                        val fire = Runnable {
-                            if (active) completeHold(v, target)
-                        }
-                        holdRunnable = fire
-                        mainHandler.postDelayed(fire, HOLD_DURATION_MS)
-                    } else {
-                        indicator.update(progress = 0.04f, visible = true, label = target.label, isCloud = target.isCloud, completed = false)
-                        animator = ValueAnimator.ofFloat(0.04f, 1f).apply {
-                            duration = HOLD_DURATION_MS
-                            interpolator = LinearInterpolator()
-                            addUpdateListener { anim ->
-                                if (!active) return@addUpdateListener
-                                val value = anim.animatedValue as Float
+                    // Arm on wall-clock time only. A ValueAnimator follows the animator duration
+                    // scale (developer 0.5x, "remove animations", battery saver), so letting it
+                    // complete the hold turned ordinary taps into holds and showed the armed bar at
+                    // once. The bar is drawn per frame from real elapsed time and stays hidden for
+                    // a short grace, so a quick tap shows nothing and runs the default action.
+                    val downAt = SystemClock.uptimeMillis()
+                    val fire = Runnable {
+                        if (active) completeHold(v, target)
+                    }
+                    holdRunnable = fire
+                    mainHandler.postDelayed(fire, HOLD_DURATION_MS)
+                    val tick = object : Runnable {
+                        override fun run() {
+                            if (!active || triggered) return
+                            val elapsed = SystemClock.uptimeMillis() - downAt
+                            if (elapsed >= TAP_GRACE_MS) {
                                 updateIndicatorBounds()
+                                val shown = (elapsed - TAP_GRACE_MS).toFloat() / (HOLD_DURATION_MS - TAP_GRACE_MS)
                                 indicator.update(
-                                    progress = value,
+                                    progress = shown.coerceIn(0.04f, 1f),
                                     visible = true,
                                     label = target.label,
                                     isCloud = target.isCloud,
                                     completed = false,
                                 )
-                                if (value >= 1f && !triggered) {
-                                    completeHold(v, target)
-                                }
                             }
-                            start()
+                            if (elapsed < HOLD_DURATION_MS) view.postOnAnimation(this)
                         }
                     }
+                    frameTick = tick
+                    view.postOnAnimation(tick)
                     true
                 }
 

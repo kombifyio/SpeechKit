@@ -121,6 +121,14 @@ Experimental integrations use a separate module. Voice agents now recognize
 their adapter names when resolving supported options. Command-line and MCP
 behavior is unchanged.
 
+## 0.82.6 (2026-11-30)
+
+### Bug Fixes
+
+* **speechkit-android:** tap runs the action, dictation inserts each round once, Voice Agent answers without waiting
+* **speechkit-voice:** Gemini Extended Thinking speaks the delegated answer before the turn ends
+* **speechkit-voice:** GPT-Live turn ends on a quiet transcript, Gemini Extended Thinking speaks the answer
+
 ## 0.82.5 (2026-11-30)
 
 ### Features

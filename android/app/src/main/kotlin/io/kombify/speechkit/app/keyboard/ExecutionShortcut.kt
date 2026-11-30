@@ -1,8 +1,6 @@
 package io.kombify.speechkit.app.keyboard
 
 import androidx.compose.animation.AnimatedContent
-import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
@@ -23,10 +21,13 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.CornerRadius
@@ -53,6 +54,9 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 
+private const val HOLD_MS = 650L
+private const val HOLD_GRACE_MS = 150L
+
 /** A per-invocation alternative; pointer cancellation never dispatches an action. */
 @Composable
 internal fun ExecutionShortcut(
@@ -71,11 +75,19 @@ internal fun ExecutionShortcut(
 ) {
     val haptic = LocalHapticFeedback.current
     var pressed by remember { mutableStateOf(false) }
-    val progress by animateFloatAsState(
-        targetValue = if (pressed) 1f else 0f,
-        animationSpec = tween(durationMillis = if (pressed) 650 else 120, easing = androidx.compose.animation.core.LinearEasing),
-        label = "shortcut hold",
-    )
+    // Hold progress on frame time, not an animation spec: animations follow the system animator
+    // duration scale and snapped to "armed" on touch-down when it is 0. A short grace keeps a
+    // quick tap free of any hold visual; the ring fills exactly when the 650 ms timeout arms.
+    var progress by remember { mutableFloatStateOf(0f) }
+    LaunchedEffect(pressed) {
+        progress = 0f
+        if (!pressed) return@LaunchedEffect
+        val start = withFrameNanos { it }
+        while (progress < 1f) {
+            val elapsedMs = (withFrameNanos { it } - start) / 1_000_000L
+            progress = ((elapsedMs - HOLD_GRACE_MS).toFloat() / (HOLD_MS - HOLD_GRACE_MS)).coerceIn(0f, 1f)
+        }
+    }
     androidx.compose.runtime.LaunchedEffect(pressed, progress) {
         onHoldProgress?.invoke(if (pressed) progress else null)
     }
@@ -106,7 +118,7 @@ internal fun ExecutionShortcut(
                 var holding = false
                 var completed = false
                 try {
-                    val early = withTimeoutOrNull(650) { true to waitForUpOrCancellation() }
+                    val early = withTimeoutOrNull(HOLD_MS) { true to waitForUpOrCancellation() }
                     if (early != null) {
                         early.second?.let { it.consume(); onClick() }
                     } else {
@@ -168,7 +180,7 @@ internal fun ExecutionShortcut(
                     )
                 }
             }
-            if (pressed && onHoldProgress == null) {
+            if (pressed && progress > 0f && onHoldProgress == null) {
                 AnimatedContent(
                     targetState = progress >= 0.98f,
                     modifier = Modifier.align(Alignment.TopEnd).padding(

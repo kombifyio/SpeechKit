@@ -109,6 +109,7 @@ internal class GeminiLiveSession(private val profile: ConnectionProfile.Byok, co
     private val openedSocket = AtomicReference<WebSocket?>()
     private val lock = Any()
     private var holding = false
+    @Volatile private var generating = false
     private var input = ""
     private var output = ""
     private val socket: WebSocket
@@ -126,7 +127,10 @@ internal class GeminiLiveSession(private val profile: ConnectionProfile.Byok, co
                         .put("speechConfig", JSONObject().put("voiceConfig", JSONObject().put("prebuiltVoiceConfig", JSONObject().put("voiceName", profile.voice)))))
                     .put("inputAudioTranscription", JSONObject()).put("outputAudioTranscription", JSONObject())
                     // Gemini detects the end of speech itself (hands-free Voice Agent); speaking interrupts an answer.
-                    .put("realtimeInputConfig", JSONObject().put("activityHandling", "START_OF_ACTIVITY_INTERRUPTS"))
+                    // A sensitive end detector with a short silence answers like a dialog, not after a pause.
+                    .put("realtimeInputConfig", JSONObject().put("activityHandling", "START_OF_ACTIVITY_INTERRUPTS")
+                        .put("automaticActivityDetection", JSONObject().put("endOfSpeechSensitivity", "END_SENSITIVITY_HIGH")
+                            .put("silenceDurationMs", END_OF_SPEECH_SILENCE_MS)))
                 if (!webSocket.send(JSONObject().put("setup", setup).toString())) fail("gemini_send_failed", VoiceErrorClass.OUTAGE)
             }
             override fun onMessage(webSocket: WebSocket, text: String) {
@@ -163,7 +167,7 @@ internal class GeminiLiveSession(private val profile: ConnectionProfile.Byok, co
                     if (content.optString("finishReason") in setOf("SAFETY", "BLOCKLIST", "PROHIBITED_CONTENT", "SPII")) {
                         fail("gemini_safety", VoiceErrorClass.RIGHT); webSocket.cancel(); return
                     }
-                    if (content.optBoolean("interrupted")) { output = ""; emit(VoiceAgentEvent.Interrupted) }
+                    if (content.optBoolean("interrupted")) { generating = false; output = ""; emit(VoiceAgentEvent.Interrupted) }
                     fun transcript(key: String, isInput: Boolean) {
                         val fragment = content.optJSONObject(key)?.optString("text")?.takeIf { it.isNotEmpty() } ?: return
                         val accumulated = accumulateVoiceAgentTranscript(if (isInput) input else output, fragment).takeLast(16 * 1024)
@@ -176,10 +180,12 @@ internal class GeminiLiveSession(private val profile: ConnectionProfile.Byok, co
                         val inline = parts.optJSONObject(i)?.optJSONObject("inlineData") ?: continue
                         if (!inline.optString("mimeType").startsWith("audio/pcm")) continue
                         val pcm = Base64.decode(inline.getString("data"), Base64.DEFAULT)
+                        generating = true
                         emit(VoiceAgentEvent.State(VoiceAgentStates.SPEAKING))
                         emit(VoiceAgentEvent.Audio(pcm))
                     }
                     if (content.optBoolean("turnComplete")) {
+                        generating = false; queue.settle()
                         if (input.isNotEmpty()) emit(VoiceAgentEvent.Transcript(true, input, true))
                         if (output.isNotEmpty()) emit(VoiceAgentEvent.Transcript(false, output, true))
                         input = ""; output = ""; emit(VoiceAgentEvent.State(VoiceAgentStates.LISTENING))
@@ -210,7 +216,7 @@ internal class GeminiLiveSession(private val profile: ConnectionProfile.Byok, co
             NetworkUseGuard.create({ safeClient.newWebSocket(Request.Builder().url(url).build(), listener) }, { it.cancel() })
         }
     }
-    private companion object { const val MAX_MESSAGE_BYTES = 256 * 1024 }
+    private companion object { const val MAX_MESSAGE_BYTES = 256 * 1024; const val END_OF_SPEECH_SILENCE_MS = 400 }
 
     private fun emit(event: VoiceAgentEvent) { if (!queue.offer(event)) fail("gemini_overflow", VoiceErrorClass.OUTAGE) }
     private fun fail(code: String, errorClass: VoiceErrorClass) {
@@ -246,8 +252,9 @@ internal class GeminiLiveSession(private val profile: ConnectionProfile.Byok, co
         send(JSONObject().put("toolResponse", JSONObject().put("functionResponses", org.json.JSONArray().put(JSONObject().put("id", id).put("name", name).put("response", JSONObject(response))))))
     }
     override suspend fun cancelReply() {
+        // A finished reply gets no server acknowledgement; muting until one would silence later answers.
         synchronized(lock) {
-            queue.interrupt()
+            if (generating) queue.interrupt() else queue.offer(VoiceAgentEvent.Interrupted)
         }
     }
     override suspend fun advanceStep(reason: String?) { throw UnsupportedOperationException("Sequences are unavailable for direct Gemini") }

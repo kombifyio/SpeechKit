@@ -582,10 +582,11 @@ class VoicePanelController(
                     if (before == editorDraftText) {
                         val common = commonPrefixLength(editorDraftText, desired)
                         val deleteCount = editorDraftText.length - common
+                        val append = desired.substring(common)
+                        if (deleteCount > 0 || append.isNotEmpty()) dropHostComposingRegion(ic)
                         if (deleteCount > 0) {
                             ic.deleteSurroundingText(deleteCount, 0)
                         }
-                        val append = desired.substring(common)
                         if (append.isNotEmpty()) {
                             ic.commitText(append, 1)
                         }
@@ -598,6 +599,7 @@ class VoicePanelController(
                     if (!isFinal) return
                 }
                 if (desired.isNotEmpty()) {
+                    dropHostComposingRegion(ic)
                     ic.commitText(desired, 1)
                 }
                 editorDraftText = if (isFinal) "" else desired
@@ -605,6 +607,19 @@ class VoicePanelController(
                 ic.endBatchEdit()
             }
         }
+    }
+
+    /**
+     * HeliBoard treats our raw commits as external cursor moves and, shortly after, re-marks the
+     * word at the cursor as composing ("resume suggestions" on the word touched by the cursor).
+     * `commitText` replaces a composing region, so the next draft/final would overwrite that word
+     * of the previous draft or previous round; the editor then diverges from [editorDraftText],
+     * verification fails and the following draft/final is committed whole next to the stale text,
+     * which duplicates phrases across rounds. Called only right before an edit that moves the
+     * cursor, so HeliBoard's onUpdateSelection resets its own composing word as well.
+     */
+    private fun dropHostComposingRegion(ic: InputConnection) {
+        ic.finishComposingText()
     }
 
     private fun clearEditorDraft(ic: InputConnection) {

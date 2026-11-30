@@ -203,7 +203,14 @@ func (p *registeredNativeProvider) answerDelegation(call ToolCall) {
 			code = "agent_turn_failed"
 		default:
 			p.openSpeech()
-			_ = responder.SendToolResponse(ToolResponseFrame{ID: call.ID, Name: call.Name, Response: map[string]any{"result": answer}})
+			frame := ToolResponseFrame{ID: call.ID, Name: call.Name, Response: map[string]any{"result": answer}}
+			if p.provider == "gemini" {
+				// A background (non-blocking) call on the extended-thinking
+				// model needs a schedule, or the answer is never spoken;
+				// blocking calls ignore it.
+				frame.Scheduling = string(live.ToolResponseSchedulingWhenIdle)
+			}
+			_ = responder.SendToolResponse(frame)
 			return
 		}
 	}

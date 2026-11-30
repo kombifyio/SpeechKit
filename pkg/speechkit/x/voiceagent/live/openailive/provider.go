@@ -153,6 +153,9 @@ type Provider struct {
 	// outputOpen marks an assistant transcript that no turn end has closed
 	// yet. Only the Receive goroutine touches it.
 	outputOpen bool
+	// outputQuietAt is when the open transcript counts as finished; only
+	// output transcript deltas move it, not the continuous audio stream.
+	outputQuietAt time.Time
 }
 
 // New returns a GPT-Live provider for OpenAI.

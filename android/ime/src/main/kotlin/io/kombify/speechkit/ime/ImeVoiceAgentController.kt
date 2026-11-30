@@ -72,6 +72,10 @@ class ImeVoiceAgentController(
     private var ready = false
     private var holdRequested = false
     private var activeGreetingText: String? = null
+    // A hands-free conversation (autoListen) reopens the microphone once an answer has finished
+    // playing; otherwise the panel reads Listening while nothing is captured.
+    private var handsFree = false
+    private var answered = false
 
     // The permission answer comes back asynchronously through a trampoline
     // activity, so the provider the user picked before the dialog appeared has
@@ -104,6 +108,18 @@ class ImeVoiceAgentController(
         if (audible == value) return
         audible = value
         publish()
+        // The track still drains its buffer after the last write; the microphone (no echo
+        // canceller on this source) opens once the loudspeaker has gone quiet.
+        if (!value) scope.launch { kotlinx.coroutines.delay(HANDS_FREE_REOPEN_MS); resumeHandsFree() }
+    }
+
+    private fun resumeHandsFree() {
+        val live = controller ?: return
+        if (!handsFree || !answered || !ready || audible || live.capturesOwnAudio ||
+            captureJob?.isActive == true || greetingJob?.isActive == true ||
+            sessionState.phase != VoiceAgentUiState.Phase.Listening) return
+        answered = false
+        beginTurn()
     }
 
     /** One host consumer; playback runs in the queue's cancelable per-frame lifetime. */
@@ -281,6 +297,8 @@ class ImeVoiceAgentController(
     fun stop() {
         policyListener?.close(); policyListener = null
         ready = false
+        handsFree = false
+        answered = false
         holdRequested = false
         activeGreetingText = null
         _holding.value = false
@@ -350,6 +368,8 @@ class ImeVoiceAgentController(
         val live = controllerFactory()
         controller = live
         ready = false
+        handsFree = autoListen
+        answered = false
         val collecting = scope.launch(start = CoroutineStart.LAZY) {
             runCatching {
                 val events = live.start(
@@ -411,6 +431,7 @@ class ImeVoiceAgentController(
                         publish(next)
                     }
                     if (next.phase == VoiceAgentUiState.Phase.Processing || next.phase == VoiceAgentUiState.Phase.Speaking) {
+                        answered = true
                         holdRequested = false
                         _holding.value = false
                         captureJob?.cancel()
@@ -439,6 +460,7 @@ class ImeVoiceAgentController(
                         is VoiceAgentEvent.Failure -> if (event.fatal) stop()
                         else -> Unit
                     }
+                    if (controller === live && next.phase == VoiceAgentUiState.Phase.Listening) resumeHandsFree()
                 }
             }.onFailure { error ->
                 // Ending a conversation cancels this job, and a cancellation is
@@ -519,6 +541,7 @@ class ImeVoiceAgentController(
             }
 
         private const val AUDIBLE_TAIL_MS = 350L
+        private const val HANDS_FREE_REOPEN_MS = 250L
 
         /** Speech-calibrated PCM16 RMS; ambient floor stays zero. */
         private fun pcmLevel(pcm: ByteArray): Float {

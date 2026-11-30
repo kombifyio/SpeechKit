@@ -65,6 +65,9 @@ internal class VoiceAgentEventQueue {
         offer(VoiceAgentEvent.Interrupted).also { if (it) awaitingInterruption = true }
     }
 
+    /** The server finished its turn: nothing more of the cut reply can arrive, so the next one plays. */
+    fun settle() = synchronized(lock) { awaitingInterruption = false }
+
     fun finish(reason: String, failure: VoiceAgentEvent.Failure? = null) = synchronized(lock) {
         if (!ended) {
             ended = true
