@@ -121,6 +121,12 @@ Experimental integrations use a separate module. Voice agents now recognize
 their adapter names when resolving supported options. Command-line and MCP
 behavior is unchanged.
 
+## 0.82.3 (2026-11-30)
+
+### Bug Fixes
+
+* **speechkit:** GPT-Live delegation prompt delegates every caller turn so the speech gate no longer swallows self-answers
+
 ## 0.82.2 (2026-11-30)
 
 ### Features
