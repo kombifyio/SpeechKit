@@ -344,7 +344,8 @@ func composeDeepgramPrompt(cfg live.LiveConfig) string {
 // returns "" so the field is omitted.
 func deepgramAgentLanguage(locale string) string {
 	locale = strings.ToLower(strings.TrimSpace(locale))
-	if locale == "" || locale == "auto" {
+	// "multi" is the automatic multilingual selection, not a language Deepgram accepts.
+	if locale == "" || locale == "auto" || locale == "multi" {
 		return ""
 	}
 	if idx := strings.IndexAny(locale, "-_"); idx > 0 {

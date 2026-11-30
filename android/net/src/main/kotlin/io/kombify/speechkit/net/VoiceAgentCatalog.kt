@@ -29,7 +29,26 @@ data class VoiceAgentProfile(
             CAPABILITY_REALTIME_AUDIO in capabilities &&
             !provider.isNullOrBlank()
 
+    /**
+     * Whether the profile is a cloud pipeline (Hugging Face, OpenRouter) that the
+     * server's cascaded pipeline serves. The pipeline reasons in the person's own
+     * mode, so the profile's provider alias only selects it.
+     */
+    val isCloudPipelineEndpoint: Boolean
+        get() = providerKind == PROVIDER_KIND_CLOUD &&
+            transport == TRANSPORT_PIPELINE &&
+            adapterKind == ADAPTER_VOICE_PIPELINE &&
+            inferenceAllowed &&
+            !provider.isNullOrBlank()
+
+    /** Profiles a server can open for a Voice Agent session: native realtime or cloud pipeline. */
+    val isSelectableEndpoint: Boolean
+        get() = isNativeRealtimeEndpoint || isCloudPipelineEndpoint
+
     companion object {
+        const val PROVIDER_KIND_CLOUD = "cloud_provider"
+        const val TRANSPORT_PIPELINE = "pipeline"
+        const val ADAPTER_VOICE_PIPELINE = "voice_pipeline"
         const val PROVIDER_KIND_DIRECT = "direct_provider"
         const val TRANSPORT_WEBSOCKET = "websocket"
         const val CAPABILITY_REALTIME_AUDIO = "realtime_audio"
@@ -93,7 +112,7 @@ object VoiceAgentCatalog {
     }
 
     /**
-     * Filters a server's catalog to native realtime profiles that the same
+     * Filters a server's catalog to native realtime and cloud pipeline profiles that the same
      * server currently reports ready. Catalog membership alone is metadata,
      * not evidence that an endpoint is configured or usable.
      */
@@ -105,6 +124,6 @@ object VoiceAgentCatalog {
             .filter { it.mode == "voice_agent" && it.ready }
             .map { it.profileId }
             .toSet()
-        return profiles.filter { it.isNativeRealtimeEndpoint && it.id in readyIds }
+        return profiles.filter { it.isSelectableEndpoint && it.id in readyIds }
     }
 }

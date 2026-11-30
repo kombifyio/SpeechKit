@@ -132,6 +132,13 @@ func (h *Handler) profileReadinessSummary(profile framework.ProviderProfile) fra
 	modeEnabled := h.modeEnabled(profile.Mode)
 	providerEnabled := h.providerEnabled(profile)
 	credentialsReady := h.credentialsReady(profile)
+	if hostedVoicePipelineProfile(profile) {
+		// A cloud pipeline profile (Hugging Face, OpenRouter) is served by the
+		// server's cascaded pipeline, which reasons in the person's own mode and
+		// never holds a vendor key of its own, so neither the vendor switch nor
+		// a vendor credential decides readiness.
+		providerEnabled, credentialsReady = true, true
+	}
 	runtimeReady := h.runtimeReady(profile)
 	capabilityReady := framework.ValidateProfileForMode(profile, profile.Mode) == nil
 	configured := providerEnabled && credentialsReady
@@ -152,6 +159,13 @@ func (h *Handler) profileReadinessSummary(profile framework.ProviderProfile) fra
 		Ready:            configured && runtimeReady && capabilityReady,
 		Missing:          missing(modeEnabled, providerEnabled, credentialsReady, runtimeReady),
 	}
+}
+
+// hostedVoicePipelineProfile reports a Voice Agent profile that the cascaded
+// pipeline serves on every deployment, whatever vendor the profile names.
+func hostedVoicePipelineProfile(profile framework.ProviderProfile) bool {
+	return framework.NormalizeMode(profile.Mode) == framework.ModeVoiceAgent &&
+		profile.ProviderKind == framework.ProviderKindCloudProvider && profile.AdapterKind == "voice_pipeline"
 }
 
 func (h *Handler) modeEnabled(mode framework.Mode) bool {

@@ -66,7 +66,14 @@ func buildGeminiLiveConnectConfigForModel(cfg live.LiveConfig, model string) *ge
 		enable := true
 		connectCfg.EnableAffectiveDialog = &enable
 	}
-	// Gemini 3.8 Live reasons on its own and rejects a thinking config.
+	// Gemini 3.8 Live reasons on its own and rejects a thinking config. The
+	// Extended Thinking variant is the opposite: it refuses a setup that does
+	// not name a thinking level (close 1007 "Thinking level must be specified
+	// for this model"), so it always carries one.
+	if isGeminiLiveExtendedThinkingModel(model) && !policies.Thinking.Enabled {
+		policies.Thinking.Enabled = true
+		policies.Thinking.ThinkingLevel = live.ThinkingLevelLow
+	}
 	if policies.Thinking.Enabled && geminiLiveAcceptsThinkingConfig(model) {
 		connectCfg.ThinkingConfig = &genai.ThinkingConfig{
 			IncludeThoughts: policies.Thinking.IncludeThoughts,
@@ -99,6 +106,9 @@ func buildGeminiLiveConnectConfigForModel(cfg live.LiveConfig, model string) *ge
 		}
 	}
 
+	if isGeminiLiveTranslateModel(model) {
+		applyGeminiLiveTranslateSetup(connectCfg, cfg)
+	}
 	return connectCfg
 }
 
@@ -313,9 +323,10 @@ func isGeminiLiveExtendedThinkingModel(model string) bool {
 }
 
 // geminiLiveAcceptsThinkingConfig reports whether a setup for model may
-// carry a thinking config; the Gemini 3.8 Live family rejects one.
+// carry a thinking config; gemini-3.8-live rejects one, while its
+// extended-thinking variant requires one.
 func geminiLiveAcceptsThinkingConfig(model string) bool {
-	return !isGemini38LiveModel(model)
+	return !isGemini38LiveModel(model) || isGeminiLiveExtendedThinkingModel(model)
 }
 
 func mapThinkingLevel(level live.ThinkingLevel) genai.ThinkingLevel {
@@ -415,4 +426,39 @@ func mapTurnCoverage(mode live.TurnCoverage) genai.TurnCoverage {
 	default:
 		return genai.TurnCoverageTurnIncludesOnlyActivity
 	}
+}
+
+// isGeminiLiveTranslateModel matches the Live translation models. They are a
+// speech-to-speech translator, not a dialogue model: they take audio only,
+// reject tools and thinking, and stay silent unless the setup names the
+// target language.
+func isGeminiLiveTranslateModel(model string) bool {
+	return strings.Contains(strings.ToLower(model), "live-translate")
+}
+
+// geminiTranslateTargetLanguage derives the BCP-47 target code from the
+// session locale; "multi", wildcards and empty fall back to English.
+func geminiTranslateTargetLanguage(locale string) string {
+	locale = strings.TrimSpace(locale)
+	switch strings.ToLower(locale) {
+	case "", "multi", "*", "auto":
+		return "en"
+	}
+	return locale
+}
+
+// applyGeminiLiveTranslateSetup narrows a dialogue setup to what the
+// translation model accepts.
+func applyGeminiLiveTranslateSetup(connectCfg *genai.LiveConnectConfig, cfg live.LiveConfig) {
+	target := geminiTranslateTargetLanguage(cfg.Locale)
+	connectCfg.TranslationConfig = &genai.TranslationConfig{TargetLanguageCode: target}
+	connectCfg.SystemInstruction = &genai.Content{
+		Parts: []*genai.Part{genai.NewPartFromText("Translate everything the user says into the language with BCP-47 code " + target + ". Output only the translation.")},
+	}
+	connectCfg.Tools = nil
+	connectCfg.ThinkingConfig = nil
+	connectCfg.EnableAffectiveDialog = nil
+	connectCfg.ContextWindowCompression = nil
+	connectCfg.RealtimeInputConfig = nil
+	connectCfg.SessionResumption = nil
 }

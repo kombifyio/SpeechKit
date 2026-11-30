@@ -53,7 +53,7 @@ object HybridRuntime {
         check(!cloud || (BuildConfig.FIREBASE_CLOUD_ENABLED && !StoredServerProfile.cloudSelected(context))) { "Firebase cloud is not available for this profile" }
         return cachedHybridAi(context, FirebaseProject(
             BuildConfig.FIREBASE_APPLICATION_ID, BuildConfig.FIREBASE_PROJECT_ID,
-            BuildConfig.FIREBASE_API_KEY, BuildConfig.FIREBASE_CLOUD_MODEL.ifBlank { "gemini-3.8-flash" }, cloud,
+            BuildConfig.FIREBASE_API_KEY, BuildConfig.FIREBASE_CLOUD_MODEL.ifBlank { "gemini-3.5-flash-lite" }, cloud,
             if (BuildConfig.DEBUG) AppCheckMode.DEBUG else AppCheckMode.PLAY_INTEGRITY,
         ))
     }

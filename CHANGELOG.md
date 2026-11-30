@@ -121,6 +121,20 @@ Experimental integrations use a separate module. Voice agents now recognize
 their adapter names when resolving supported options. Command-line and MCP
 behavior is unchanged.
 
+## 0.82.2 (2026-11-30)
+
+### Features
+
+* **speechkit:** voiceagentprobe sends start-model and transcription mode and accepts Foundry ids on the server transport
+
+### Bug Fixes
+
+* **speechkit-android:** fast Firebase text model default and read the stored text model again
+* **speechkit:** Deepgram Voice Agent no longer sends agent.language multi
+* **speechkit:** Gemini Live extended-thinking and Live Translate setups
+* **speechkit:** renew voice sessions before session_expires_at
+* **speechkit:** serve Hugging Face and OpenRouter pipeline profiles and Gemini Live to app users
+
 ## 0.82.1 (2026-11-30)
 
 ### Features

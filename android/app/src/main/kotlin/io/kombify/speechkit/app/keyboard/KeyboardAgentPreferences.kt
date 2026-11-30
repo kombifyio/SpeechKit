@@ -59,7 +59,7 @@ object KeyboardAgentPreferences {
         model: String = profile.modelId.orEmpty(),
         connection: ConnectionProfile,
     ): Boolean {
-        require(profile.mode == "voice_agent" && profile.isNativeRealtimeEndpoint) { "Profile is not a native realtime Voice Agent endpoint" }
+        require(profile.mode == "voice_agent" && profile.isSelectableEndpoint) { "Profile is not a selectable Voice Agent endpoint" }
         require(profile.id.isNotBlank()) { "Voice Agent profile has no catalog id" }
         val selectedModel = model.trim()
         require(selectedModel.isNotEmpty()) { "Voice Agent profile has no model to select" }

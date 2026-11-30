@@ -370,7 +370,10 @@ class StoredConnectionSelection(context: Context) {
                 applicationId = prefs.getString(FIREBASE_APP, "").orEmpty(),
                 projectId = prefs.getString(FIREBASE_PROJECT, "").orEmpty(),
                 apiKey = prefs.getString(FIREBASE_CLIENT_KEY, "").orEmpty(),
-                // A text model saved as the previous default follows the current default; a model the person chose stays.
+                // A text model saved by the short-lived 3.8-flash default (slow or unavailable on Firebase,
+                // measured 2026-11-30) follows the current default; a model the person chose stays.
+                cloudModel = prefs.getString(FIREBASE_TEXT_MODEL, null)
+                    .takeUnless { it.isNullOrBlank() || it == "gemini-3.8-flash" } ?: "gemini-3.5-flash-lite",
                 liveModel = prefs.getString(FIREBASE_LIVE_MODEL, "gemini-3.8-live").orEmpty(),
                 voice = prefs.getString(FIREBASE_VOICE, "Kore").orEmpty(),
                 debugAppCheck = prefs.getBoolean(FIREBASE_DEBUG, false),

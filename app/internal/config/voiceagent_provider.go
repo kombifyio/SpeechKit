@@ -36,7 +36,7 @@ func NormalizeVoiceAgentProviderName(provider string) string {
 		return "foundry-gpt-live"
 	case "xai", "x-ai", "grok", "grok-voice", "xai-grok-voice", "realtime.xai.grok-voice":
 		return "xai"
-	case "cascaded", "local-cascaded", "pipeline", "pipeline-fallback", "voice-agent-cascaded", "voice-agent-cascaded-pipeline":
+	case "cascaded", "local-cascaded", "pipeline", "pipeline-fallback", "voice-agent-cascaded", "voice-agent-cascaded-pipeline", "huggingface", "hf", "openrouter", "ollama", "realtime.builtin.pipeline", "realtime.hf.qwen38-27b", "realtime.openrouter.gemini-3.5-flash-pipeline", "realtime.ollama.gemma4-e4b-pipeline":
 		return "cascaded"
 	case "kombify-agent", "kombify-cloud", "registered-agent":
 		return "kombify-agent"

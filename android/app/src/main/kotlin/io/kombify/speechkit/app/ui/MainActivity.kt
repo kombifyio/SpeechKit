@@ -1609,7 +1609,7 @@ private fun ServerConnectionCard(
                             applicationId = BuildConfig.FIREBASE_APPLICATION_ID,
                             projectId = BuildConfig.FIREBASE_PROJECT_ID,
                             apiKey = BuildConfig.FIREBASE_API_KEY,
-                            cloudModel = BuildConfig.FIREBASE_CLOUD_MODEL.ifBlank { "gemini-3.8-flash" },
+                            cloudModel = BuildConfig.FIREBASE_CLOUD_MODEL.ifBlank { "gemini-3.5-flash-lite" },
                             liveModel = model, voice = voice.trim().ifBlank { "Kore" }, debugAppCheck = BuildConfig.DEBUG,
                         )
                         val chosenProfile = selectedProfile
