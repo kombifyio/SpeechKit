@@ -180,7 +180,11 @@ type LiveConfigFrame struct {
 	ServerToolRunner func(context.Context, ToolCall) (response map[string]any, handled bool) `json:"-"`
 	// Mode is the session's renewable platform-mode binding; ModeBinding and its siblings are the
 	// mint snapshot. Read the current pair through ModeNow.
-	Mode         *wssession.ModeAuthority `json:"-"`
+	Mode *wssession.ModeAuthority `json:"-"`
+	// Agent is the session's renewable registered-agent delegation; CapabilityLease, OboSubjectToken,
+	// CredentialExpiresAt and AgentInstanceAuth are the snapshot taken when the conversation started. Read the
+	// current delegation through agentDelegation, so a Gateway renewal reaches every later turn.
+	Agent        *wssession.AgentAuthority `json:"-"`
 	Conversation *a2a.ConversationSession
 }
 

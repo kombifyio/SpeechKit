@@ -1567,6 +1567,10 @@ paths:
                 properties:
                   session_id: { type: string }
                   budget_expires_at: { type: string, format: date-time }
+                  session_expires_at:
+                    type: string
+                    format: date-time
+                    description: Registered-agent session only. The effective deadline after this renewal, the earlier of the budget and the renewed delegation.
         '401': { $ref: '#/components/responses/Unauthenticated' }
         '403':
           description: No edge-verified grant, a replayed grant, or the renewing identity does not own the session.
@@ -3730,6 +3734,15 @@ components:
             Current Voice budget deadline, present when a budget was reserved.
             This is distinct from the WebSocket ticket expiry. A hosted session
             may request a new budget before this deadline via the renewal endpoint.
+        session_expires_at:
+          type: string
+          format: date-time
+          description: |
+            Registered-agent session with a signed chat only (absent when the
+            edge did not sign the chat; that session ends at its mint deadline).
+            The effective session deadline, the earlier of the budget and the
+            delegated authorization. A client
+            renews before this deadline; the renewal re-issues the delegation.
         livekit:
           $ref: '#/components/schemas/LiveKitJoinInfo'
 

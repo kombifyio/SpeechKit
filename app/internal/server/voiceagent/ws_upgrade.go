@@ -110,7 +110,12 @@ func (h *Handler) upgradeWS(w http.ResponseWriter, r *http.Request, sessionID st
 		},
 		//nolint:contextcheck // OnUsage has no context parameter and runs after the request context is done
 		OnUsage: func(usage VoiceUsage) {
-			h.reportVoiceUsage(session.DelegatedCredential, usage)
+			credential := session.DelegatedCredential
+			if session.AgentAuthority != nil {
+				// A renewed delegation replaces the mint credential for every later report.
+				credential = session.AgentAuthority.Current().Credential
+			}
+			h.reportVoiceUsage(credential, usage)
 		},
 		SetVoiceBudgetRenewer: func(renew func(wssession.VoiceBudget) error) {
 			h.manager.SetVoiceBudgetRenewer(sessionID, renew)

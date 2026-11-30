@@ -121,6 +121,16 @@ Experimental integrations use a separate module. Voice agents now recognize
 their adapter names when resolving supported options. Command-line and MCP
 behavior is unchanged.
 
+## 0.82.5 (2026-11-30)
+
+### Features
+
+* **speechkit:** renew a registered voice session's delegation with its budget
+
+### Bug Fixes
+
+* **speechkit-voice:** GPT-Live and OpenAI turns end, xAI and Realtime replies no longer repeat
+
 ## 0.82.4 (2026-11-30)
 
 ### Features

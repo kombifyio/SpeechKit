@@ -89,6 +89,13 @@ type Provider struct {
 	// channel keeps configuration deterministic.
 	sessionReady   chan struct{}
 	sessionReadyMu sync.Mutex
+
+	// transcriptStreamed and textStreamed record that the current response
+	// already sent its transcript or text as deltas, so the matching *.done
+	// event, which repeats the whole text, only marks the end. Only the
+	// Receive goroutine touches them.
+	transcriptStreamed bool
+	textStreamed       bool
 }
 
 // New returns a fresh OpenAI Realtime provider.

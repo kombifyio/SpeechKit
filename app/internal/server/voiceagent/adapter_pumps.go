@@ -407,7 +407,7 @@ func (a *Adapter) forwardProviderOutput(ctx context.Context, msg *LiveMessage, s
 			a.routeByTranscript(ctx, msg.InputTranscript)
 		}
 	}
-	if msg.OutputTranscript != "" {
+	if msg.OutputTranscript != "" || msg.OutputTranscriptDone {
 		fields := a.eventFrameFields(msg, EventOutputText)
 		fields.ExpectsReply = expectsReply
 		a.sendJSON(ctx, TranscriptFrame{

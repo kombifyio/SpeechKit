@@ -27,14 +27,17 @@ import (
 // ── HTTP endpoints ──────────────────────────────────────────────────────────
 
 type createSessionResponse struct {
-	SessionID       string           `json:"session_id"`
-	AISessionID     string           `json:"ai_session_id,omitempty"`
-	WSURL           string           `json:"ws_url"`
-	WSSubprotocol   string           `json:"ws_subprotocol,omitempty"`
-	Ticket          string           `json:"ticket"`
-	ExpiresAt       string           `json:"expires_at"`
-	BudgetExpiresAt string           `json:"budget_expires_at,omitempty"`
-	LiveKit         *LiveKitJoinInfo `json:"livekit,omitempty"`
+	SessionID       string `json:"session_id"`
+	AISessionID     string `json:"ai_session_id,omitempty"`
+	WSURL           string `json:"ws_url"`
+	WSSubprotocol   string `json:"ws_subprotocol,omitempty"`
+	Ticket          string `json:"ticket"`
+	ExpiresAt       string `json:"expires_at"`
+	BudgetExpiresAt string `json:"budget_expires_at,omitempty"`
+	// SessionExpiresAt is a registered-agent session's effective deadline: the earlier of its budget and its
+	// delegation. A client renews before it, not only before budget_expires_at.
+	SessionExpiresAt string           `json:"session_expires_at,omitempty"`
+	LiveKit          *LiveKitJoinInfo `json:"livekit,omitempty"`
 }
 
 type createSessionRequest struct {
@@ -264,9 +267,19 @@ func (h *Handler) createSession(w http.ResponseWriter, r *http.Request) {
 		directEndpoint.Messages = append([]responses.Message(nil), directEndpoint.Messages...)
 		binding.DirectEndpoint = &directEndpoint
 	}
-	if binding.TargetAgentID != "" && (input.Provider != "kombify-agent" || input.TargetAgentID != binding.TargetAgentID) {
+	if binding.TargetAgentID != "" && (input.Provider != "kombify-agent" || input.TargetAgentID != binding.TargetAgentID || (binding.AISessionID != "" && input.AISessionID != binding.AISessionID)) {
 		httpx.WriteError(w, http.StatusForbidden, "voice_agent_binding_mismatch", "registered agent request does not match the edge-authorized target")
 		return
+	}
+	// A registered session holds a renewable delegation: renewals swap it for the same agent, route and chat.
+	var agentDelegation wssession.AgentDelegation
+	if binding.TargetAgentID != "" && !h.anonymous {
+		delegation, delegationErr := newAgentDelegation(binding.Lease, middleware.EdgeOboSubjectTokenFromContext(r.Context()), binding.CredentialExpiresAt, binding.InstanceAuth)
+		if delegationErr != nil || delegation.ExpiresAt <= time.Now().Unix() {
+			httpx.WriteError(w, http.StatusForbidden, "voice_agent_binding_invalid", "The voice session's agent delegation is not valid. Start a new session.")
+			return
+		}
+		agentDelegation = delegation
 	}
 	budget := wssession.VoiceBudget(middleware.VoiceBudgetFromContext(r.Context()))
 	if h.requireVoiceBudget && (id.Source != "edge_hmac" || budget.ReservationID == "") {
@@ -305,6 +318,21 @@ func (h *Handler) createSession(w http.ResponseWriter, r *http.Request) {
 		// defaults when the start frame omits provider or persona_id.
 		session.VoicePrefs = wssession.VoicePrefs(middleware.VoicePrefsFromContext(r.Context()))
 		session.VoiceAgentBinding = wssession.VoiceAgentBinding(binding)
+		// Only a delegation signed for its chat is renewable; one without (an edge that does not sign the chat yet)
+		// keeps its mint delegation and deadline exactly as before.
+		if binding.TargetAgentID != "" && binding.AISessionID != "" && !h.anonymous {
+			// Set before the client sees the session id, so no renewal or socket can race it.
+			authority, agentErr := wssession.NewAgentAuthority(binding.TargetAgentID, binding.Endpoint, binding.AISessionID, agentDelegation)
+			if agentErr != nil {
+				h.manager.Remove(session.ID)
+				httpx.WriteError(w, http.StatusForbidden, "voice_agent_binding_invalid", "The voice session's agent delegation is not valid. Start a new session.")
+				return
+			}
+			if !h.manager.AttachAgentAuthority(session.ID, authority) {
+				httpx.WriteError(w, http.StatusServiceUnavailable, "server_restarting", "The voice service is restarting. Try again in a moment.")
+				return
+			}
+		}
 		if binding.ModeBinding != "" && !h.anonymous {
 			// The renewable platform-mode binding of this session: renewals keep its nonce and only move it forward.
 			if authority, modeErr := wssession.NewModeAuthority(binding.ModeBinding, binding.ModeSignature, binding.ModeEndpoint, binding.ModeExpiresAt); modeErr != nil {
@@ -367,27 +395,43 @@ func (h *Handler) createSession(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusCreated)
 	_ = json.NewEncoder(w).Encode(createSessionResponse{
-		SessionID:       session.ID,
-		AISessionID:     session.AISessionID,
-		WSURL:           wsURL,
-		WSSubprotocol:   wsSubprotocol,
-		Ticket:          ticket,
-		ExpiresAt:       expires,
-		BudgetExpiresAt: budgetExpiresAt,
-		LiveKit:         liveKit,
+		SessionID:        session.ID,
+		AISessionID:      session.AISessionID,
+		WSURL:            wsURL,
+		WSSubprotocol:    wsSubprotocol,
+		Ticket:           ticket,
+		ExpiresAt:        expires,
+		BudgetExpiresAt:  budgetExpiresAt,
+		SessionExpiresAt: sessionDeadline(h.manager.AgentAuthorityOf(session.ID), budget.ExpiresAt),
+		LiveKit:          liveKit,
 	})
 }
 
 type renewSessionResponse struct {
-	SessionID       string `json:"session_id"`
-	BudgetExpiresAt string `json:"budget_expires_at"`
+	SessionID        string `json:"session_id"`
+	BudgetExpiresAt  string `json:"budget_expires_at"`
+	SessionExpiresAt string `json:"session_expires_at,omitempty"`
 }
 
-// renewSession adopts a Gateway-reserved Voice budget for a live session.
-// The middleware already verified the edge identity and the budget HMAC over
-// that identity's subject and org; the manager requires the same owner. A
-// verified reservation this session does not adopt is settled at zero so
-// Cloud never keeps an orphan hold.
+// sessionDeadline is the effective deadline of a registered-agent session (the earlier of its budget and its
+// current delegation) in RFC 3339, or empty for a session without a delegation.
+func sessionDeadline(agent *wssession.AgentAuthority, budgetExpiresAt int64) string {
+	if agent == nil {
+		return ""
+	}
+	deadline := agent.Current().ExpiresAt
+	if budgetExpiresAt > 0 && budgetExpiresAt < deadline {
+		deadline = budgetExpiresAt
+	}
+	return time.Unix(deadline, 0).UTC().Format(time.RFC3339)
+}
+
+// renewSession adopts a Gateway-reserved Voice budget for a live session, with
+// the session's renewed platform-mode binding and, for a registered agent, its
+// re-issued delegation. The middleware already verified the edge identity and
+// the budget, mode and agent HMACs over that identity's subject and org; the
+// manager requires the same owner. A verified reservation this session does not
+// adopt is settled at zero so Cloud never keeps an orphan hold.
 func (h *Handler) renewSession(w http.ResponseWriter, r *http.Request, sessionID string) {
 	if session, err := h.manager.Get(sessionID); err == nil && session.AnonymousGuide {
 		httpx.WriteError(w, http.StatusForbidden, "voice_budget_not_renewable", "Public voice sessions cannot be extended.")
@@ -399,34 +443,72 @@ func (h *Handler) renewSession(w http.ResponseWriter, r *http.Request, sessionID
 		httpx.WriteError(w, http.StatusForbidden, "voice_budget_required", "Reserve Voice quota through the edge before renewing a voice session.")
 		return
 	}
+	binding := middleware.VoiceAgentBindingFromContext(r.Context())
+	refuse := func() {
+		//nolint:contextcheck // Settlement must outlive the request; the reporter uses a bounded service context.
+		h.reportVoiceUsage("", VoiceUsage{SessionID: "renewal-" + budget.ReservationID, ReservationID: budget.ReservationID,
+			ReceiptToken: budget.ReceiptToken,
+			OwnerUserID:  id.UserID, OwnerOrgID: id.OrgID})
+		httpx.WriteError(w, http.StatusConflict, "voice_budget_not_renewable", "This voice session cannot be extended; start a new session.")
+	}
 	// A session reasoning in its owner's default mode renews its Gateway-signed binding with its budget:
 	// the same session nonce and route, a later expiry. Without a valid renewed pair it is not renewable.
 	var renewMode func() error
 	if authority := h.manager.ModeAuthorityOf(sessionID); authority != nil {
-		binding := middleware.VoiceAgentBindingFromContext(r.Context())
 		if binding.ModeBinding == "" || binding.ModeReservationID != budget.ReservationID || authority.CheckRenewal(binding.ModeBinding, binding.ModeSignature, binding.ModeEndpoint, binding.ModeExpiresAt) != nil {
-			//nolint:contextcheck // Settlement must outlive the request; the reporter uses a bounded service context.
-			h.reportVoiceUsage("", VoiceUsage{SessionID: "renewal-" + budget.ReservationID, ReservationID: budget.ReservationID,
-				ReceiptToken: budget.ReceiptToken,
-				OwnerUserID:  id.UserID, OwnerOrgID: id.OrgID})
-			httpx.WriteError(w, http.StatusConflict, "voice_budget_not_renewable", "This voice session cannot be extended; start a new session.")
+			refuse()
 			return
 		}
 		renewMode = func() error {
 			return authority.Renew(binding.ModeBinding, binding.ModeSignature, binding.ModeEndpoint, binding.ModeExpiresAt)
 		}
 	}
+	// A registered-agent session renews its delegation with them: the Gateway re-issued it with the caller's fresh
+	// token (a new credential and lease, signed for the same agent, route and chat it took from its live session
+	// registry). Without a valid, later delegation for exactly that agent, route and chat the session is not
+	// renewable and keeps its current delegation and deadline; the owner is checked by the budget adoption below.
+	var renewAgent func() error
+	if agent := h.manager.AgentAuthorityOf(sessionID); agent != nil {
+		// One renewal of this session at a time, from its checks to its swap: a checked renewal still holds when it
+		// commits, and the expiry watch and a renewal never both win (AgentAuthority refuses an expired session).
+		unlock := agent.LockRenewal()
+		defer unlock()
+		next, delegationErr := newAgentDelegation(binding.Lease, middleware.EdgeOboSubjectTokenFromContext(r.Context()), binding.CredentialExpiresAt, binding.InstanceAuth)
+		if delegationErr != nil || binding.TargetAgentID == "" || binding.DirectEndpoint != nil || !binding.ConsentVerified || !binding.CloudProcessing ||
+			agent.CheckRenewal(binding.TargetAgentID, binding.Endpoint, binding.AISessionID, next) != nil {
+			refuse()
+			return
+		}
+		renewAgent = func() error {
+			return agent.Renew(binding.TargetAgentID, binding.Endpoint, binding.AISessionID, next)
+		}
+	} else if binding.TargetAgentID != "" {
+		// A delegation for a session that holds none is never adopted.
+		refuse()
+		return
+	}
 	err := h.manager.RenewVoiceBudget(sessionID, Identity{UserID: id.UserID, OrgID: id.OrgID}, budget)
-	if err == nil && renewMode != nil {
-		if modeErr := renewMode(); modeErr != nil {
-			err = wssession.ErrVoiceBudgetNotRenewable
+	if err == nil {
+		// The session adopted the renewed reservation and settles it itself; a swap that fails now (the session's
+		// authorization lapsed while the budget switched) answers 503, so the edge keeps the hold, never zero.
+		var modeErr, agentErr error
+		if renewMode != nil {
+			modeErr = renewMode()
+		}
+		if renewAgent != nil {
+			agentErr = renewAgent()
+		}
+		if modeErr != nil || agentErr != nil {
+			httpx.WriteError(w, http.StatusServiceUnavailable, "voice_renewal_incomplete", "This voice session could not be extended; start a new session.")
+			return
 		}
 	}
 	if err == nil {
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("Cache-Control", "no-store")
 		_ = json.NewEncoder(w).Encode(renewSessionResponse{SessionID: sessionID,
-			BudgetExpiresAt: time.Unix(budget.ExpiresAt, 0).UTC().Format(time.RFC3339)})
+			BudgetExpiresAt:  time.Unix(budget.ExpiresAt, 0).UTC().Format(time.RFC3339),
+			SessionExpiresAt: sessionDeadline(h.manager.AgentAuthorityOf(sessionID), budget.ExpiresAt)})
 		return
 	}
 	if !errors.Is(err, wssession.ErrVoiceBudgetUnavailable) {

@@ -116,6 +116,9 @@ func (p *Provider) parseEvent(data []byte) (*live.LiveMessage, bool, error) {
 			Delta string `json:"delta"`
 		}
 		_ = json.Unmarshal(data, &ev)
+		if ev.Delta != "" {
+			p.transcriptStreamed = true
+		}
 		return live.NormalizeMessageEvents(&live.LiveMessage{
 			EventType:        live.LiveEventOutputText,
 			OutputTranscript: ev.Delta,
@@ -125,9 +128,16 @@ func (p *Provider) parseEvent(data []byte) (*live.LiveMessage, bool, error) {
 			Transcript string `json:"transcript"`
 		}
 		_ = json.Unmarshal(data, &ev)
+		// The done event repeats the whole transcript; after streamed
+		// deltas it only ends the text, or the reply would appear twice.
+		transcript := ev.Transcript
+		if p.transcriptStreamed {
+			transcript = ""
+		}
+		p.transcriptStreamed = false
 		return live.NormalizeMessageEvents(&live.LiveMessage{
 			EventType:            live.LiveEventOutputText,
-			OutputTranscript:     ev.Transcript,
+			OutputTranscript:     transcript,
 			OutputTranscriptDone: true,
 		}, env.Type), false, nil
 	case "response.text.delta", "response.output_text.delta":
@@ -135,6 +145,9 @@ func (p *Provider) parseEvent(data []byte) (*live.LiveMessage, bool, error) {
 			Delta string `json:"delta"`
 		}
 		_ = json.Unmarshal(data, &ev)
+		if ev.Delta != "" {
+			p.textStreamed = true
+		}
 		return live.NormalizeMessageEvents(&live.LiveMessage{
 			EventType:        live.LiveEventOutputText,
 			Text:             ev.Delta,
@@ -145,10 +158,15 @@ func (p *Provider) parseEvent(data []byte) (*live.LiveMessage, bool, error) {
 			Text string `json:"text"`
 		}
 		_ = json.Unmarshal(data, &ev)
+		text := ev.Text
+		if p.textStreamed {
+			text = ""
+		}
+		p.textStreamed = false
 		return live.NormalizeMessageEvents(&live.LiveMessage{
 			EventType:            live.LiveEventOutputText,
-			Text:                 ev.Text,
-			OutputTranscript:     ev.Text,
+			Text:                 text,
+			OutputTranscript:     text,
 			OutputTranscriptDone: true,
 		}, env.Type), false, nil
 	case "response.function_call_arguments.done":
@@ -175,6 +193,7 @@ func (p *Provider) parseEvent(data []byte) (*live.LiveMessage, bool, error) {
 			}},
 		}, env.Type), false, nil
 	case "response.done":
+		p.transcriptStreamed, p.textStreamed = false, false
 		return live.NormalizeMessageEvents(&live.LiveMessage{EventType: live.LiveEventTurnEnd, Done: true}, env.Type), false, nil
 	case "error":
 		var ev struct {

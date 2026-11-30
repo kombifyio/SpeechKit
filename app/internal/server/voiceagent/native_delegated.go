@@ -91,6 +91,18 @@ func (p *registeredNativeProvider) delegateTurns(message *LiveMessage) bool {
 	if message.Interrupted {
 		// Barge-in starts a new caller turn: leftovers must not prefix it.
 		p.heard, p.heardDone, p.heardTaken = "", false, false
+		p.awaitAnswer = false
+	}
+	for _, call := range message.ToolCalls {
+		if call.Name == nativeDelegateTool || call.Name == openailive.ClientDelegationTool {
+			p.awaitAnswer = true
+		}
+	}
+	if message.Done && p.awaitAnswer {
+		// The vendor ended its turn before the agent's answer arrived; the
+		// turn ends once the answer has been spoken.
+		message.Done = false
+		consumed = true
 	}
 	if p.heardTaken && (len(message.Audio) > 0 || message.OutputTranscript != "") {
 		// The vendor answers the delegation: fragments heard since it took
@@ -149,7 +161,7 @@ func (p *registeredNativeProvider) gateSpeech(message *LiveMessage) {
 // openSpeech admits the vendor's response to a delegation result.
 func (p *registeredNativeProvider) openSpeech() {
 	p.heardMu.Lock()
-	p.speakOpen, p.speakSeen = true, false
+	p.speakOpen, p.speakSeen, p.awaitAnswer = true, false, false
 	p.heardMu.Unlock()
 }
 

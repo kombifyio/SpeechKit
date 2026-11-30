@@ -143,6 +143,16 @@ type Provider struct {
 
 	// foundry marks the Microsoft Foundry variant ([NewFoundry]).
 	foundry bool
+
+	// The socket reader runs on its own goroutine so Receive can end a turn
+	// on a quiet output transcript without a read deadline, which would
+	// close the websocket. readStop ends it when the session closes.
+	readOnce sync.Once
+	reads    chan wsRead
+	readStop chan struct{}
+	// outputOpen marks an assistant transcript that no turn end has closed
+	// yet. Only the Receive goroutine touches it.
+	outputOpen bool
 }
 
 // New returns a GPT-Live provider for OpenAI.

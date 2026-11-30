@@ -8,6 +8,8 @@ import (
 	"errors"
 	"strings"
 	"time"
+
+	"github.com/kombifyio/SpeechKit/app/internal/server/wssession"
 )
 
 type authorizationExpired struct{}
@@ -26,7 +28,7 @@ func voiceAuthorizationExpiry(cfg LiveConfigFrame) (time.Time, error) {
 		return time.Unix(expiresAt, 0), nil
 	}
 	if cfg.DirectEndpoint == nil {
-		return registeredAuthorizationExpiry(cfg.CapabilityLease, cfg.OboSubjectToken, cfg.CredentialExpiresAt)
+		return cfg.registeredExpiry()
 	}
 	if cfg.EndpointBinding == "" || cfg.EndpointSignature == "" || cfg.OboSubjectToken == "" || cfg.CredentialExpiresAt <= time.Now().Unix() {
 		return time.Time{}, errAuthorizationExpired
@@ -36,6 +38,53 @@ func voiceAuthorizationExpiry(cfg LiveConfigFrame) (time.Time, error) {
 		expiry = minTime(expiry, tokenExpiry)
 	}
 	return expiry, nil
+}
+
+// agentDelegation returns the registered-agent delegation a turn presents now: the renewable authority when the
+// session has one (every accepted Gateway renewal is visible at once), else the snapshot.
+func (cfg LiveConfigFrame) agentDelegation() wssession.AgentDelegation {
+	if cfg.Agent != nil {
+		return cfg.Agent.Current()
+	}
+	return wssession.AgentDelegation{Lease: cfg.CapabilityLease, Credential: cfg.OboSubjectToken, CredentialExpiresAt: cfg.CredentialExpiresAt, InstanceAuth: cfg.AgentInstanceAuth}
+}
+
+// withCurrentDelegation returns the frame with the current delegation in place of the snapshot, so a check that
+// signs with the lease and expiry (the native consent read) presents the renewed ones. Live consent stays as read.
+func (cfg LiveConfigFrame) withCurrentDelegation() LiveConfigFrame {
+	if cfg.Agent == nil {
+		return cfg
+	}
+	current := cfg.Agent.Current()
+	cfg.CapabilityLease, cfg.OboSubjectToken, cfg.CredentialExpiresAt, cfg.AgentInstanceAuth = current.Lease, current.Credential, current.CredentialExpiresAt, current.InstanceAuth
+	cfg.NativeConsent.ExpiresAt = current.CredentialExpiresAt
+	return cfg
+}
+
+// registeredExpiry is the deadline of the current registered-agent delegation.
+func (cfg LiveConfigFrame) registeredExpiry() (time.Time, error) {
+	return cfg.expiryOf(cfg.agentDelegation())
+}
+
+// expiryOf is the deadline of one delegation read through agentDelegation, so a caller that also presents
+// that delegation never pairs its credential with another generation's deadline.
+func (cfg LiveConfigFrame) expiryOf(delegation wssession.AgentDelegation) (time.Time, error) {
+	if cfg.Agent != nil {
+		if delegation.ExpiresAt <= 0 {
+			return time.Time{}, errAuthorizationExpired
+		}
+		return time.Unix(delegation.ExpiresAt, 0), nil
+	}
+	return registeredAuthorizationExpiry(delegation.Lease, delegation.Credential, delegation.CredentialExpiresAt)
+}
+
+// newAgentDelegation derives the effective deadline of a Gateway-issued delegation.
+func newAgentDelegation(lease, credential string, credentialExpiresAt int64, instanceAuth string) (wssession.AgentDelegation, error) {
+	expiresAt, err := registeredAuthorizationExpiry(lease, credential, credentialExpiresAt)
+	if err != nil {
+		return wssession.AgentDelegation{}, err
+	}
+	return wssession.AgentDelegation{Lease: lease, Credential: credential, CredentialExpiresAt: credentialExpiresAt, InstanceAuth: instanceAuth, ExpiresAt: expiresAt.Unix()}, nil
 }
 
 // These claims only shorten the lifetime of a binding already authenticated

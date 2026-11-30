@@ -20,6 +20,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/kombifyio/SpeechKit/app/internal/server/wssession"
 	"github.com/kombifyio/SpeechKit/pkg/speechkit/netsec"
 	publiccascaded "github.com/kombifyio/SpeechKit/pkg/speechkit/voiceagent/cascaded"
 	"github.com/kombifyio/SpeechKit/pkg/speechkit/x/voiceagent/a2a"
@@ -33,6 +34,7 @@ type RegisteredAgentProvider struct {
 	mu                sync.Mutex
 	inner             *CascadedProvider
 	expiresAt         time.Time
+	agent             *wssession.AgentAuthority
 	cancel            context.CancelFunc
 	conversationAgent *a2a.Agent
 }
@@ -42,10 +44,11 @@ func NewRegisteredAgentProvider(deps CascadedDeps, signingSecret func() string) 
 }
 
 func (p *RegisteredAgentProvider) Connect(ctx context.Context, cfg LiveConfigFrame) error {
-	if strings.TrimSpace(cfg.AgentTargetID) == "" || strings.TrimSpace(cfg.AgentEndpoint) == "" || strings.TrimSpace(cfg.CapabilityLease) == "" {
+	delegation := cfg.agentDelegation()
+	if strings.TrimSpace(cfg.AgentTargetID) == "" || strings.TrimSpace(cfg.AgentEndpoint) == "" || strings.TrimSpace(delegation.Lease) == "" {
 		return errors.New("voiceagent: registered agent binding is required")
 	}
-	if strings.TrimSpace(cfg.OboSubjectToken) == "" {
+	if strings.TrimSpace(delegation.Credential) == "" {
 		return errors.New("voiceagent: registered agent delegated subject token is required")
 	}
 	secret := ""
@@ -55,14 +58,23 @@ func (p *RegisteredAgentProvider) Connect(ctx context.Context, cfg LiveConfigFra
 	if secret == "" {
 		return errors.New("voiceagent: A2A delegation signer is unavailable")
 	}
-	expiresAt, err := registeredAuthorizationExpiry(cfg.CapabilityLease, cfg.OboSubjectToken, cfg.CredentialExpiresAt)
+	expiresAt, err := cfg.registeredExpiry()
 	if err != nil {
 		return err
 	}
 	if !time.Now().Before(expiresAt) {
 		return errAuthorizationExpired
 	}
-	ctx, cancel := context.WithDeadline(ctx, expiresAt)
+	var cancel context.CancelFunc
+	if cfg.Agent != nil {
+		// Follows the session's renewable delegation: a renewal the Gateway re-issued moves the end forward.
+		var cancelCause context.CancelCauseFunc
+		ctx, cancelCause = context.WithCancelCause(ctx)
+		stopWatch := cfg.Agent.WatchExpiry(func() { cancelCause(errAuthorizationExpired) })
+		cancel = func() { stopWatch(); cancelCause(context.Canceled) }
+	} else {
+		ctx, cancel = context.WithDeadline(ctx, expiresAt)
+	}
 	client := agentHTTPClient()
 	agent, err := a2a.New(a2a.Config{
 		Endpoint:      cfg.AgentEndpoint,
@@ -111,6 +123,7 @@ func (p *RegisteredAgentProvider) Connect(ctx context.Context, cfg LiveConfigFra
 	p.inner = inner
 	p.conversationAgent = agent
 	p.expiresAt = expiresAt
+	p.agent = cfg.Agent
 	p.cancel = cancel
 	p.mu.Unlock()
 	return nil
@@ -172,7 +185,9 @@ func gatewayPolicyWarmer(agentEndpoint string, agentClient *http.Client) func() 
 func registeredAgentHeaders(cfg LiveConfigFrame, secret string) a2a.HeaderProvider {
 	return func(_ context.Context, turn a2a.RequestContext) (http.Header, error) {
 		now := time.Now().Unix()
-		expiresAt, err := registeredAuthorizationExpiry(cfg.CapabilityLease, cfg.OboSubjectToken, cfg.CredentialExpiresAt)
+		// Each turn reads the current delegation, so a renewed credential and lease reach the next turn.
+		current := cfg.agentDelegation()
+		expiresAt, err := cfg.expiryOf(current)
 		if err != nil {
 			return nil, err
 		}
@@ -185,7 +200,7 @@ func registeredAgentHeaders(cfg LiveConfigFrame, secret string) a2a.HeaderProvid
 		}
 		binding := sha256.Sum256([]byte("POST\n" + parsed.Path + "\n" + string(turn.RequestBody)))
 		runID := fmt.Sprintf("speechkit-%d", time.Now().UnixNano())
-		capabilities, err := leaseCapabilities(cfg.CapabilityLease)
+		capabilities, err := leaseCapabilities(current.Lease)
 		if err != nil {
 			return nil, err
 		}
@@ -208,8 +223,8 @@ func registeredAgentHeaders(cfg LiveConfigFrame, secret string) a2a.HeaderProvid
 		mac := hmac.New(sha256.New, []byte(secret))
 		_, _ = mac.Write([]byte("v1\nprimary\n" + timestamp + "\n" + encoded))
 		headers := http.Header{
-			"Authorization":                      {"Bearer " + cfg.OboSubjectToken},
-			"X-Kombify-Capability-Lease":         {cfg.CapabilityLease},
+			"Authorization":                      {"Bearer " + current.Credential},
+			"X-Kombify-Capability-Lease":         {current.Lease},
 			"X-Kombify-A2a-Delegation-Context":   {encoded},
 			"X-Kombify-A2a-Delegation-Key-Id":    {"primary"},
 			"X-Kombify-A2a-Delegation-Timestamp": {timestamp},
@@ -219,9 +234,9 @@ func registeredAgentHeaders(cfg LiveConfigFrame, secret string) a2a.HeaderProvid
 			"X-Kombify-Run-Id":                   {runID},
 			"X-Kombify-Agent-Id":                 {"speechkit-server"},
 		}
-		if cfg.AgentInstanceAuth != "" {
-			headers.Set("X-Kombify-Instance-Auth", cfg.AgentInstanceAuth)
-			headers.Set("X-Kombify-Instance-Ai-Token", cfg.OboSubjectToken)
+		if current.InstanceAuth != "" {
+			headers.Set("X-Kombify-Instance-Auth", current.InstanceAuth)
+			headers.Set("X-Kombify-Instance-Ai-Token", current.Credential)
 		}
 		return headers, nil
 	}
@@ -595,7 +610,11 @@ func (p *RegisteredAgentProvider) current() (*CascadedProvider, error) {
 	if p.inner == nil {
 		return nil, errors.New("voiceagent: registered agent provider is not connected")
 	}
-	if !time.Now().Before(p.expiresAt) {
+	expiresAt := p.expiresAt
+	if p.agent != nil {
+		expiresAt = time.Unix(p.agent.Current().ExpiresAt, 0)
+	}
+	if !time.Now().Before(expiresAt) {
 		return nil, errAuthorizationExpired
 	}
 	return p.inner, nil

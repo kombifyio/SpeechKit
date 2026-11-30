@@ -124,6 +124,9 @@ type VoiceAgentBinding struct {
 	ModeExpiresAt     int64
 	ModeAdmission     string
 	ModeReservationID string
+	// AISessionID is the chat the Gateway signed the registered-agent delegation for; the session is bound
+	// to it at mint and a renewal is accepted only for the same chat.
+	AISessionID string
 }
 
 // VoiceBudget is retained from the authenticated edge decision, never a
@@ -222,6 +225,29 @@ func (m *SessionManager) ModeAuthorityOf(id string) *ModeAuthority {
 	return nil
 }
 
+// AttachAgentAuthority binds a registered session's renewable delegation under the manager lock, so every
+// reader that copies the session sees it published. False when the session is already gone.
+func (m *SessionManager) AttachAgentAuthority(id string, authority *AgentAuthority) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	s, ok := m.sessions[id]
+	if !ok || s.State == StateClosed {
+		return false
+	}
+	s.AgentAuthority = authority
+	return true
+}
+
+// AgentAuthorityOf returns the live session's renewable registered-agent delegation, or nil.
+func (m *SessionManager) AgentAuthorityOf(id string) *AgentAuthority {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if s, ok := m.sessions[id]; ok {
+		return s.AgentAuthority
+	}
+	return nil
+}
+
 // SetEndReason records why a live session is ending (one of the Gateway lifecycle reasons) unless a
 // reason is already set; the first reason wins. An unknown session is ignored.
 func (m *SessionManager) SetEndReason(id, reason string) {
@@ -290,6 +316,9 @@ type ManagedSession struct {
 	// ModeAuthority is the renewable platform-mode binding of a session with no agent
 	// (nil otherwise); VoiceAgentBinding.Mode* is its immutable mint snapshot.
 	ModeAuthority *ModeAuthority
+	// AgentAuthority is the renewable delegation of a registered-agent session (nil otherwise); the
+	// Lease/CredentialExpiresAt/InstanceAuth of VoiceAgentBinding and DelegatedCredential are its mint snapshot.
+	AgentAuthority *AgentAuthority
 	// endReason is the first recorded reason this session ended (SetEndReason); modeEnded marks that the
 	// end of a mode session was reported.
 	endReason   string

@@ -19,6 +19,7 @@ import (
 
 	"github.com/golang-jwt/jwt/v5"
 
+	"github.com/kombifyio/SpeechKit/app/internal/server/wssession"
 	publiccascaded "github.com/kombifyio/SpeechKit/pkg/speechkit/voiceagent/cascaded"
 	"github.com/kombifyio/SpeechKit/pkg/speechkit/x/voiceagent/a2a"
 )
@@ -279,5 +280,52 @@ func TestModeChatAgentReportsDenialsAndKeepsTheCompanionConversation(t *testing.
 	}
 	if _, err := newModeChatAgent(modeTestConfig(time.Now().Add(-time.Minute).Unix()), nil, nil); err == nil {
 		t.Fatal("an expired binding must not start a reasoner")
+	}
+}
+
+// A renewal the Gateway re-issued reaches the next turn of the running conversation: the turn presents the
+// renewed credential and lease, never the mint snapshot, and keeps the same agent and session.
+func TestRegisteredAgentTurnPresentsRenewedDelegation(t *testing.T) {
+	now := time.Now()
+	firstLease, renewedLease := boundTestToken(now.Add(time.Minute).Unix()), boundTestToken(now.Add(time.Hour).Unix())
+	var received []http.Header
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		received = append(received, r.Header.Clone())
+		_, _ = io.WriteString(w, `{"jsonrpc":"2.0","result":{"parts":[{"kind":"text","text":"Ok."}]}}`)
+	}))
+	defer server.Close()
+	first, err := newAgentDelegation(firstLease, "credential-first", now.Add(time.Minute).Unix(), "")
+	if err != nil {
+		t.Fatalf("first delegation: %v", err)
+	}
+	authority, err := wssession.NewAgentAuthority("kombify-ai", server.URL, "thread-1", first)
+	if err != nil {
+		t.Fatalf("authority: %v", err)
+	}
+	cfg := LiveConfigFrame{AgentTargetID: "kombify-ai", AgentEndpoint: server.URL, CapabilityLease: firstLease, OboSubjectToken: "credential-first",
+		CredentialExpiresAt: first.CredentialExpiresAt, OwnerUserID: "owner", OwnerOrgID: "org", OwnerPlan: "pro", Agent: authority}
+	agent, err := a2a.New(a2a.Config{Endpoint: server.URL, TargetAgentID: "kombify-ai", SessionID: "thread-1", Headers: registeredAgentHeaders(cfg, "signing-secret")})
+	if err != nil {
+		t.Fatalf("new agent: %v", err)
+	}
+	if _, err := agent.Run(context.Background(), publiccascaded.AgentInput{Utterance: "Status?", Locale: "de-DE"}); err != nil {
+		t.Fatalf("first turn: %v", err)
+	}
+	renewed, err := newAgentDelegation(renewedLease, "credential-renewed", now.Add(time.Hour).Unix(), "")
+	if err != nil {
+		t.Fatalf("renewed delegation: %v", err)
+	}
+	if err := authority.Renew("kombify-ai", server.URL, "thread-1", renewed); err != nil {
+		t.Fatalf("renew: %v", err)
+	}
+	if expiry, err := cfg.registeredExpiry(); err != nil || expiry.Unix() != renewed.ExpiresAt {
+		t.Fatalf("the session deadline did not follow the renewal: %v %v", expiry, err)
+	}
+	if _, err := agent.Run(context.Background(), publiccascaded.AgentInput{Utterance: "Und jetzt?", Locale: "de-DE"}); err != nil {
+		t.Fatalf("renewed turn: %v", err)
+	}
+	if len(received) != 2 || received[0].Get("Authorization") != "Bearer credential-first" || received[0].Get("X-Kombify-Capability-Lease") != firstLease ||
+		received[1].Get("Authorization") != "Bearer credential-renewed" || received[1].Get("X-Kombify-Capability-Lease") != renewedLease {
+		t.Fatal("the running conversation did not switch to the renewed delegation")
 	}
 }

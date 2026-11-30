@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"strings"
 	"sync"
 	"testing"
@@ -577,5 +578,102 @@ func TestAttachModeAuthorityNeverMissesAnEndThatRacesTheMint(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("the end that raced the mint was never reported")
+	}
+}
+
+// A registered-agent session's delegation is swapped only for the same agent, route and chat with a strictly
+// later deadline; any other renewal is refused and leaves the current delegation and deadline in force.
+func TestAgentAuthorityRenewsOnlyTheSameSessionDelegation(t *testing.T) {
+	now := time.Now().Unix()
+	delegation := func(lease, credential string, expiresAt int64, instance string) AgentDelegation {
+		return AgentDelegation{Lease: lease, Credential: credential, CredentialExpiresAt: expiresAt, InstanceAuth: instance, ExpiresAt: expiresAt}
+	}
+	target, endpoint, chat := "orchestrator", "https://agents.example/a2a/agents/orchestrator", "chat-1"
+	if _, err := NewAgentAuthority(target, endpoint, "", delegation("lease-1", "credential-1", now+60, "")); err == nil {
+		t.Fatal("a delegation without its chat must be refused")
+	}
+	if _, err := NewAgentAuthority(target, endpoint, chat, delegation("lease-1", "credential-1", now-1, "")); err == nil {
+		t.Fatal("an expired delegation must be refused")
+	}
+	authority, err := NewAgentAuthority(target, endpoint, chat, delegation("lease-1", "credential-1", now+60, ""))
+	if err != nil {
+		t.Fatalf("NewAgentAuthority: %v", err)
+	}
+	renewed := delegation("lease-2", "credential-2", now+600, "")
+	beyond := renewed
+	beyond.CredentialExpiresAt = now + 300
+	refused := map[string]func() error{
+		"other agent": func() error { return authority.Renew("other-agent", endpoint, chat, renewed) },
+		"other route": func() error {
+			return authority.Renew(target, "https://agents.example/a2a/agents/other-agent", chat, renewed)
+		},
+		"other chat": func() error { return authority.Renew(target, endpoint, "chat-other", renewed) },
+		"earlier": func() error {
+			return authority.Renew(target, endpoint, chat, delegation("lease-2", "credential-2", now+30, ""))
+		},
+		"same deadline": func() error {
+			return authority.Renew(target, endpoint, chat, delegation("lease-2", "credential-2", now+60, ""))
+		},
+		"expired": func() error {
+			return authority.Renew(target, endpoint, chat, delegation("lease-2", "credential-2", now-1, ""))
+		},
+		"no credential": func() error { return authority.Renew(target, endpoint, chat, delegation("lease-2", "", now+600, "")) },
+		"no lease": func() error {
+			return authority.Renew(target, endpoint, chat, delegation("", "credential-2", now+600, ""))
+		},
+		"added instance": func() error {
+			return authority.Renew(target, endpoint, chat, delegation("lease-2", "credential-2", now+600, "v1.handle"))
+		},
+		"beyond credential": func() error { return authority.Renew(target, endpoint, chat, beyond) },
+	}
+	for name, renew := range refused {
+		if err := renew(); !errors.Is(err, ErrAgentRenewalInvalid) {
+			t.Fatalf("%s: renewal must be refused, got %v", name, err)
+		}
+		if current := authority.Current(); current.Lease != "lease-1" || current.Credential != "credential-1" || current.ExpiresAt != now+60 {
+			t.Fatalf("%s: a refused renewal changed the delegation", name)
+		}
+	}
+	if err := authority.CheckRenewal(target, endpoint, chat, renewed); err != nil {
+		t.Fatalf("CheckRenewal: %v", err)
+	}
+	if err := authority.Renew(target, endpoint, chat, renewed); err != nil {
+		t.Fatalf("Renew: %v", err)
+	}
+	if current := authority.Current(); current != renewed {
+		t.Fatalf("renewed delegation not adopted as one unit: %+v", current)
+	}
+}
+
+// The expiry watch follows an accepted renewal instead of ending the session at the mint deadline.
+func TestAgentAuthorityWatchFollowsRenewal(t *testing.T) {
+	now := time.Now()
+	first := now.Add(1500 * time.Millisecond).Unix()
+	authority, err := NewAgentAuthority("agent", "https://agents.example/a2a/agents/agent", "chat-1",
+		AgentDelegation{Lease: "lease-1", Credential: "credential-1", CredentialExpiresAt: first, ExpiresAt: first})
+	if err != nil {
+		t.Fatalf("NewAgentAuthority: %v", err)
+	}
+	ended := make(chan struct{})
+	stop := authority.WatchExpiry(func() { close(ended) })
+	defer stop()
+	later := now.Add(4 * time.Second).Unix()
+	if err := authority.Renew("agent", "https://agents.example/a2a/agents/agent", "chat-1",
+		AgentDelegation{Lease: "lease-2", Credential: "credential-2", CredentialExpiresAt: later, ExpiresAt: later}); err != nil {
+		t.Fatalf("Renew: %v", err)
+	}
+	select {
+	case <-ended:
+		if time.Now().Unix() < later {
+			t.Fatal("the session ended at the mint deadline despite an accepted renewal")
+		}
+	case <-time.After(6 * time.Second):
+		t.Fatal("the session never ended at its renewed deadline")
+	}
+	// Once the watch ended the session, no renewal revives it.
+	revived := time.Now().Add(time.Hour).Unix()
+	if err := authority.Renew("agent", "https://agents.example/a2a/agents/agent", "chat-1",
+		AgentDelegation{Lease: "lease-3", Credential: "credential-3", CredentialExpiresAt: revived, ExpiresAt: revived}); !errors.Is(err, ErrAgentRenewalInvalid) {
+		t.Fatalf("a renewal after expiry must be refused, got %v", err)
 	}
 }

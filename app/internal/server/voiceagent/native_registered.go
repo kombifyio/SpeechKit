@@ -89,6 +89,11 @@ type registeredNativeProvider struct {
 	// result; speakSeen notes that the response has started.
 	speakOpen bool
 	speakSeen bool
+	// awaitAnswer marks a delegation whose agent answer has not been handed
+	// to the vendor yet. A vendor turn end in between is held back: an
+	// extended-thinking model ends its turn right after a background tool
+	// call, and the client would leave the turn before the answer is spoken.
+	awaitAnswer bool
 	// clock measures each answered turn from the caller's final transcript
 	// (native_timing.go); timer is the bound agent's own phase report.
 	clock nativeTurnClock
@@ -142,6 +147,14 @@ func (p *registeredNativeProvider) Connect(ctx context.Context, cfg LiveConfigFr
 		stopWatch := cfg.Mode.WatchExpiry(func() { cancelCause(errAuthorizationExpired) })
 		cancel = func() { stopWatch(); cancelCause(context.Canceled) }
 		// The callback's own expiry is the binding's 4 h ceiling; the turn headers and the watch enforce the real one.
+		expiresAt = time.Now().Add(4*time.Hour + 5*time.Minute)
+	} else if cfg.DirectEndpoint == nil && cfg.Agent != nil {
+		// A registered agent follows its renewable delegation: a renewal the Gateway re-issued moves the end forward.
+		var cancelCause context.CancelCauseFunc
+		ctx, cancelCause = context.WithCancelCause(ctx)
+		stopWatch := cfg.Agent.WatchExpiry(func() { cancelCause(errAuthorizationExpired) })
+		cancel = func() { stopWatch(); cancelCause(context.Canceled) }
+		// The callback's own expiry is the session's 4 h ceiling; every turn's headers and the watch enforce the delegation.
 		expiresAt = time.Now().Add(4*time.Hour + 5*time.Minute)
 	} else {
 		ctx, cancel = context.WithDeadline(ctx, expiresAt)
@@ -345,6 +358,8 @@ func (p *registeredNativeProvider) validateConsent(ctx context.Context, cfg Live
 		// Gateway re-checks the owner, the owner's access and the live session on every turn instead.
 		return nil
 	}
+	// A renewed delegation is checked and presented, never the one captured when the conversation started.
+	cfg = cfg.withCurrentDelegation()
 	allowed := func(consent NativeVoiceConsent) bool {
 		return consent.Verified && consent.CloudProcessing && consent.ExpiresAt > time.Now().Unix() &&
 			(p.provider != "assemblyai" || (consent.RecordingAllowed && validRecordingStamp(consent.RecordingUpdatedAt)))

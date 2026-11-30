@@ -27,10 +27,13 @@ const (
 	VoiceAgentHMACHeader                = "X-Edge-Voice-Agent-Hmac"
 	VoiceAgentCredentialExpiresAtHeader = "X-Edge-Voice-Agent-Credential-Expires-At"
 	VoiceAgentInstanceAuthHeader        = "X-Edge-Voice-Agent-Instance-Auth"
+	VoiceAgentChatHeader                = "X-Edge-Voice-Agent-Chat"
+	VoiceAgentChatHMACHeader            = "X-Edge-Voice-Agent-Chat-Hmac"
 )
 
 var voiceAgentTargetPattern = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$`)
 var voiceInstanceTargetPattern = regexp.MustCompile(`^instance:([A-Za-z0-9._:-]{1,128})$`)
+var voiceAgentChatPattern = regexp.MustCompile(`^[A-Za-z0-9_-]{1,128}$`)
 
 // VoiceAgentBinding is the authorization decision the Gateway made for one
 // registered-agent session. Lease is secret and must never be logged or
@@ -65,6 +68,9 @@ type VoiceAgentBinding struct {
 	// ModeReservationID is the Cloud budget reservation the binding was minted for; the handler requires it to
 	// equal the reservation of the same request.
 	ModeReservationID string
+	// AISessionID is the chat (AI session) the Gateway signed a registered-agent delegation for. The mint must
+	// name the same chat, and a renewal is adopted only for the chat the session holds.
+	AISessionID string
 }
 
 type voiceAgentBindingCtxKey struct{}
@@ -104,9 +110,10 @@ func verifiedVoiceAgentBindingFromRequest(r *http.Request, id Identity, secret s
 		// An own-endpoint session runs on its own endpoint; a mode binding beside it is never valid.
 		return VoiceAgentBinding{}, true, errors.New("invalid platform mode voice binding")
 	}
-	// The admission kind and the session shape must agree: a plain session has no agent, a registered one has.
-	// A renewal carries only the renewed mode binding and budget: the session already holds its agent binding,
-	// and the renewal handler admits the binding only for the same session nonce and admission kind.
+	// The admission kind and the session shape must agree: a plain session has no agent, a registered one has, on
+	// its mint and on a renewal that re-issues the delegation. A renewal may also carry the registered mode
+	// binding alone (an edge that does not re-delegate yet): the session keeps its delegation, and the renewal
+	// handler refuses it for a session that holds a renewable delegation.
 	registeredRenewal := mode.Admission == "registered" && !present && isVoiceSessionRenewal(r)
 	if !registeredRenewal && (mode.Admission == "plain") != (!present || binding.TargetAgentID == "") {
 		return VoiceAgentBinding{}, true, errors.New("invalid platform mode voice binding")
@@ -117,6 +124,21 @@ func verifiedVoiceAgentBindingFromRequest(r *http.Request, id Identity, secret s
 		binding.CredentialExpiresAt = mode.ExpiresAt
 	}
 	return binding, true, nil
+}
+
+// isVoiceSessionRenewal reports whether the request renews a live voice session
+// (POST [/api]/v1/voiceagent/sessions/{id}/renew).
+func isVoiceSessionRenewal(r *http.Request) bool {
+	if r.Method != http.MethodPost {
+		return false
+	}
+	path := strings.TrimPrefix(r.URL.Path, "/api")
+	id, ok := strings.CutPrefix(path, "/v1/voiceagent/sessions/")
+	if !ok {
+		return false
+	}
+	id, ok = strings.CutSuffix(id, "/renew")
+	return ok && id != "" && !strings.Contains(id, "/")
 }
 
 type modeVoiceProof struct {
@@ -134,21 +156,6 @@ type modeVoiceProof struct {
 		Recording       bool   `json:"voice_agent_recording"`
 		Stamp           string `json:"voice_agent_recording_updated_at"`
 	} `json:"consent"`
-}
-
-// isVoiceSessionRenewal reports whether the request renews a live voice session
-// (POST [/api]/v1/voiceagent/sessions/{id}/renew).
-func isVoiceSessionRenewal(r *http.Request) bool {
-	if r.Method != http.MethodPost {
-		return false
-	}
-	path := strings.TrimPrefix(r.URL.Path, "/api")
-	id, ok := strings.CutPrefix(path, "/v1/voiceagent/sessions/")
-	if !ok {
-		return false
-	}
-	id, ok = strings.CutSuffix(id, "/renew")
-	return ok && id != "" && !strings.Contains(id, "/")
 }
 
 // verifiedModeVoiceBinding checks the Gateway's signature, the owner and the
@@ -196,12 +203,19 @@ func verifiedAgentOrEndpointBinding(r *http.Request, id Identity, secret string)
 	presented := strings.TrimSpace(r.Header.Get(VoiceAgentHMACHeader))
 	expiry := strings.TrimSpace(r.Header.Get(VoiceAgentCredentialExpiresAtHeader))
 	instanceAuth := strings.TrimSpace(r.Header.Get(VoiceAgentInstanceAuthHeader))
-	present := target != "" || endpoint != "" || lease != "" || presented != "" || expiry != "" || instanceAuth != ""
+	chat := strings.TrimSpace(r.Header.Get(VoiceAgentChatHeader))
+	chatProof := strings.TrimSpace(r.Header.Get(VoiceAgentChatHMACHeader))
+	present := target != "" || endpoint != "" || lease != "" || presented != "" || expiry != "" || instanceAuth != "" || chat != "" || chatProof != ""
 	if !present {
 		return VoiceAgentBinding{}, false, nil
 	}
-	if target == "" || endpoint == "" || lease == "" || presented == "" || strings.TrimSpace(secret) == "" {
+	if target == "" || endpoint == "" || lease == "" || presented == "" || expiry == "" || strings.TrimSpace(secret) == "" {
 		return VoiceAgentBinding{}, true, errors.New("incomplete voice agent binding")
+	}
+	// The chat is optional and carries its own proof: an edge that does not sign it yet still issues a valid
+	// binding, whose session then keeps its mint delegation (it is not re-delegated on renewal).
+	if (chat == "") != (chatProof == "") || (chat != "" && !voiceAgentChatPattern.MatchString(chat)) {
+		return VoiceAgentBinding{}, true, errors.New("invalid voice agent chat")
 	}
 	instance := voiceInstanceTargetPattern.FindStringSubmatch(target)
 	if !voiceAgentTargetPattern.MatchString(target) && instance == nil {
@@ -216,7 +230,7 @@ func verifiedAgentOrEndpointBinding(r *http.Request, id Identity, secret string)
 	}
 	if instance != nil {
 		expectedPath = "/a2a/instances/" + instance[1]
-		if instanceAuth == "" || len(instanceAuth) > 16384 || strings.ContainsAny(instanceAuth, "\r\n") || expiry == "" {
+		if instanceAuth == "" || len(instanceAuth) > 16384 || strings.ContainsAny(instanceAuth, "\r\n") {
 			return VoiceAgentBinding{}, true, errors.New("incomplete voice instance binding")
 		}
 	} else if instanceAuth != "" {
@@ -225,17 +239,12 @@ func verifiedAgentOrEndpointBinding(r *http.Request, id Identity, secret string)
 	if err != nil || parsed.Scheme != "https" || parsed.Host != "api.kombify.io" || parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" || parsed.Path != expectedPath {
 		return VoiceAgentBinding{}, true, errors.New("invalid voice agent endpoint")
 	}
-	payload := strings.Join([]string{id.UserID, id.OrgID, target, endpoint, lease}, "\n")
-	var credentialExpiresAt int64
-	if expiry != "" {
-		credentialExpiresAt, err = strconv.ParseInt(expiry, 10, 64)
-		if err != nil || credentialExpiresAt <= 0 || strconv.FormatInt(credentialExpiresAt, 10) != expiry {
-			return VoiceAgentBinding{}, true, errors.New("invalid voice agent credential expiry")
-		}
-		// Optional sixth field preserves legacy bindings. This value can only
-		// narrow the signed lease lifetime; it never authorizes renewal.
-		payload += "\n" + expiry
+	credentialExpiresAt, err := strconv.ParseInt(expiry, 10, 64)
+	if err != nil || credentialExpiresAt <= 0 || strconv.FormatInt(credentialExpiresAt, 10) != expiry {
+		return VoiceAgentBinding{}, true, errors.New("invalid voice agent credential expiry")
 	}
+	// The signed expiry can only narrow the lease and credential lifetimes.
+	payload := strings.Join([]string{id.UserID, id.OrgID, target, endpoint, lease, expiry}, "\n")
 	if instance != nil {
 		payload += "\n" + instanceAuth
 	}
@@ -245,10 +254,18 @@ func verifiedAgentOrEndpointBinding(r *http.Request, id Identity, secret string)
 	if !hmacEqual([]byte(presented), []byte(want)) {
 		return VoiceAgentBinding{}, true, errors.New("invalid voice agent binding signature")
 	}
-	if credentialExpiresAt > 0 && credentialExpiresAt <= time.Now().Unix() {
+	if chat != "" {
+		// The chat proof binds the delegation to the AI session it was issued for, through this binding's lease.
+		chatMAC := hmac.New(sha256.New, []byte(secret))
+		_, _ = chatMAC.Write([]byte(strings.Join([]string{"speechkit-voice-agent-chat-v1", id.UserID, id.OrgID, target, lease, chat}, "\n")))
+		if !hmacEqual([]byte(chatProof), []byte(hex.EncodeToString(chatMAC.Sum(nil)))) {
+			return VoiceAgentBinding{}, true, errors.New("invalid voice agent chat signature")
+		}
+	}
+	if credentialExpiresAt <= time.Now().Unix() {
 		return VoiceAgentBinding{}, true, errors.New("voice agent credential expired")
 	}
-	binding := VoiceAgentBinding{TargetAgentID: target, Endpoint: endpoint, Lease: lease, CredentialExpiresAt: credentialExpiresAt, InstanceAuth: instanceAuth}
+	binding := VoiceAgentBinding{TargetAgentID: target, Endpoint: endpoint, Lease: lease, CredentialExpiresAt: credentialExpiresAt, InstanceAuth: instanceAuth, AISessionID: chat}
 	if err := verifyVoiceConsentSnapshot(r, id, &binding, secret); err != nil {
 		return VoiceAgentBinding{}, true, err
 	}
@@ -261,7 +278,7 @@ func verifiedEndpointVoiceBinding(r *http.Request, id Identity, secret string) (
 	deny := func() (VoiceAgentBinding, bool, error) {
 		return VoiceAgentBinding{}, true, errors.New("invalid own endpoint voice binding")
 	}
-	if secret == "" || encoded == "" || len(encoded) > 8192 || signature == "" || r.Header.Get(VoiceAgentTargetHeader) != "" || r.Header.Get(VoiceAgentLeaseHeader) != "" {
+	if secret == "" || encoded == "" || len(encoded) > 8192 || signature == "" || r.Header.Get(VoiceAgentTargetHeader) != "" || r.Header.Get(VoiceAgentLeaseHeader) != "" || r.Header.Get(VoiceAgentChatHeader) != "" || r.Header.Get(VoiceAgentChatHMACHeader) != "" {
 		return deny()
 	}
 	mac := hmac.New(sha256.New, []byte(secret))

@@ -362,7 +362,9 @@ creation response reports this deadline as `budget_expires_at`, separate from
 last up to four hours, limited by the available Voice minutes and the current
 billing period. The server can enforce a separate maximum session duration;
 renewal does not extend it. Registered-agent and direct-endpoint sessions also
-have a delegated authorization deadline and cannot extend it with budget renewal.
+have a delegated authorization deadline. A direct-endpoint session cannot extend
+it. A registered-agent session extends it when the edge re-issues its
+delegation with the renewal (see below).
 
 Before the current budget deadline, a client can send
 `POST /v1/voiceagent/sessions/{id}/renew` with a current access token. The edge
@@ -371,6 +373,33 @@ only for a live session of the same owner, settles the previous reservation and
 moves the deadline. A grant the server rejects does not extend the session.
 If the response is lost, the client cannot tell whether the grant was adopted;
 it must not assume a new deadline or automatically replay the request.
+
+For a registered-agent session the renewal also carries the re-issued
+delegation: a new capability lease, delegated credential and credential expiry,
+signed by the edge for the agent target, agent endpoint and chat (AI session)
+the session was created for (`X-Edge-Voice-Agent-*`, with the chat in its own
+proof `X-Edge-Voice-Agent-Chat` / `X-Edge-Voice-Agent-Chat-Hmac`, plus the
+consent headers). A session minted without a signed chat keeps its mint
+delegation: a renewal then extends its budget and platform-mode binding only. The edge takes that
+identity from its own record of the live session, never from the renewing
+client. The server swaps the delegation, as one unit and together with the
+budget and the platform-mode binding, only when it names the same target,
+endpoint and chat, carries an owned-instance handle exactly when the session
+has one, and ends strictly later than the current delegation; every later turn
+presents the new credential and lease, and the session deadline follows it. A
+renewal without a valid re-issued delegation is refused with
+`409 voice_budget_not_renewable`; the session keeps its current delegation and
+ends at its current deadline. Renewals of one session run one at a time, and a
+session whose deadline has passed is never renewed. If the budget was adopted
+but the swap still failed (the deadline passed meanwhile), the answer is
+`503 voice_renewal_incomplete` and the session settles that reservation itself.
+At creation the request's `ai_session_id` must equal the signed chat. Create
+and renewal responses of a registered-agent session with a signed chat carry
+`session_expires_at`, the earlier of the budget and the delegation deadline; a
+client schedules its renewal before that time, not only before
+`budget_expires_at`. A session minted without a signed chat (an edge that does
+not sign it yet) carries no `session_expires_at`: its delegation is not renewed
+and it ends at its mint deadline.
 
 ## Authentication
 

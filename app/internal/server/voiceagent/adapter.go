@@ -231,30 +231,40 @@ func (a *Adapter) Run(parent context.Context) {
 	}
 	budgetEnded := budget.ended
 	var authorizationExpiry time.Time
-	var modeEnded func() bool
+	var renewableEnded func() bool
 	if a.Session != nil && (a.Session.VoiceAgentBinding.TargetAgentID != "" || a.Session.VoiceAgentBinding.DirectEndpoint != nil || a.Session.VoiceAgentBinding.ModeBinding != "") {
 		var err error
 		binding := a.Session.VoiceAgentBinding
 		authorizationExpiry, err = voiceAuthorizationExpiry(LiveConfigFrame{AgentTargetID: binding.TargetAgentID, ModeBinding: binding.ModeBinding, ModeSignature: binding.ModeSignature, ModeEndpoint: binding.ModeEndpoint, ModeExpiresAt: binding.ModeExpiresAt, CapabilityLease: a.Session.VoiceAgentBinding.Lease, OboSubjectToken: a.Session.DelegatedCredential,
 			CredentialExpiresAt: a.Session.VoiceAgentBinding.CredentialExpiresAt, DirectEndpoint: a.Session.VoiceAgentBinding.DirectEndpoint,
-			EndpointBinding: a.Session.VoiceAgentBinding.EndpointBinding, EndpointSignature: a.Session.VoiceAgentBinding.EndpointSignature})
+			EndpointBinding: a.Session.VoiceAgentBinding.EndpointBinding, EndpointSignature: a.Session.VoiceAgentBinding.EndpointSignature, Agent: a.Session.AgentAuthority})
 		if err != nil || !time.Now().Before(authorizationExpiry) {
 			a.sendFatalError(parent, "auth_expired", "Start a new authorized voice session.")
 			endReason = "authorization_expired"
 			return
 		}
+		// A session reasoning in its owner's mode lives as long as its renewable binding, and a registered-agent
+		// session as long as its renewable delegation: the watch follows every Gateway renewal instead of cutting
+		// the session at the mint expiry. A refused renewal leaves the current deadline in force.
+		var watch func(end func()) (stop func())
+		var currentExpiry func() int64
 		if modeAuthority := a.Session.ModeAuthority; modeAuthority != nil && binding.TargetAgentID == "" && binding.DirectEndpoint == nil {
-			// A session reasoning in its owner's mode lives as long as its renewable binding: the watch follows
-			// every Gateway renewal instead of cutting the session at the mint expiry.
+			watch = modeAuthority.WatchExpiry
+			currentExpiry = func() int64 {
+				_, _, _, expiresAt := modeAuthority.Current()
+				return expiresAt
+			}
+		} else if agentAuthority := a.Session.AgentAuthority; agentAuthority != nil && binding.TargetAgentID != "" && binding.DirectEndpoint == nil {
+			watch = agentAuthority.WatchExpiry
+			currentExpiry = func() int64 { return agentAuthority.Current().ExpiresAt }
+		}
+		if watch != nil {
 			var cancelCause context.CancelCauseFunc
 			ctx, cancelCause = context.WithCancelCause(ctx)
 			defer cancelCause(nil)
-			stop := modeAuthority.WatchExpiry(func() { cancelCause(errAuthorizationExpired) })
+			stop := watch(func() { cancelCause(errAuthorizationExpired) })
 			defer stop()
-			modeEnded = func() bool {
-				_, _, _, expiresAt := modeAuthority.Current()
-				return !time.Now().Before(time.Unix(expiresAt, 0))
-			}
+			renewableEnded = func() bool { return !time.Now().Before(time.Unix(currentExpiry(), 0)) }
 		} else {
 			var deadlineCancel context.CancelFunc
 			ctx, deadlineCancel = context.WithDeadlineCause(ctx, authorizationExpiry, errAuthorizationExpired)
@@ -262,8 +272,8 @@ func (a *Adapter) Run(parent context.Context) {
 		}
 	}
 	authorizationEnded := func() bool {
-		if modeEnded != nil {
-			return errors.Is(context.Cause(ctx), errAuthorizationExpired) || modeEnded()
+		if renewableEnded != nil {
+			return errors.Is(context.Cause(ctx), errAuthorizationExpired) || renewableEnded()
 		}
 		return !authorizationExpiry.IsZero() &&
 			(errors.Is(context.Cause(ctx), errAuthorizationExpired) || !time.Now().Before(authorizationExpiry))
@@ -307,6 +317,7 @@ func (a *Adapter) Run(parent context.Context) {
 			// OpenAI native media is GPT-Live with client delegation; the
 			// Realtime model would reason on its own.
 			mediaProvider = "gpt-live"
+			start.Model = gptLiveModel(start.Model)
 		}
 		if mediaProvider != "" {
 			if a.Session == nil || (a.Session.VoiceAgentBinding.TargetAgentID == "" && a.Session.VoiceAgentBinding.DirectEndpoint == nil) || a.Session.VoiceBudget.ReservationID == "" || (mediaProvider != "assemblyai" && mediaProvider != "deepgram" && !delegatedNativeProvider(mediaProvider)) || a.native == nil {
@@ -335,6 +346,7 @@ func (a *Adapter) Run(parent context.Context) {
 			}
 			if effective == "openai" {
 				effective = "gpt-live" // The Realtime model would reason on its own.
+				start.Model = gptLiveModel(start.Model)
 			}
 			switch {
 			case effective == "cascaded":
@@ -396,6 +408,13 @@ func (a *Adapter) Run(parent context.Context) {
 	a.locale = cfg.Locale
 	if a.Session != nil {
 		binding := a.Session.VoiceAgentBinding
+		credential := a.Session.DelegatedCredential
+		if agentAuthority := a.Session.AgentAuthority; agentAuthority != nil && binding.TargetAgentID != "" {
+			// The conversation starts on the session's current delegation, which a renewal may already have replaced.
+			current := agentAuthority.Current()
+			binding.Lease, binding.CredentialExpiresAt, binding.InstanceAuth, credential = current.Lease, current.CredentialExpiresAt, current.InstanceAuth, current.Credential
+			cfg.Agent = agentAuthority
+		}
 		cfg.AgentTargetID = binding.TargetAgentID
 		cfg.AgentEndpoint = binding.Endpoint
 		cfg.AgentInstanceAuth = binding.InstanceAuth
@@ -407,7 +426,7 @@ func (a *Adapter) Run(parent context.Context) {
 		cfg.OwnerUserID = a.Session.Owner.UserID
 		cfg.OwnerOrgID = a.Session.Owner.OrgID
 		cfg.OwnerPlan = a.Session.Owner.Plan
-		cfg.OboSubjectToken = a.Session.DelegatedCredential
+		cfg.OboSubjectToken = credential
 		cfg.AnonymousGrant = a.Session.AnonymousGrant
 		cfg.DirectEndpoint = binding.DirectEndpoint
 		cfg.EndpointBinding, cfg.EndpointSignature = binding.EndpointBinding, binding.EndpointSignature
@@ -547,6 +566,7 @@ func (a *Adapter) Run(parent context.Context) {
 		} else if errors.Is(err, errNativeConsentDenied) {
 			a.sendFatalError(parent, "voice_consent_required", "Review cloud voice and recording consent in voice settings before starting a new session.")
 		} else {
+			slog.Warn("voiceagent: provider connect failed", "err", err)
 			a.sendFatalError(parent, "provider_connect_failed", "The voice provider could not connect.")
 		}
 		return
@@ -735,4 +755,14 @@ func (a *Adapter) guardPump(name string, done chan<- struct{}) {
 	case done <- struct{}{}:
 	default:
 	}
+}
+
+// gptLiveModel drops a Realtime model id when an OpenAI session runs on
+// GPT-Live: GPT-Live refuses Realtime models, so the session falls back to
+// the GPT-Live default model.
+func gptLiveModel(model string) string {
+	if strings.HasPrefix(strings.ToLower(strings.TrimSpace(model)), "gpt-realtime") {
+		return ""
+	}
+	return model
 }

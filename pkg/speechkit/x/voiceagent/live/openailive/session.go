@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"strings"
+	"time"
 
 	"github.com/coder/websocket"
 
@@ -178,6 +179,10 @@ func (p *Provider) Close() error {
 	p.mu.Lock()
 	conn := p.conn
 	p.conn = nil
+	if p.readStop != nil {
+		close(p.readStop)
+		p.readStop = nil
+	}
 	p.mu.Unlock()
 	if conn == nil {
 		return nil
@@ -188,25 +193,85 @@ func (p *Provider) Close() error {
 	return conn.Close(websocket.StatusNormalClosure, "client close")
 }
 
+// turnSettleDelay ends an assistant turn once its output transcript has been
+// quiet this long. GPT-Live reports no turn end (its audio keeps streaming),
+// and without one the client never leaves the speaking state.
+const turnSettleDelay = 1500 * time.Millisecond
+
+type wsRead struct {
+	typ  websocket.MessageType
+	data []byte
+	err  error
+}
+
+// startReader runs the socket reader once per session. A read deadline would
+// close the websocket, so Receive waits on this channel instead.
+func (p *Provider) startReader(conn *websocket.Conn) {
+	p.readOnce.Do(func() {
+		reads, stop := make(chan wsRead, 1), make(chan struct{})
+		p.mu.Lock()
+		p.reads, p.readStop = reads, stop
+		p.mu.Unlock()
+		go func() {
+			for {
+				typ, data, err := conn.Read(context.Background())
+				select {
+				case reads <- wsRead{typ: typ, data: data, err: err}:
+				case <-stop:
+					return
+				}
+				if err != nil {
+					return
+				}
+			}
+		}()
+	})
+}
+
 // Receive translates the next server event into a live.LiveMessage and skips
-// events the kernel has no field for (acknowledgements, usage, info).
+// events the kernel has no field for (acknowledgements, usage, info). An
+// assistant transcript that stays quiet for turnSettleDelay ends the turn.
 func (p *Provider) Receive(ctx context.Context) (*live.LiveMessage, error) {
 	conn, err := p.connected()
 	if err != nil {
 		return nil, err
 	}
+	p.startReader(conn)
+	p.mu.RLock()
+	reads := p.reads
+	p.mu.RUnlock()
 	for {
-		typ, data, err := conn.Read(ctx)
-		if err != nil {
-			if errors.Is(err, io.EOF) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-				return nil, err
-			}
-			return nil, fmt.Errorf("openai live: ws read: %w", err)
+		var settle <-chan time.Time
+		var timer *time.Timer
+		if p.outputOpen {
+			timer = time.NewTimer(turnSettleDelay)
+			settle = timer.C
 		}
-		if typ != websocket.MessageText {
+		var read wsRead
+		select {
+		case <-ctx.Done():
+			if timer != nil {
+				timer.Stop()
+			}
+			return nil, ctx.Err()
+		case <-settle:
+			p.outputOpen = false
+			return normalize(&live.LiveMessage{EventType: live.LiveEventTurnEnd, Done: true}, "synthetic.turn_end"), nil
+		case read = <-reads:
+			if timer != nil {
+				timer.Stop()
+			}
+		}
+		if read.err != nil {
+			if errors.Is(read.err, io.EOF) || errors.Is(read.err, context.Canceled) || errors.Is(read.err, context.DeadlineExceeded) {
+				return nil, read.err
+			}
+			return nil, fmt.Errorf("openai live: ws read: %w", read.err)
+		}
+		if read.typ != websocket.MessageText {
 			continue // Live WebSocket events are JSON text (resources/live/live.py: recv).
 		}
-		msg, err := p.parseEvent(data)
+		msg, err := p.parseEvent(read.data)
 		if err != nil {
 			return nil, err
 		}
@@ -253,6 +318,7 @@ func (p *Provider) parseEvent(data []byte) (*live.LiveMessage, error) {
 			// is a barge-in, and local playback must flush like it does for
 			// the other providers' interruption events.
 			msg.Interrupted = true
+			p.outputOpen = false
 		}
 		return normalize(msg, ev.Type), nil
 	case "session.output_transcript.delta":
@@ -260,6 +326,7 @@ func (p *Provider) parseEvent(data []byte) (*live.LiveMessage, error) {
 			return nil, nil
 		}
 		p.noteOutputSpan(ev.StartMs, ev.EndMs)
+		p.outputOpen = true
 		return normalize(&live.LiveMessage{EventType: live.LiveEventOutputText, OutputTranscript: ev.Delta}, ev.Type), nil
 	case "response.event":
 		return p.parseResponseEvent(ev.DelegationID, ev.Event)
