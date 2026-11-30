@@ -121,6 +121,12 @@ Experimental integrations use a separate module. Voice agents now recognize
 their adapter names when resolving supported options. Command-line and MCP
 behavior is unchanged.
 
+## 0.82.7 (2026-11-30)
+
+### Bug Fixes
+
+* **speechkit-voice:** delegated Gemini Extended Thinking sessions speak through Gemini 3.8 Live
+
 ## 0.82.6 (2026-11-30)
 
 ### Bug Fixes

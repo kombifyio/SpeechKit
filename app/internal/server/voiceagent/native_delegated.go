@@ -28,6 +28,9 @@ const (
 	// nativeDelegateTool is the single function a Gemini or Grok session can
 	// call; GPT-Live raises session.delegation.created instead.
 	nativeDelegateTool = "ask_registered_agent"
+	// nativeGeminiDelegateModel carries delegated Gemini speech when the
+	// selected Live model cannot delegate.
+	nativeGeminiDelegateModel = "gemini-3.8-live"
 	// nativeHeardWait bounds how long a delegation waits for the caller's
 	// transcript when the vendor's tool call overtakes it.
 	nativeHeardWait = 1500 * time.Millisecond
@@ -73,10 +76,12 @@ func applyNativeDelegation(cfg *LiveConfigFrame, provider string) {
 		Description: "Hands the caller's latest request to the registered agent and returns the answer to speak.",
 		Behavior:    "blocking",
 	}
-	// Extended-thinking Live models run tools in the background and refuse a
-	// blocking declaration: leave the behavior to the provider there.
+	// Gemini 3.8 Live Extended Thinking never hands a client function call
+	// over (it reports a system error ~20 s later instead), so it cannot
+	// delegate. The registered agent reasons here anyway: Gemini 3.8 Live
+	// carries the speech.
 	if strings.Contains(strings.ToLower(cfg.Model), "live-extended-thinking") {
-		tool.Behavior = ""
+		cfg.Model = nativeGeminiDelegateModel
 	}
 	cfg.Tools = []ToolDefinitionFrame{tool}
 }
@@ -203,14 +208,7 @@ func (p *registeredNativeProvider) answerDelegation(call ToolCall) {
 			code = "agent_turn_failed"
 		default:
 			p.openSpeech()
-			frame := ToolResponseFrame{ID: call.ID, Name: call.Name, Response: map[string]any{"result": answer}}
-			if p.provider == "gemini" {
-				// A background (non-blocking) call on the extended-thinking
-				// model needs a schedule, or the answer is never spoken;
-				// blocking calls ignore it.
-				frame.Scheduling = string(live.ToolResponseSchedulingWhenIdle)
-			}
-			_ = responder.SendToolResponse(frame)
+			_ = responder.SendToolResponse(ToolResponseFrame{ID: call.ID, Name: call.Name, Response: map[string]any{"result": answer}})
 			return
 		}
 	}
