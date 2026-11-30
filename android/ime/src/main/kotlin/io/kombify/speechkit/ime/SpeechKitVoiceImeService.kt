@@ -79,7 +79,7 @@ class SpeechKitVoiceImeService : InputMethodService() {
                 override fun request() =
                     MicPermissionTrampolineActivity.launch(this@SpeechKitVoiceImeService)
             },
-            initialLanguage = LANGUAGE_MULTI,
+            initialLanguage = io.kombify.speechkit.net.StoredDictationLanguage.read(this),
         )
         agentController = ImeVoiceAgentController(
             scope = serviceScope,
@@ -97,6 +97,7 @@ class SpeechKitVoiceImeService : InputMethodService() {
                             .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
                         if (handoff.resolveActivity(this@SpeechKitVoiceImeService.packageManager) != null) this@SpeechKitVoiceImeService.startActivity(handoff)
                     },
+                    recoverUnauthorized = { failed -> voiceRenewalProfiles.recoverUnauthorized(failed) },
                 )
             },
             audioCapture = MicAudioCapture(),
@@ -193,21 +194,21 @@ class SpeechKitVoiceImeService : InputMethodService() {
                                 agentController.stop()
                                 agentPlayer.release()
                                 agentMode = false
+                                controller.setLanguage(io.kombify.speechkit.net.StoredDictationLanguage.read(this@SpeechKitVoiceImeService))
+                                controller.toggleMic()
                             },
                         )
                     } else {
                         val state by controller.state.collectAsState()
-                        val language by controller.language.collectAsState()
                         VoicePanelUi(
                             state = state,
-                            language = language,
                             onMicToggle = controller::toggleMic,
                             onRetry = controller::retry,
-                            onLanguageToggle = controller::cycleLanguage,
                             onSwitchKeyboard = ::switchBackToKeyboard,
                             onStartAgent = {
+                                controller.cancelAndDiscard()
                                 agentMode = true
-                                agentController.start()
+                                agentController.start(autoGreet = true, autoListen = true)
                             },
                         )
                     }
@@ -220,7 +221,11 @@ class SpeechKitVoiceImeService : InputMethodService() {
         super.onStartInputView(editorInfo, restarting)
         windowOwner?.onResume()
         val ic = currentInputConnection ?: return
+        controller.setLanguage(io.kombify.speechkit.net.StoredDictationLanguage.read(this))
         controller.showPanel(ic, editorInfo)
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+            controller.toggleMic()
+        }
     }
 
     override fun onFinishInputView(finishingInput: Boolean) {

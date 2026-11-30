@@ -41,21 +41,13 @@ class LocalNoteAgent(private val context: Context, private val store: RoomStore)
 
     suspend fun readiness(): DeviceReadiness = classifySdkFailure {
         if (!noteToolsSupported()) return@classifySdkFailure DeviceReadiness.UNAVAILABLE
-        val model = previewModel()
-        try {
-            when (model.checkStatus()) {
-                FeatureStatus.UNAVAILABLE -> DeviceReadiness.UNAVAILABLE
-                FeatureStatus.DOWNLOADABLE -> DeviceReadiness.DOWNLOADABLE
-                FeatureStatus.DOWNLOADING -> DeviceReadiness.DOWNLOADING
-                FeatureStatus.AVAILABLE -> DeviceReadiness.AVAILABLE
-                else -> DeviceReadiness.UNKNOWN
-            }
-        } finally { model.close() }
+        resolveCandidate().second
     }
 
     suspend fun download(onProgress: (DownloadProgress) -> Unit) = classifySdkFailure {
         check(noteToolsSupported()) { "Note tools require Android 16 or newer" }
-        val model = previewModel()
+        val (spec, _) = resolveCandidate()
+        val model = createClient(spec)
         try {
             model.download().collect { status ->
                 when (status) {
@@ -86,8 +78,14 @@ class LocalNoteAgent(private val context: Context, private val store: RoomStore)
                 .enableAppFunctions(true)
                 .addAppFunctionIds(*(if (access == NoteAccess.SAVE_ONCE) arrayOf("saveNote", "findNotes") else arrayOf("findNotes")))
                 .build()
-            val model = previewModel()
+            val (spec, status) = resolveCandidate()
+            val model = createClient(spec)
             try {
+                if (status == DeviceReadiness.DOWNLOADABLE || status == DeviceReadiness.DOWNLOADING) {
+                    model.download().collect { dl ->
+                        if (dl is MlDownloadStatus.DownloadFailed) throw dl.e
+                    }
+                }
                 val runner = AgentRunner(context.applicationContext, agent, model)
                 try {
                     val input = if (completedContext.isBlank()) prompt else
@@ -102,12 +100,49 @@ class LocalNoteAgent(private val context: Context, private val store: RoomStore)
         }
     } }
 
+    private suspend fun resolveCandidate(): Pair<CandidateSpec, DeviceReadiness> {
+        val probed = candidateSpecs.associateWith { spec ->
+            val client = createClient(spec)
+            try {
+                when (client.checkStatus()) {
+                    FeatureStatus.UNAVAILABLE -> DeviceReadiness.UNAVAILABLE
+                    FeatureStatus.DOWNLOADABLE -> DeviceReadiness.DOWNLOADABLE
+                    FeatureStatus.DOWNLOADING -> DeviceReadiness.DOWNLOADING
+                    FeatureStatus.AVAILABLE -> DeviceReadiness.AVAILABLE
+                    else -> DeviceReadiness.UNKNOWN
+                }
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                DeviceReadiness.UNAVAILABLE
+            } finally {
+                client.close()
+            }
+        }
+        val availableOrder = listOf(PREVIEW_FULL, STABLE_FULL, STABLE_FAST, PREVIEW_FAST)
+        val prepareOrder = listOf(STABLE_FULL, PREVIEW_FULL, STABLE_FAST, PREVIEW_FAST)
+        val chosen = availableOrder.firstOrNull { probed[it] == DeviceReadiness.AVAILABLE }
+            ?: prepareOrder.firstOrNull { probed[it] == DeviceReadiness.DOWNLOADING }
+            ?: prepareOrder.firstOrNull { probed[it] == DeviceReadiness.DOWNLOADABLE }
+            ?: prepareOrder.firstOrNull { probed[it] == DeviceReadiness.UNKNOWN }
+            ?: STABLE_FULL
+        return chosen to (probed[chosen] ?: DeviceReadiness.UNAVAILABLE)
+    }
+
     private companion object {
+        data class CandidateSpec(val releaseStage: Int, val preference: Int)
+
+        val STABLE_FULL = CandidateSpec(ModelReleaseStage.STABLE, ModelPreference.FULL)
+        val STABLE_FAST = CandidateSpec(ModelReleaseStage.STABLE, ModelPreference.FAST)
+        val PREVIEW_FULL = CandidateSpec(ModelReleaseStage.PREVIEW, ModelPreference.FULL)
+        val PREVIEW_FAST = CandidateSpec(ModelReleaseStage.PREVIEW, ModelPreference.FAST)
+        val candidateSpecs = listOf(STABLE_FULL, STABLE_FAST, PREVIEW_FULL, PREVIEW_FAST)
+
         val turnLock = Mutex()
-        fun previewModel() = Generation.getClient(generationConfig {
+        fun createClient(spec: CandidateSpec) = Generation.getClient(generationConfig {
             modelConfig = modelConfig {
-                releaseStage = ModelReleaseStage.PREVIEW
-                preference = ModelPreference.FULL
+                releaseStage = spec.releaseStage
+                preference = spec.preference
             }
         })
     }

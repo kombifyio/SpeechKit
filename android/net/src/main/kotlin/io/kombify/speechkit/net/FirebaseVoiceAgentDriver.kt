@@ -16,6 +16,7 @@ import com.google.firebase.ai.type.QuotaExceededException
 import com.google.firebase.ai.type.PromptBlockedException
 import com.google.firebase.ai.type.ContentBlockedException
 import com.google.firebase.ai.type.RequestTimeoutException
+import com.google.firebase.ai.type.ServerException
 import com.google.firebase.ai.type.SpeechConfig
 import com.google.firebase.ai.type.Voice
 import io.kombify.speechkit.domain.ConnectionProfile
@@ -101,8 +102,14 @@ class FirebaseVoiceAgentDriver(
                             queue.offer(VoiceAgentEvent.Interrupted)
                             queue.offer(VoiceAgentEvent.State(VoiceAgentStates.LISTENING))
                         }
-                        message.inputTranscription?.text?.let { input += it; queue.offer(VoiceAgentEvent.Transcript(true, input, false)) }
-                        message.outputTranscription?.text?.let { output += it; queue.offer(VoiceAgentEvent.Transcript(false, output, false)) }
+                        message.inputTranscription?.text?.takeIf { it.isNotEmpty() }?.let { fragment ->
+                            input = accumulateVoiceAgentTranscript(input, fragment).takeLast(16 * 1024)
+                            queue.offer(VoiceAgentEvent.Transcript(true, input, false))
+                        }
+                        message.outputTranscription?.text?.takeIf { it.isNotEmpty() }?.let { fragment ->
+                            output = accumulateVoiceAgentTranscript(output, fragment).takeLast(16 * 1024)
+                            queue.offer(VoiceAgentEvent.Transcript(false, output, false))
+                        }
                         message.content?.parts?.filterIsInstance<InlineDataPart>()?.forEach { part ->
                             require(part.mimeType.startsWith("audio/pcm", ignoreCase = true)) { "Unsupported Firebase audio format" }
                             queue.offer(VoiceAgentEvent.State(VoiceAgentStates.SPEAKING))
@@ -123,14 +130,26 @@ class FirebaseVoiceAgentDriver(
             } catch (failure: Throwable) {
                 val causes = generateSequence(failure as Throwable?) { it.cause }.take(12).toList()
                 val kind = when {
-                    causes.any { it is InvalidAPIKeyException || it is PermissionMissingException || it is SecurityException } -> ExecutionFailureKind.AUTHORIZATION
+                    causes.any {
+                        it is InvalidAPIKeyException || it is PermissionMissingException || it is SecurityException ||
+                            (it is ServerException && it.message?.contains("App Check", ignoreCase = true) == true)
+                    } -> ExecutionFailureKind.AUTHORIZATION
                     causes.any { it is PromptBlockedException || it is ContentBlockedException } -> ExecutionFailureKind.SAFETY
                     causes.any { it is QuotaExceededException } -> ExecutionFailureKind.POLICY_DENIED
                     causes.any { it is RequestTimeoutException || it is java.io.IOException } -> ExecutionFailureKind.TRANSIENT
                     else -> ExecutionFailureKind.OTHER
                 }
+                val errorClass = when (kind) {
+                    ExecutionFailureKind.AUTHORIZATION, ExecutionFailureKind.SAFETY -> VoiceErrorClass.RIGHT
+                    ExecutionFailureKind.POLICY_DENIED -> VoiceErrorClass.LIMIT
+                    ExecutionFailureKind.TRANSIENT, ExecutionFailureKind.UNAVAILABLE -> VoiceErrorClass.OUTAGE
+                    else -> null
+                }
                 ready.completeExceptionally(ExecutionFailure(kind, "Firebase Live setup failed (${kind.name.lowercase()})", failure))
-                queue.finish(VoiceAgentEndReasons.ERROR, VoiceAgentEvent.Failure("firebase_live_failed", "Firebase voice connection failed", fatal = true))
+                queue.finish(
+                    VoiceAgentEndReasons.ERROR,
+                    VoiceAgentEvent.Failure("firebase_live_${kind.name.lowercase()}", "Firebase voice connection failed", fatal = true, errorClass = errorClass),
+                )
             } finally {
                 withContext(NonCancellable) { runCatching { session?.close() }; session = null }
             }
@@ -140,7 +159,7 @@ class FirebaseVoiceAgentDriver(
         } ?: throw IllegalStateException("Network destination is not permitted")
         listener = registration; job = work; work.start()
         try {
-            if (withTimeoutOrNull(8_000) { ready.await(); true } == null)
+            if (withTimeoutOrNull(20_000) { ready.await(); true } == null)
                 throw ExecutionFailure(ExecutionFailureKind.TRANSIENT, "Firebase Live setup timed out")
         } catch (failure: Throwable) {
             withContext(NonCancellable) { work.cancelAndJoin(); registration.close(); listener = null; job = null }

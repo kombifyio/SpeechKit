@@ -37,7 +37,6 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import io.kombify.speechkit.ime.R
-import io.kombify.speechkit.stt.isMultilanguage
 import io.kombify.speechkit.ime.VoicePanelController
 import io.kombify.speechkit.ime.VoicePanelState
 import io.kombify.speechkit.net.KombifyLinks
@@ -45,9 +44,9 @@ import io.kombify.speechkit.net.R as NetR
 
 /**
  * The voice-only IME input view (B-M2 Stage 1): one big mic toggle, a live
- * draft strip, a language chip, an error chip with one-tap retry, a truthful
- * capture indicator while the mic is open (privacy checklist), and a
- * switch-back key to the user's regular keyboard.
+ * draft strip, an error chip with one-tap retry, a truthful capture indicator
+ * while the mic is open (privacy checklist), and a switch-back key to the
+ * user's regular keyboard.
  *
  * Stateless over [state]; every intent is a callback so the same UI can be
  * embedded by other hosts later.
@@ -55,10 +54,8 @@ import io.kombify.speechkit.net.R as NetR
 @Composable
 fun VoicePanelUi(
     state: VoicePanelState,
-    language: String,
     onMicToggle: () -> Unit,
     onRetry: () -> Unit,
-    onLanguageToggle: () -> Unit,
     onSwitchKeyboard: () -> Unit,
     modifier: Modifier = Modifier,
     /** Enters Voice Agent mode. Null hides the entry point entirely. */
@@ -78,8 +75,6 @@ fun VoicePanelUi(
         ) {
             HeaderRow(
                 state = state,
-                language = language,
-                onLanguageToggle = onLanguageToggle,
                 onSwitchKeyboard = onSwitchKeyboard,
             )
             MicButton(state = state, onMicToggle = onMicToggle)
@@ -99,28 +94,16 @@ fun VoicePanelUi(
 @Composable
 private fun HeaderRow(
     state: VoicePanelState,
-    language: String,
-    onLanguageToggle: () -> Unit,
     onSwitchKeyboard: () -> Unit,
 ) {
     Row(
         modifier = Modifier.fillMaxWidth(),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        AssistChip(
-            onClick = onLanguageToggle,
-            label = {
-                Text(
-                    if (isMultilanguage(language)) stringResource(R.string.speechkit_ime_language_multi)
-                    else language.uppercase(),
-                )
-            },
-        )
-        Spacer(Modifier.weight(1f))
         if (state is VoicePanelState.Listening) {
             RecordingIndicator()
-            Spacer(Modifier.weight(1f))
         }
+        Spacer(Modifier.weight(1f))
         IconButton(onClick = onSwitchKeyboard) {
             Icon(
                 imageVector = Icons.Filled.Keyboard,

@@ -37,7 +37,7 @@ import kotlin.math.*
 enum class OpalProfile { ORIGINAL, SMALL }
 
 @Composable
-private fun opalMotionSuppressed(): Boolean {
+internal fun opalMotionSuppressed(): Boolean {
     val resolver = LocalContext.current.contentResolver
     fun disabled() = Settings.Global.getFloat(resolver, Settings.Global.ANIMATOR_DURATION_SCALE, 1f) == 0f
     var suppressed by remember(resolver) { mutableStateOf(disabled()) }
@@ -104,6 +104,18 @@ private class NativeOpal {
     private val velocity = DoubleArray(3)
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
     private val ribbonPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE; strokeCap = Paint.Cap.ROUND; strokeJoin = Paint.Join.ROUND }
+    private val glowPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val glassCanvas = NativeCanvas(glass)
+    private val linePath = Path()
+    private val foldPath = Path()
+    private val clipPath = Path().apply { addCircle(96f, 96f, 95.25f, Path.Direction.CW) }
+    private val mistRect = android.graphics.RectF(0f, 0f, 192f, 192f)
+    private val glassRect = android.graphics.RectF()
+    private val blurFoldShadow = BlurMaskFilter(4.5f, BlurMaskFilter.Blur.NORMAL)
+    private val blurLineGlow = BlurMaskFilter(6.5f, BlurMaskFilter.Blur.NORMAL)
+    private val blurFoldSheen = BlurMaskFilter(1.5f, BlurMaskFilter.Blur.NORMAL)
+    private val blurLineCore = BlurMaskFilter(2.5f, BlurMaskFilter.Blur.NORMAL)
+    private val blurLineEdge = BlurMaskFilter(0.7f, BlurMaskFilter.Blur.NORMAL)
     private var currentProfile: OpalProfile? = null
     private var radius = 55.5
     private var reach = 39.5
@@ -181,38 +193,85 @@ private class NativeOpal {
             glassPixels[p.index] = argb(p.alpha.toDouble(), base + dye*rgb[0], base + dye*rgb[1] + 3 + 6*p.edge, base + dye*rgb[2] + 8*p.sky)
         }
         glass.setPixels(glassPixels, 0, 192, 0, 0, 192, 192)
-        drawRibbon(NativeCanvas(glass), if (reduced) 0.0 else time, l, t, s, if (reduced) 0.0 else input, if (reduced) 0.0 else output, rgb)
+        drawRibbon(glassCanvas, if (reduced) 0.0 else time, l, t, s, if (reduced) 0.0 else input, if (reduced) 0.0 else output, rgb)
         val save = canvas.save(); canvas.scale(width / 192f, height / 192f)
-        drawMist(canvas, if (reduced) 0.0 else time, s, false, rgb)
-        drawMist(canvas, if (reduced) 0.0 else time, l, true, rgb)
+        drawMist(canvas, if (reduced) 0.0 else time, s, false, rgb, reduced)
+        drawMist(canvas, if (reduced) 0.0 else time, l, true, rgb, reduced)
+        drawActiveHalo(canvas, if (reduced) 0.0 else time, l, t, s, if (reduced) 0.0 else input, if (reduced) 0.0 else output, rgb, state, reduced)
         paint.alpha = (255 * activity).roundToInt().coerceIn(0,255)
-        canvas.drawBitmap(glass, null, android.graphics.RectF((96-radius).toFloat(), (96-radius).toFloat(), (96+radius).toFloat(), (96+radius).toFloat()), paint)
+        glassRect.set((96 - radius).toFloat(), (96 - radius).toFloat(), (96 + radius).toFloat(), (96 + radius).toFloat())
+        canvas.drawBitmap(glass, null, glassRect, paint)
         canvas.restoreToCount(save)
     }
-    private fun drawMist(canvas: NativeCanvas, time: Double, strength: Double, listening: Boolean, rgb: DoubleArray) {
+    private fun drawActiveHalo(
+        canvas: NativeCanvas,
+        time: Double,
+        l: Double,
+        t: Double,
+        s: Double,
+        input: Double,
+        output: Double,
+        rgb: DoubleArray,
+        state: VoiceAuraState,
+        reduced: Boolean,
+    ) {
+        if (state == VoiceAuraState.INACTIVE || state == VoiceAuraState.ERROR) return
+        val liveLevel = max(input, output)
+        val breath = if (reduced) 0.0 else 0.5 + 0.5 * sin(time * 2.8)
+        val isSmall = currentProfile == OpalProfile.SMALL
+        val ringBoost = if (isSmall) 1.35 else 1.0
+        val ringRadius = (radius + (7.5 + 10.5 * liveLevel + 4.5 * breath) * ringBoost).coerceAtMost(91.0).toFloat()
+        val ringAlpha = ((88.0 + 115.0 * liveLevel + 32.0 * breath) * (l + t * 0.85 + s) * activity).coerceIn(0.0, 225.0)
+        // Soft radial aura ring behind the glass sphere so the Orbit aura stays unmistakable on both light & dark themes.
+        glowPaint.shader = RadialGradient(
+            96f,
+            96f,
+            (ringRadius + 14f).coerceAtMost(95f),
+            intArrayOf(
+                argb(ringAlpha * 0.72, rgb[0], rgb[1], rgb[2]),
+                argb(ringAlpha * 0.42, rgb[0], rgb[1], rgb[2]),
+                0,
+            ),
+            floatArrayOf((radius.toFloat() / (ringRadius + 14f)).coerceIn(0.25f, 0.72f), 0.76f, 1f),
+            Shader.TileMode.CLAMP,
+        )
+        canvas.drawCircle(96f, 96f, (ringRadius + 14f).coerceAtMost(95f), glowPaint)
+        glowPaint.shader = null
+
+        ribbonPaint.maskFilter = null
+        ribbonPaint.strokeWidth = (if (isSmall) 4.2f else 3.0f) + (liveLevel * 2.4).toFloat()
+        ribbonPaint.color = argb(ringAlpha * 0.85, rgb[0], rgb[1], rgb[2])
+        canvas.drawCircle(96f, 96f, ringRadius, ribbonPaint)
+    }
+
+    private fun drawMist(canvas: NativeCanvas, time: Double, strength: Double, listening: Boolean, rgb: DoubleArray, reduced: Boolean) {
         if (strength < .002) return
         val drift = time * .58; val ca = cos(drift); val sa = sin(drift); val cb = cos(.83*drift); val sb = sin(.83*drift)
         val history = if (listening) inputHistory else outputHistory
+        // Keep a living breathing floor while listening so the Orbit Aura never vanishes during brief pauses.
+        val listeningFloor = if (reduced) 0.24 else 0.28 + 0.09 * sin(time * 2.4)
         for (p in haze) {
             val delay = p.d * if (listening) .05 else .22
             val newer = (index - floor(delay).toInt() + 96) % 96
             val from = history[newer]; val to = history[(newer + 95) % 96]
-            val level = from + (to-from) * (delay % 1)
+            val rawLevel = from + (to - from) * (delay % 1)
+            val level = if (listening) max(rawLevel, listeningFloor) else max(rawLevel, 0.22)
             val billow = .55 + .21*(p.c2*ca+p.s2*sa) + .13*(p.c3*cb-p.s3*sb) - .08*p.y + .03*p.x
-            val spread = (6.5 + (11.5 + 23*level)*billow + 9.5*level) * if (currentProfile == OpalProfile.SMALL) 1.65 else 1.0
-            val density = exp(-1.85*(p.d/spread).pow(2)); val edge = clamp((reach-p.d)/8)
+            val spread = (8.5 + (13.0 + 24.0*level)*billow + 10.5*level) * if (currentProfile == OpalProfile.SMALL) 1.85 else 1.1
+            val density = exp(-1.65*(p.d/spread).pow(2)); val edge = clamp((reach-p.d)/8)
             val pearl = exp(-p.d/4.5)*(.22 + .25*level)
-            val intensity = if (listening) .86*sqrt(level) else .16 + .61*level
-            mistPixels[p.index] = argb(255*strength*edge*edge*density*intensity*(.74+.38*billow)*activity,
+            val intensity = if (listening) .28 + .72*sqrt(level) else .24 + .64*level
+            mistPixels[p.index] = argb(255*strength*edge*edge*density*intensity*(.78+.38*billow)*activity,
                 rgb[0]+(255-rgb[0])*pearl, rgb[1]+(244-rgb[1])*pearl, rgb[2]+(213-rgb[2])*pearl)
         }
         mist.setPixels(mistPixels, 0, 96, 0, 0, 96, 96)
         paint.alpha = 255
-        canvas.drawBitmap(mist, null, android.graphics.RectF(0f,0f,192f,192f), paint)
+        canvas.drawBitmap(mist, null, mistRect, paint)
     }
 
     private fun drawRibbon(canvas: NativeCanvas, time: Double, l: Double, t: Double, s: Double, input: Double, voice: Double, rgb: DoubleArray) {
-        val line = Path(); val fold = Path(); val depth = 192*(.018+.034*l+.064*s)
+        linePath.rewind(); foldPath.rewind()
+        val depth = 192*(.018+.034*l+.064*s)
         fun point(f: Double): Pair<Float, Float> {
             val angle = (2*f-1)*PI*(1+t)/2
             val x = (1.09-.39*t)*sin(angle)
@@ -224,28 +283,25 @@ private class NativeOpal {
         for (k in 0..160) {
             val f = k/160.0; val (x,y) = point(f)
             val offset = (depth*(.71+.29*cos(2*PI*(f-.5)))).toFloat()
-            if (k == 0) { line.moveTo(x,y); fold.moveTo(x,y+offset) } else { line.lineTo(x,y); fold.lineTo(x,y+offset) }
+            if (k == 0) { linePath.moveTo(x,y); foldPath.moveTo(x,y+offset) } else { linePath.lineTo(x,y); foldPath.lineTo(x,y+offset) }
         }
         val save = canvas.save()
-        val clip = Path().apply { addCircle(96f,96f,95.25f,Path.Direction.CW) }
-        canvas.clipPath(clip)
-        fun stroke(path: Path, width: Float, color: Int, blur: Float) {
+        canvas.clipPath(clipPath)
+        fun stroke(path: Path, width: Float, color: Int, filter: BlurMaskFilter) {
             ribbonPaint.strokeWidth = width; ribbonPaint.color = color
-            ribbonPaint.maskFilter = BlurMaskFilter(blur, BlurMaskFilter.Blur.NORMAL)
+            ribbonPaint.maskFilter = filter
             canvas.drawPath(path, ribbonPaint)
         }
-        stroke(fold,12f,argb(76.5,12.0,16.0,35.0),4.5f)
-        stroke(line,14f,argb(229.5,rgb[0],rgb[1],rgb[2]),6.5f)
-        stroke(fold,2.5f,argb(255*(.18+.14*s),247.0,245.0,245.0),1.5f)
-        stroke(line,6f,argb(130.0,255.0,248.0,246.0),2.5f)
-        stroke(line,1.35f,argb(237.0,255.0,253.0,249.0),.7f)
+        stroke(foldPath,12f,argb(76.5,12.0,16.0,35.0),blurFoldShadow)
+        stroke(linePath,14f,argb(229.5,rgb[0],rgb[1],rgb[2]),blurLineGlow)
+        stroke(foldPath,2.5f,argb(255*(.18+.14*s),247.0,245.0,245.0),blurFoldSheen)
+        stroke(linePath,6f,argb(130.0,255.0,248.0,246.0),blurLineCore)
+        stroke(linePath,1.35f,argb(237.0,255.0,253.0,249.0),blurLineEdge)
         val f = (time*.22+.21)%1; val (x,y) = point(f)
         val seam = clamp(min(f,1-f)*13); val highlight = t*t*(t+(1-t)*seam)
         if (highlight > .002) {
-            val glow = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                shader = RadialGradient(x,y,7f,intArrayOf(argb(255*highlight,255.0,255.0,255.0),argb(255*highlight*.85,255.0,255.0,255.0),0),floatArrayOf(0f,.24f,1f),Shader.TileMode.CLAMP)
-            }
-            canvas.drawCircle(x,y,7f,glow)
+            glowPaint.shader = RadialGradient(x,y,7f,intArrayOf(argb(255*highlight,255.0,255.0,255.0),argb(255*highlight*.85,255.0,255.0,255.0),0),floatArrayOf(0f,.24f,1f),Shader.TileMode.CLAMP)
+            canvas.drawCircle(x,y,7f,glowPaint)
         }
         canvas.restoreToCount(save)
     }

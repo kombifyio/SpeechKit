@@ -65,4 +65,22 @@
     <string name="hybrid_audio_permission_required">Erlaube den Mikrofonzugriff, um diese Datei mit der Google-Spracherkennung auf diesem Gerät zu transkribieren.</string>
     <string name="hybrid_audio_model_unavailable">Für diese Sprache ist auf diesem Gerät kein Google-Sprachmodell zum Download verfügbar.</string>
     <string name="hybrid_audio_local_required">Für Transkription mit einem eigenen Gemini-Schlüssel wähle einen Modus, der die Verarbeitung auf dem Gerät erlaubt.</string>
+    <string name="hybrid_error_unavailable">Für diesen Modus ist derzeit kein erlaubtes KI-Modell verfügbar.</string>
+    <string name="hybrid_error_authorization">Authentifizierung oder App Check fehlgeschlagen. Prüfe die Verbindungseinstellungen.</string>
+    <string name="hybrid_error_policy_denied">Durch den aktuellen Lokal-Modus oder die Netzwerk-Richtlinie blockiert.</string>
+    <string name="hybrid_error_safety">Die Anfrage konnte aufgrund von Sicherheitsrichtlinien nicht beantwortet werden.</string>
+    <string name="hybrid_error_transient">Der KI-Dienst ist vorübergehend nicht erreichbar. Bitte versuche es erneut.</string>
+    <string name="hybrid_error_interrupted">Die Anfrage wurde vor dem Abschluss unterbrochen.</string>
+    <string name="hybrid_readiness_title">On-Device-KI (Gemini Nano)</string>
+    <string name="hybrid_readiness_checking">Prüfe lokales Modell…</string>
+    <string name="hybrid_readiness_available">Auf diesem Gerät bereit</string>
+    <string name="hybrid_readiness_downloadable">Zum Download verfügbar</string>
+    <string name="hybrid_readiness_downloading">Lokales Modell wird heruntergeladen…</string>
+    <string name="hybrid_readiness_unavailable">Auf diesem Gerät nicht verfügbar</string>
+    <string name="hybrid_readiness_cloud_fallback">Cloud übernimmt KI-Textaktionen · Diktat läuft lokal</string>
+    <string name="hybrid_readiness_local_dictation_only">Von AICore auf diesem Gerät nicht unterstützt · Diktat läuft lokal</string>
+    <string name="hybrid_readiness_unknown">Status unbekannt</string>
+    <string name="hybrid_download_progress">%1$d / %2$d MB (%3$d%%)</string>
+    <string name="hybrid_download_bytes">%1$d MB heruntergeladen</string>
+    <string name="home_stat_keyboard_inactive">Aus</string>
 </resources>

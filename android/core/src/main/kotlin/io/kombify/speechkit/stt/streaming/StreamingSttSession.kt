@@ -1,6 +1,7 @@
 package io.kombify.speechkit.stt.streaming
 
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.StateFlow
 
 /**
  * Transport-agnostic streaming dictation session, mirroring the Go kernel's
@@ -31,6 +32,13 @@ interface StreamingSttSession {
      * extension: the Go kernel always receives pushed PCM.
      */
     val capturesOwnAudio: Boolean get() = false
+
+    /**
+     * Optional normalized live microphone level (`0f..1f`) published by sessions
+     * that capture their own audio (e.g. Android `SpeechRecognizer.onRmsChanged`).
+     * Decorators forward the delegate's flow.
+     */
+    val inputLevel: StateFlow<Float>? get() = null
 
     /** Begins a new segment. Only valid when no segment is active. */
     suspend fun startSegment(options: DictationSegmentOptions = DictationSegmentOptions())

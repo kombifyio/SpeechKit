@@ -1,6 +1,8 @@
 package io.kombify.speechkit.app.ui
 
 import android.Manifest
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -18,6 +20,23 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.AudioFile
+import androidx.compose.material.icons.rounded.AutoAwesome
+import androidx.compose.material.icons.rounded.Bookmarks
+import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.ChevronRight
+import androidx.compose.material.icons.rounded.ContentCopy
+import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.Edit
+import androidx.compose.material.icons.rounded.GraphicEq
+import androidx.compose.material.icons.rounded.Home
+import androidx.compose.material.icons.rounded.Mic
+import androidx.compose.material.icons.rounded.Science
+import androidx.compose.material.icons.rounded.Screenshot
+import androidx.compose.material.icons.rounded.Settings
+import androidx.compose.material.icons.rounded.Spellcheck
+import androidx.compose.material.icons.rounded.Summarize
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -26,6 +45,7 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.contentDescription
@@ -33,14 +53,26 @@ import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import dagger.hilt.android.AndroidEntryPoint
+import io.kombify.speechkit.app.hybrid.HybridActivity
+import io.kombify.speechkit.app.hybrid.HybridRuntime
+import io.kombify.speechkit.app.hybrid.readinessLabel
 import io.kombify.speechkit.app.ui.dev.DictationTestScreen
 import io.kombify.speechkit.app.ui.dev.VoiceAgentTestScreen
 import io.kombify.speechkit.app.ui.theme.SpeechKitTheme
-import io.kombify.speechkit.app.ui.onboarding.KeyboardOnboardingWizard
+import io.kombify.speechkit.app.ui.onboarding.GettingStartedCard
 import io.kombify.speechkit.app.ui.onboarding.KeyboardSetupChecker
+import io.kombify.speechkit.app.ui.onboarding.SpeechKitOnboardingFlow
+import io.kombify.speechkit.hybrid.DeviceReadiness
+import io.kombify.speechkit.hybrid.DownloadProgress
+import io.kombify.speechkit.store.ListOpts
+import io.kombify.speechkit.store.OperationReceipt
+import io.kombify.speechkit.store.QuickNote
+import io.kombify.speechkit.store.RoomStore
+import io.kombify.speechkit.store.Transcription
 import timber.log.Timber
 import androidx.compose.ui.res.stringResource
 import io.kombify.speechkit.BuildConfig
@@ -70,6 +102,8 @@ import androidx.compose.foundation.layout.size
 import io.kombify.speechkit.app.keyboard.KeyboardAgentPreferences
 import io.kombify.speechkit.app.keyboard.KeyboardIconChoice
 import io.kombify.speechkit.app.keyboard.KeyboardIconPreferences
+import io.kombify.speechkit.app.keyboard.KeyboardStripAction
+import io.kombify.speechkit.app.keyboard.KeyboardStripPreferences
 import io.kombify.speechkit.app.keyboard.iconChoicesFor
 import io.kombify.speechkit.app.build.ShippedDefaults
 import io.kombify.speechkit.app.companion.CompanionPackage
@@ -155,7 +189,10 @@ private fun SpeechKitApp(
 ) {
     val context = LocalContext.current
     val prefs = remember { context.getSharedPreferences("speechkit_app", Context.MODE_PRIVATE) }
-    var onboardingComplete by remember { mutableStateOf(prefs.getBoolean("onboarding_done", false)) }
+    var showOnboarding by remember { mutableStateOf(!prefs.getBoolean("onboarding_done", false)) }
+    var onboardingStartStep by remember { mutableIntStateOf(0) }
+    var gettingStartedDismissed by remember { mutableStateOf(prefs.getBoolean("getting_started_dismissed_v2", false)) }
+    var onboardingConnectRequested by remember { mutableStateOf(false) }
     var selectedTab by remember { mutableIntStateOf(0) }
     LaunchedEffect(connectCloudRequested) {
         if (connectCloudRequested) selectedTab = 2
@@ -164,13 +201,21 @@ private fun SpeechKitApp(
         if (connectionSettingsRequest > 0) selectedTab = 2
     }
 
-    // Live-refresh keyboard status on resume from system settings.
+    // Live-refresh keyboard status and auto-adopt Companion on resume.
     var isKeyboardEnabled by remember { mutableStateOf(KeyboardSetupChecker.isKeyboardEnabled(context)) }
+    var connectionVersion by remember { mutableIntStateOf(0) }
+    val appScope = rememberCoroutineScope()
     val lifecycleOwner = androidx.compose.ui.platform.LocalLifecycleOwner.current
     DisposableEffect(lifecycleOwner) {
         val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
             if (event == androidx.lifecycle.Lifecycle.Event.ON_RESUME) {
                 isKeyboardEnabled = KeyboardSetupChecker.isKeyboardEnabled(context)
+                connectionVersion += 1
+                appScope.launch {
+                    if (io.kombify.speechkit.app.di.autoConnectCompanionIfUnselected(context, companionProvisioner)) {
+                        connectionVersion += 1
+                    }
+                }
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -195,32 +240,26 @@ private fun SpeechKitApp(
                     selected = selectedTab == 0,
                     onClick = { selectedTab = 0 },
                     label = { Text(stringResource(R.string.nav_home)) },
-                    icon = {},
+                    icon = { Icon(Icons.Rounded.Home, contentDescription = null) },
                 )
                 NavigationBarItem(
                     selected = selectedTab == 1,
                     onClick = { selectedTab = 1 },
                     label = { Text(stringResource(R.string.nav_library)) },
-                    icon = {},
+                    icon = { Icon(Icons.Rounded.Bookmarks, contentDescription = null) },
                 )
                 NavigationBarItem(
                     selected = selectedTab == 2,
                     onClick = { selectedTab = 2 },
                     label = { Text(stringResource(R.string.nav_settings)) },
-                    icon = {},
+                    icon = { Icon(Icons.Rounded.Settings, contentDescription = null) },
                 )
                 if (ShippedDefaults.showLabTabs) {
                     NavigationBarItem(
                         selected = selectedTab == 3,
                         onClick = { selectedTab = 3 },
-                        label = { Text(stringResource(R.string.nav_dev)) },
-                        icon = {},
-                    )
-                    NavigationBarItem(
-                        selected = selectedTab == 4,
-                        onClick = { selectedTab = 4 },
-                        label = { Text(stringResource(R.string.nav_voice)) },
-                        icon = {},
+                        label = { Text(stringResource(R.string.nav_test)) },
+                        icon = { Icon(Icons.Rounded.Science, contentDescription = null) },
                     )
                 }
             }
@@ -234,195 +273,69 @@ private fun SpeechKitApp(
             // Onboarding owns the home tab only. Every other tab stays
             // reachable while it runs, so a stalled setup can still be
             // worked around from Settings.
-            if (!onboardingComplete && selectedTab == 0) {
-                OnboardingFlow(
+            if (showOnboarding && selectedTab == 0) {
+                val isCloudConnected = remember(connectionVersion) {
+                    StoredServerProfile.cloudSelected(context) &&
+                        !StoredServerProfile.loadCloud(context)?.bearerToken.isNullOrBlank()
+                }
+                SpeechKitOnboardingFlow(
+                    initialStep = onboardingStartStep,
                     isKeyboardEnabled = isKeyboardEnabled,
+                    isCloudConnected = isCloudConnected,
+                    onConnectCloud = {
+                        onboardingStartStep = 3
+                        onboardingConnectRequested = true
+                        selectedTab = 2
+                    },
                     onComplete = {
                         prefs.edit().putBoolean("onboarding_done", true).apply()
-                        onboardingComplete = true
+                        showOnboarding = false
                     },
                 )
             } else {
                 when (selectedTab) {
-                    0 -> HomeTab(onOpenVoiceAgent = { selectedTab = 4 })
-                    1 -> LibraryTab()
+                    0 -> HomeTab(
+                        isKeyboardEnabled = isKeyboardEnabled,
+                        profileSource = profileSource,
+                        connectionVersion = connectionVersion,
+                        showGettingStarted = !gettingStartedDismissed,
+                        onOpenOnboarding = { step ->
+                            onboardingStartStep = step
+                            showOnboarding = true
+                        },
+                        onDismissGettingStarted = {
+                            prefs.edit().putBoolean("getting_started_dismissed_v2", true).apply()
+                            gettingStartedDismissed = true
+                        },
+                        onOpenSettings = { selectedTab = 2 },
+                        onOpenHybrid = {
+                            if (BuildConfig.HYBRID_ENABLED) HybridActivity.open(context)
+                            else selectedTab = 2
+                        },
+                    )
+                    1 -> LibraryTab(profileSource = profileSource)
                     2 -> SettingsTab(
                         companionProvisioner = companionProvisioner,
-                        connectCloudRequested = connectCloudRequested,
+                        connectCloudRequested = connectCloudRequested || onboardingConnectRequested,
                         onConnectSucceeded = {
+                            onboardingConnectRequested = false
                             onConnectCloudConsumed()
-                            if (!onboardingComplete) selectedTab = 0
+                            connectionVersion += 1
+                            if (showOnboarding) selectedTab = 0
                         },
-                        onConnectAbandoned = onConnectCloudConsumed,
-                    )
-                    3 -> DictationTestScreen(profileSource)
-                    4 -> VoiceAgentTestScreen(profileSource)
-                }
-            }
-        }
-    }
-}
-
-// --- Onboarding Flow with Mode Explanation ---
-
-@Composable
-private fun OnboardingFlow(
-    isKeyboardEnabled: Boolean,
-    onComplete: () -> Unit,
-) {
-    val context = LocalContext.current
-    var step by remember { mutableIntStateOf(0) }
-
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .verticalScroll(rememberScrollState())
-            .padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(16.dp),
-    ) {
-        when (step) {
-            0 -> {
-                // Step 1: Welcome + Mode Explanation
-                Text(
-                    stringResource(R.string.onboarding_welcome),
-                    style = MaterialTheme.typography.headlineMedium,
-                    fontWeight = FontWeight.Bold,
-                )
-                Text(
-                    stringResource(R.string.onboarding_intro),
-                    style = MaterialTheme.typography.bodyLarge,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-
-                Spacer(Modifier.height(8.dp))
-
-                ModeCard(
-                    title = stringResource(R.string.mode_dictate),
-                    description = stringResource(R.string.onboarding_dictate_body),
-                    icon = "Mic",
-                    requirement = stringResource(R.string.onboarding_dictate_requirement),
-                    isAvailable = true,
-                )
-                ModeCard(
-                    title = stringResource(R.string.mode_assist),
-                    description = stringResource(R.string.onboarding_assist_body),
-                    icon = "Sparkle",
-                    requirement = stringResource(R.string.onboarding_assist_requirement),
-                    isAvailable = true,
-                )
-                ModeCard(
-                    title = stringResource(R.string.mode_voice_agent),
-                    description = stringResource(R.string.onboarding_voice_agent_body),
-                    icon = "Waveform",
-                    requirement = stringResource(R.string.onboarding_voice_agent_requirement),
-                    isAvailable = true,
-                )
-
-                Spacer(Modifier.height(16.dp))
-
-                Text(
-                    stringResource(R.string.onboarding_modes_note),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-
-                Button(
-                    onClick = { step = 1 },
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Text(stringResource(R.string.onboarding_setup_keyboard))
-                }
-            }
-            1 -> {
-                // Step 2: Keyboard Setup
-                // Re-read on every resume, not once. These were remembered on
-                // first composition, so selecting the keyboard in system
-                // settings and coming back left the wizard looking at the state
-                // from before the trip - the step could never complete, and
-                // with the tab bar gated on onboarding that was a dead end.
-                var isSelected by remember { mutableStateOf(KeyboardSetupChecker.isKeyboardSelected(context)) }
-                val stepLifecycle = androidx.compose.ui.platform.LocalLifecycleOwner.current
-                DisposableEffect(stepLifecycle) {
-                    val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
-                        if (event == androidx.lifecycle.Lifecycle.Event.ON_RESUME) {
-                            isSelected = KeyboardSetupChecker.isKeyboardSelected(context)
-                        }
-                    }
-                    stepLifecycle.lifecycle.addObserver(observer)
-                    onDispose { stepLifecycle.lifecycle.removeObserver(observer) }
-                }
-
-                KeyboardOnboardingWizard(
-                    isKeyboardEnabled = isKeyboardEnabled,
-                    isKeyboardSelected = isSelected,
-                    onComplete = onComplete,
-                    onBack = { step = 0 },
-                )
-            }
-        }
-    }
-}
-
-@Composable
-private fun ModeCard(
-    title: String,
-    description: String,
-    icon: String,
-    requirement: String,
-    isAvailable: Boolean,
-) {
-    Card(
-        modifier = Modifier.fillMaxWidth(),
-        colors = CardDefaults.cardColors(
-            containerColor = if (isAvailable) MaterialTheme.colorScheme.surfaceContainerHigh
-            else MaterialTheme.colorScheme.surfaceContainerLow,
-        ),
-    ) {
-        Column(modifier = Modifier.padding(16.dp)) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(12.dp),
-            ) {
-                // Icon placeholder
-                Box(
-                    modifier = Modifier
-                        .size(40.dp)
-                        .clip(RoundedCornerShape(10.dp))
-                        .background(
-                            if (isAvailable) MaterialTheme.colorScheme.primaryContainer
-                            else MaterialTheme.colorScheme.surfaceVariant
-                        ),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Text(
-                        text = when (icon) {
-                            "Mic" -> "\uD83C\uDFA4"
-                            "Sparkle" -> "\u2728"
-                            "Waveform" -> "\uD83C\uDF99"
-                            else -> ""
+                        onConnectAbandoned = {
+                            onboardingConnectRequested = false
+                            onConnectCloudConsumed()
                         },
-                        style = MaterialTheme.typography.titleLarge,
+                        onOpenOnboarding = {
+                            onboardingStartStep = 0
+                            showOnboarding = true
+                            selectedTab = 0
+                        },
                     )
-                }
-                Column {
-                    Text(title, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
-                    if (!isAvailable) {
-                        Text(
-                            stringResource(R.string.onboarding_coming_soon),
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
+                    3 -> TestToolsTab(profileSource = profileSource)
                 }
             }
-            Spacer(Modifier.height(8.dp))
-            Text(description, style = MaterialTheme.typography.bodySmall)
-            Spacer(Modifier.height(4.dp))
-            Text(
-                requirement,
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.primary,
-            )
         }
     }
 }
@@ -430,7 +343,73 @@ private fun ModeCard(
 // --- Home Tab (Dashboard) ---
 
 @Composable
-private fun HomeTab(onOpenVoiceAgent: () -> Unit = {}) {
+private fun HomeTab(
+    isKeyboardEnabled: Boolean,
+    profileSource: ConnectionProfileSource,
+    connectionVersion: Int = 0,
+    showGettingStarted: Boolean = true,
+    onOpenOnboarding: (Int) -> Unit = {},
+    onDismissGettingStarted: () -> Unit = {},
+    onOpenSettings: () -> Unit = {},
+    onOpenHybrid: () -> Unit = {},
+) {
+    val context = LocalContext.current
+    val selection = remember(context) { StoredConnectionSelection(context) }
+    val snapshot = remember(connectionVersion) { selection.snapshot(ShippedDefaults.shippedProfile()) }
+    var transcriptCount by remember { mutableIntStateOf(0) }
+    var assistCount by remember { mutableIntStateOf(0) }
+    var deviceReadiness by remember { mutableStateOf<DeviceReadiness?>(null) }
+    var deviceModelName by remember { mutableStateOf("") }
+    var downloadingModel by remember { mutableStateOf(false) }
+    var downloadCurrentBytes by remember { mutableLongStateOf(0L) }
+    var downloadTotalBytes by remember { mutableLongStateOf(0L) }
+    val homeScope = rememberCoroutineScope()
+
+    suspend fun refreshDeviceReadiness() {
+        if (!HybridRuntime.isFirebaseConfigured()) return
+        val (readiness, modelName) = withContext(Dispatchers.IO) {
+            val model = runCatching { HybridRuntime.model(context) }.getOrNull()
+            val state = runCatching { model?.readiness() }.getOrNull() ?: DeviceReadiness.UNAVAILABLE
+            val name = if (state == DeviceReadiness.AVAILABLE) {
+                runCatching { model?.deviceModelNameOrNull() }.getOrNull().orEmpty()
+            } else ""
+            state to name
+        }
+        deviceReadiness = readiness
+        deviceModelName = modelName
+    }
+
+    LaunchedEffect(Unit) {
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val store = RoomStore(context)
+                try {
+                    val scope = HybridRuntime.scope(profileSource.currentProfile())
+                    val ops = store.listOperations("device") +
+                        if (scope != "device") store.listOperations(scope) else emptyList()
+                    val tCount = store.transcriptionCount()
+                    val aCount = ops.count { it.state == "completed" && it.content.isNotBlank() && it.source != "remote_agent" }
+                    tCount to aCount
+                } finally {
+                    store.close()
+                }
+            }.onSuccess { (t, a) ->
+                transcriptCount = t
+                assistCount = a
+            }
+        }
+        refreshDeviceReadiness()
+    }
+
+    val activeModeLabel = when (snapshot.mode) {
+        ConnectionMode.FIREBASE -> stringResource(R.string.connection_setup_firebase)
+        ConnectionMode.BYOK -> stringResource(R.string.connection_setup_gemini)
+        ConnectionMode.KOMBIFY_CLOUD -> stringResource(R.string.settings_connection_mode_cloud)
+        ConnectionMode.SELF_HOST -> stringResource(R.string.settings_connection_mode_self_host)
+        ConnectionMode.SPEECHKIT_ORIGIN -> stringResource(R.string.settings_connection_mode_origin)
+        ConnectionMode.ON_DEVICE -> stringResource(R.string.connection_setup_local)
+    }
+
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -440,31 +419,181 @@ private fun HomeTab(onOpenVoiceAgent: () -> Unit = {}) {
     ) {
         Text(stringResource(R.string.home_title), style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
 
+        if (showGettingStarted) {
+            val keyboardComplete = remember(isKeyboardEnabled, connectionVersion) {
+                KeyboardSetupChecker.isSetupComplete(context)
+            }
+            val micGranted = remember(connectionVersion) {
+                ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+            }
+            GettingStartedCard(
+                keyboardComplete = keyboardComplete,
+                micGranted = micGranted,
+                connectionReady = snapshot.mode == ConnectionMode.KOMBIFY_CLOUD ||
+                    snapshot.mode == ConnectionMode.SELF_HOST ||
+                    snapshot.mode == ConnectionMode.BYOK ||
+                    snapshot.mode == ConnectionMode.FIREBASE ||
+                    snapshot.revision > 0,
+                hasFirstUse = transcriptCount > 0 || assistCount > 0,
+                onOpenStep = onOpenOnboarding,
+                onDismiss = onDismissGettingStarted,
+            )
+        }
+
         // Status Cards
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            StatCard(stringResource(R.string.home_stat_keyboard), stringResource(R.string.home_stat_keyboard_active), Modifier.weight(1f))
-            StatCard(stringResource(R.string.home_stat_mode), stringResource(R.string.mode_dictate), Modifier.weight(1f))
+            StatCard(
+                label = stringResource(R.string.home_stat_keyboard),
+                value = stringResource(
+                    if (isKeyboardEnabled) R.string.home_stat_keyboard_active
+                    else R.string.home_stat_keyboard_inactive,
+                ),
+                modifier = Modifier.weight(1f),
+            )
+            StatCard(
+                label = stringResource(R.string.home_stat_mode),
+                value = activeModeLabel,
+                modifier = Modifier.weight(1f),
+            )
         }
 
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            StatCard(stringResource(R.string.home_stat_transcripts), "0", Modifier.weight(1f))
-            StatCard(stringResource(R.string.home_stat_assist), "0", Modifier.weight(1f))
+            StatCard(stringResource(R.string.home_stat_transcripts), transcriptCount.toString(), Modifier.weight(1f))
+            StatCard(stringResource(R.string.home_stat_assist), assistCount.toString(), Modifier.weight(1f))
         }
 
-        Spacer(Modifier.height(8.dp))
+        if (BuildConfig.HYBRID_ENABLED) {
+            val firebaseConfigured = HybridRuntime.isFirebaseConfigured()
+            val readinessSubtitle = when {
+                !firebaseConfigured -> stringResource(R.string.hybrid_title)
+                downloadingModel && downloadTotalBytes > 0L -> {
+                    val downloadedMb = (downloadCurrentBytes / (1024L * 1024L)).toInt()
+                    val totalMb = (downloadTotalBytes / (1024L * 1024L)).coerceAtLeast(1L).toInt()
+                    val pct = ((downloadCurrentBytes * 100L) / downloadTotalBytes).toInt().coerceIn(0, 100)
+                    stringResource(R.string.hybrid_download_progress, downloadedMb, totalMb, pct)
+                }
+                downloadingModel && downloadCurrentBytes > 0L -> {
+                    stringResource(R.string.hybrid_download_bytes, (downloadCurrentBytes / (1024L * 1024L)).toInt())
+                }
+                downloadingModel -> stringResource(R.string.hybrid_readiness_downloading)
+                deviceReadiness == DeviceReadiness.AVAILABLE -> {
+                    val base = context.readinessLabel(deviceReadiness)
+                    if (deviceModelName.isNotBlank()) "$base · $deviceModelName" else base
+                }
+                deviceReadiness == DeviceReadiness.UNAVAILABLE -> stringResource(
+                    if (snapshot.mode != ConnectionMode.ON_DEVICE) R.string.hybrid_readiness_cloud_fallback
+                    else R.string.hybrid_readiness_local_dictation_only,
+                )
+                else -> context.readinessLabel(deviceReadiness)
+            }
+            ElevatedCard(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable(onClick = onOpenHybrid),
+            ) {
+                Column(
+                    modifier = Modifier.padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        Icon(
+                            imageVector = if (deviceReadiness == DeviceReadiness.AVAILABLE) Icons.Rounded.CheckCircle else Icons.Rounded.AutoAwesome,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary,
+                        )
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = stringResource(R.string.hybrid_readiness_title),
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.Medium,
+                            )
+                            Text(
+                                text = readinessSubtitle,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        Icon(Icons.Rounded.ChevronRight, contentDescription = null)
+                    }
+                    if (firebaseConfigured && downloadingModel) {
+                        if (downloadTotalBytes > 0L) {
+                            val fraction = (downloadCurrentBytes.toFloat() / downloadTotalBytes.toFloat()).coerceIn(0f, 1f)
+                            LinearProgressIndicator(progress = { fraction }, modifier = Modifier.fillMaxWidth())
+                        } else {
+                            LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                        }
+                    } else if (firebaseConfigured && deviceReadiness == DeviceReadiness.DOWNLOADABLE) {
+                        FilledTonalButton(
+                            onClick = {
+                                if (downloadingModel) return@FilledTonalButton
+                                downloadingModel = true
+                                downloadTotalBytes = 0L
+                                downloadCurrentBytes = 0L
+                                homeScope.launch {
+                                    try {
+                                        val model = withContext(Dispatchers.IO) { HybridRuntime.model(context) }
+                                        model.download { progress ->
+                                            when (progress) {
+                                                is DownloadProgress.Started -> {
+                                                    downloadTotalBytes = progress.bytes
+                                                    downloadCurrentBytes = 0L
+                                                }
+                                                is DownloadProgress.Progress -> {
+                                                    downloadCurrentBytes = progress.bytes
+                                                }
+                                                DownloadProgress.Completed -> Unit
+                                            }
+                                        }
+                                    } catch (cancelled: CancellationException) {
+                                        throw cancelled
+                                    } catch (_: Exception) {
+                                        // Surface actual post-attempt state via refreshDeviceReadiness().
+                                    } finally {
+                                        downloadingModel = false
+                                        refreshDeviceReadiness()
+                                    }
+                                }
+                            },
+                        ) {
+                            Icon(Icons.Rounded.Download, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text(stringResource(R.string.hybrid_download))
+                        }
+                    }
+                }
+            }
+        }
 
         // Quick Actions
         Text(stringResource(R.string.home_quick_actions), style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Medium)
 
-        QuickActionRow(stringResource(R.string.mode_dictate), stringResource(R.string.home_dictate_desc)) {}
-        QuickActionRow(stringResource(R.string.mode_assist), stringResource(R.string.home_assist_desc)) {}
-        QuickActionRow(stringResource(R.string.mode_voice_agent), stringResource(R.string.home_voice_agent_desc)) { onOpenVoiceAgent() }
+        QuickActionRow(
+            title = stringResource(R.string.mode_dictate),
+            description = stringResource(R.string.home_dictate_desc),
+            icon = Icons.Rounded.Mic,
+            onClick = onOpenSettings,
+        )
+        QuickActionRow(
+            title = stringResource(R.string.hybrid_title),
+            description = stringResource(R.string.home_assist_desc),
+            icon = Icons.Rounded.AutoAwesome,
+            onClick = onOpenHybrid,
+        )
+        QuickActionRow(
+            title = stringResource(R.string.mode_voice_agent),
+            description = stringResource(R.string.home_voice_agent_desc),
+            icon = Icons.Rounded.GraphicEq,
+            onClick = onOpenSettings,
+        )
     }
 }
 
@@ -472,14 +601,20 @@ private fun HomeTab(onOpenVoiceAgent: () -> Unit = {}) {
 private fun StatCard(label: String, value: String, modifier: Modifier = Modifier) {
     Card(modifier = modifier) {
         Column(modifier = Modifier.padding(16.dp)) {
-            Text(value, style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Bold)
+            Text(
+                text = value,
+                style = MaterialTheme.typography.titleLarge,
+                fontWeight = FontWeight.Bold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
             Text(label, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
     }
 }
 
 @Composable
-private fun QuickActionRow(title: String, description: String, onClick: () -> Unit) {
+private fun QuickActionRow(title: String, description: String, icon: ImageVector, onClick: () -> Unit) {
     Card(
         modifier = Modifier
             .fillMaxWidth()
@@ -488,11 +623,14 @@ private fun QuickActionRow(title: String, description: String, onClick: () -> Un
         Row(
             modifier = Modifier.padding(16.dp),
             verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
         ) {
+            Icon(icon, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
             Column(modifier = Modifier.weight(1f)) {
                 Text(title, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Medium)
                 Text(description, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
+            Icon(Icons.Rounded.ChevronRight, contentDescription = null, tint = MaterialTheme.colorScheme.onSurfaceVariant)
         }
     }
 }
@@ -500,10 +638,46 @@ private fun QuickActionRow(title: String, description: String, onClick: () -> Un
 // --- Library Tab ---
 
 @Composable
-private fun LibraryTab() {
+private fun LibraryTab(profileSource: ConnectionProfileSource) {
+    val context = LocalContext.current
+    var libraryTab by remember { mutableIntStateOf(0) }
+    var transcripts by remember { mutableStateOf<List<Transcription>>(emptyList()) }
+    var quickNotes by remember { mutableStateOf<List<QuickNote>>(emptyList()) }
+    var operations by remember { mutableStateOf<List<OperationReceipt>>(emptyList()) }
+
+    LaunchedEffect(libraryTab) {
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val store = RoomStore(context)
+                try {
+                    val scope = HybridRuntime.scope(profileSource.currentProfile())
+                    val t = store.listTranscriptions(ListOpts(limit = 50))
+                    val q = store.listQuickNotes(ListOpts(limit = 50))
+                    val ops = (store.listOperations("device") +
+                        if (scope != "device") store.listOperations(scope) else emptyList())
+                        .filter { it.state == "completed" && it.content.isNotBlank() && it.source != "remote_agent" }
+                        .sortedByDescending { it.updatedAt }
+                        .take(50)
+                    Triple(t, q, ops)
+                } finally {
+                    store.close()
+                }
+            }.onSuccess { (t, q, ops) ->
+                transcripts = t
+                quickNotes = q
+                operations = ops
+            }
+        }
+    }
+
+    fun copyText(text: String) {
+        (context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager)
+            .setPrimaryClip(ClipData.newPlainText("SpeechKit", text))
+    }
+
     Column(
         modifier = Modifier
-            .fillMaxWidth()
+            .fillMaxSize()
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
@@ -514,23 +688,149 @@ private fun LibraryTab() {
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
 
-        // Tabs for different content types
-        var libraryTab by remember { mutableIntStateOf(0) }
         TabRow(selectedTabIndex = libraryTab) {
-            Tab(selected = libraryTab == 0, onClick = { libraryTab = 0 }) { Text(stringResource(R.string.library_tab_transcripts), Modifier.padding(12.dp)) }
-            Tab(selected = libraryTab == 1, onClick = { libraryTab = 1 }) { Text(stringResource(R.string.library_tab_quick_notes), Modifier.padding(12.dp)) }
-            Tab(selected = libraryTab == 2, onClick = { libraryTab = 2 }) { Text(stringResource(R.string.mode_assist), Modifier.padding(12.dp)) }
+            Tab(selected = libraryTab == 0, onClick = { libraryTab = 0 }) {
+                Text(stringResource(R.string.library_tab_transcripts), Modifier.padding(horizontal = 4.dp, vertical = 12.dp), maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+            Tab(selected = libraryTab == 1, onClick = { libraryTab = 1 }) {
+                Text(stringResource(R.string.library_tab_quick_notes), Modifier.padding(horizontal = 4.dp, vertical = 12.dp), maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+            Tab(selected = libraryTab == 2, onClick = { libraryTab = 2 }) {
+                Text(stringResource(R.string.mode_assist), Modifier.padding(horizontal = 4.dp, vertical = 12.dp), maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
         }
 
-        Text(
-            stringResource(R.string.library_empty),
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f),
-            textAlign = TextAlign.Center,
+        Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(top = 32.dp),
-        )
+                .weight(1f)
+                .verticalScroll(rememberScrollState()),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            val items: List<Pair<String, String>> = when (libraryTab) {
+                0 -> transcripts.map { it.provider to it.text }
+                1 -> quickNotes.map { it.provider to it.text }
+                else -> operations.map { op ->
+                    val source = when (op.source) {
+                        "firebase_on_device" -> context.getString(R.string.hybrid_source_device)
+                        "firebase_cloud" -> context.getString(R.string.hybrid_source_firebase)
+                        "speechkit_endpoint" -> context.getString(R.string.hybrid_source_endpoint)
+                        "gemini" -> context.getString(R.string.hybrid_source_gemini)
+                        else -> context.getString(R.string.hybrid_local_result)
+                    }
+                    source to op.content
+                }
+            }
+            if (items.isEmpty()) {
+                Text(
+                    stringResource(R.string.library_empty),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f),
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 32.dp),
+                )
+            } else {
+                items.forEach { (sourceLabel, body) ->
+                    Card(modifier = Modifier.fillMaxWidth()) {
+                        Row(
+                            modifier = Modifier.padding(14.dp),
+                            verticalAlignment = Alignment.Top,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                if (sourceLabel.isNotBlank()) {
+                                    Text(
+                                        text = sourceLabel,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.primary,
+                                    )
+                                }
+                                Text(body, style = MaterialTheme.typography.bodyMedium)
+                            }
+                            IconButton(onClick = { copyText(body) }) {
+                                Icon(Icons.Rounded.ContentCopy, contentDescription = stringResource(R.string.hybrid_copy), modifier = Modifier.size(18.dp))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// --- Test Tools Tab (Debug / Lab builds only, clearly separated from Settings) ---
+
+@Composable
+private fun TestToolsTab(profileSource: ConnectionProfileSource) {
+    val context = LocalContext.current
+    var selectedTool by rememberSaveable { mutableIntStateOf(0) }
+
+    Column(modifier = Modifier.fillMaxSize()) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Text(
+                text = stringResource(R.string.test_tools_title),
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.Bold,
+            )
+            Text(
+                text = stringResource(R.string.test_tools_notice),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                FilterChip(
+                    selected = selectedTool == 0,
+                    onClick = { selectedTool = 0 },
+                    label = { Text(stringResource(R.string.test_tools_dictation)) },
+                )
+                FilterChip(
+                    selected = selectedTool == 1,
+                    onClick = { selectedTool = 1 },
+                    label = { Text(stringResource(R.string.test_tools_voice_agent)) },
+                )
+                if (BuildConfig.HYBRID_ENABLED) {
+                    FilterChip(
+                        selected = selectedTool == 2,
+                        onClick = { selectedTool = 2 },
+                        label = { Text(stringResource(R.string.test_tools_hybrid)) },
+                    )
+                }
+            }
+        }
+        HorizontalDivider()
+        Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+            when (selectedTool) {
+                0 -> DictationTestScreen(profileSource)
+                1 -> VoiceAgentTestScreen(profileSource)
+                else -> Column(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    Text(
+                        text = stringResource(R.string.test_tools_hybrid_desc),
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Button(onClick = { HybridActivity.open(context) }) {
+                        Text(stringResource(R.string.test_tools_hybrid_open))
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -546,6 +846,7 @@ private fun SettingsTab(
     connectCloudRequested: Boolean = false,
     onConnectSucceeded: () -> Unit = {},
     onConnectAbandoned: () -> Unit = {},
+    onOpenOnboarding: () -> Unit = {},
 ) {
     Column(
         modifier = Modifier
@@ -565,13 +866,11 @@ private fun SettingsTab(
             onConnectAbandoned = onConnectAbandoned,
         )
 
-        if (io.kombify.speechkit.BuildConfig.HYBRID_ENABLED) {
-            val hybridContext = LocalContext.current
-            Button(onClick = { io.kombify.speechkit.app.hybrid.HybridActivity.open(hybridContext) }) {
-                Text(stringResource(R.string.hybrid_title))
-            }
-        }
         OnDeviceModelCard(onModeChanged = { modeVersion += 1 })
+
+        DictationLanguageCard()
+
+        KeyboardBarCard()
 
         if (io.kombify.speechkit.app.telemetry.CrashDiagnostics.available()) {
             val diagnosticsContext = LocalContext.current
@@ -632,9 +931,11 @@ private fun SettingsTab(
                 settingsLifecycle.lifecycle.addObserver(obs)
                 onDispose { settingsLifecycle.lifecycle.removeObserver(obs) }
             }
-            Column(modifier = Modifier.padding(16.dp)) {
+            Column(
+                modifier = Modifier.padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
                 Text(stringResource(R.string.settings_keyboard_title), style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Medium)
-                Spacer(Modifier.height(4.dp))
                 Text(
                     stringResource(
                         if (enabled) R.string.settings_keyboard_enabled
@@ -644,6 +945,17 @@ private fun SettingsTab(
                     color = if (enabled) MaterialTheme.colorScheme.primary
                     else MaterialTheme.colorScheme.error,
                 )
+                Text(
+                    stringResource(R.string.onboarding_replay_subtitle),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                OutlinedButton(
+                    onClick = onOpenOnboarding,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text(stringResource(R.string.onboarding_replay_button))
+                }
             }
         }
 
@@ -804,7 +1116,9 @@ private fun ServerConnectionCard(
     val mode = snapshot.mode
     // Editing an active destination keeps the user's current privacy preference.
     fun preferenceFor(destination: ConnectionMode) =
-        if (destination == mode) snapshot.policy.mode else ExecutionMode.PREFER_ENDPOINT
+        if (destination == mode) snapshot.policy.mode
+        else if (destination == ConnectionMode.FIREBASE) ExecutionMode.PREFER_DEVICE
+        else ExecutionMode.PREFER_ENDPOINT
     val byokProfile = snapshot.profile as? ConnectionProfile.Byok
     val firebaseProfile = snapshot.profile as? ConnectionProfile.Firebase
     LaunchedEffect(byokProfile?.credentialId, firebaseProfile?.liveModel, firebaseProfile?.voice) {
@@ -1097,7 +1411,12 @@ private fun ServerConnectionCard(
                             stringResource(R.string.settings_connection_cloud_session_ended)
                         mode == ConnectionMode.BYOK && byokProfile?.hasUsableKey == true -> stringResource(R.string.connection_setup_key_saved)
                         mode == ConnectionMode.BYOK -> stringResource(R.string.connection_setup_key_required)
-                        mode == ConnectionMode.FIREBASE -> stringResource(R.string.connection_setup_firebase)
+                        mode == ConnectionMode.FIREBASE -> stringResource(when (snapshot.policy.mode) {
+                            ExecutionMode.PREFER_DEVICE -> R.string.connection_setup_local_first
+                            ExecutionMode.PREFER_ENDPOINT -> R.string.connection_setup_remote_first
+                            ExecutionMode.ENDPOINT_ONLY -> R.string.connection_setup_cloud_only
+                            ExecutionMode.DEVICE_ONLY -> R.string.connection_setup_local_only
+                        })
                         mode == ConnectionMode.SELF_HOST && saved != null -> stringResource(R.string.settings_connection_state_server)
                         mode == ConnectionMode.SPEECHKIT_ORIGIN && shippedUrl != null && shippedProfile != null ->
                             stringResource(R.string.settings_connection_state_shipped, shippedUrl)
@@ -1283,12 +1602,14 @@ private fun ServerConnectionCard(
                 } else if (remoteKind == 2) {
                     val configured = firebaseConfigured
                     if (!configured) Text(stringResource(R.string.connection_setup_firebase_unavailable), style = MaterialTheme.typography.bodySmall)
-                    Button(enabled = configured && model.isNotBlank(), onClick = {
+                    val firebaseUpToDate = mode == ConnectionMode.FIREBASE && firebaseProfile != null &&
+                        model == firebaseProfile.liveModel && voice.trim().ifBlank { "Kore" } == firebaseProfile.voice
+                    Button(enabled = configured && model.isNotBlank() && !firebaseUpToDate, onClick = {
                         val firebase = ConnectionProfile.Firebase(
                             applicationId = BuildConfig.FIREBASE_APPLICATION_ID,
                             projectId = BuildConfig.FIREBASE_PROJECT_ID,
                             apiKey = BuildConfig.FIREBASE_API_KEY,
-                            cloudModel = BuildConfig.FIREBASE_CLOUD_MODEL.ifBlank { "gemini-3.5-flash-lite" },
+                            cloudModel = BuildConfig.FIREBASE_CLOUD_MODEL.ifBlank { "gemini-3.8-flash" },
                             liveModel = model, voice = voice.trim().ifBlank { "Kore" }, debugAppCheck = BuildConfig.DEBUG,
                         )
                         val chosenProfile = selectedProfile
@@ -1547,6 +1868,132 @@ internal fun <T> SetupDropdown(label: String, selected: T, options: List<Pair<T,
             DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
                 options.forEach { (value, title) ->
                     DropdownMenuItem(text = { Text(title) }, onClick = { expanded = false; onSelect(value) })
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun KeyboardBarCard() {
+    val context = LocalContext.current
+    val actions = remember { KeyboardStripPreferences.availableActions() }
+    Card(modifier = Modifier.fillMaxWidth()) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Text(
+                stringResource(R.string.settings_keyboard_bar_title),
+                style = MaterialTheme.typography.titleSmall,
+                fontWeight = FontWeight.Medium,
+            )
+            Text(
+                stringResource(R.string.settings_keyboard_bar_subtitle),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            actions.forEach { action ->
+                var pinned by remember(action) {
+                    mutableStateOf(KeyboardStripPreferences.isPinned(context, action))
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    Icon(
+                        painter = painterResource(action.iconRes),
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(20.dp),
+                    )
+                    Text(
+                        text = stringResource(action.labelRes),
+                        style = MaterialTheme.typography.bodyMedium,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Switch(
+                        checked = pinned,
+                        onCheckedChange = { checked ->
+                            pinned = checked
+                            KeyboardStripPreferences.setPinned(context, action, checked)
+                        },
+                    )
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun DictationLanguageCard() {
+    val context = LocalContext.current
+    val deviceLocale = remember { java.util.Locale.getDefault() }
+    var selected by remember { mutableStateOf(io.kombify.speechkit.net.StoredDictationLanguage.read(context)) }
+    var menuExpanded by remember { mutableStateOf(false) }
+    val options = remember(deviceLocale) {
+        val codes = (io.kombify.speechkit.stt.parakeet.ParakeetLanguages.codes + deviceLocale.language)
+            .filter { it.isNotBlank() && it != io.kombify.speechkit.net.StoredDictationLanguage.DEFAULT_LANGUAGE }
+            .distinct()
+            .map { tag ->
+                val locale = java.util.Locale.forLanguageTag(tag)
+                val display = locale.getDisplayLanguage(deviceLocale)
+                    .replaceFirstChar { it.titlecase(deviceLocale) }
+                    .ifBlank { tag.uppercase() }
+                tag to "$display ($tag)"
+            }
+            .sortedBy { it.second }
+        listOf(
+            io.kombify.speechkit.net.StoredDictationLanguage.DEFAULT_LANGUAGE to
+                context.getString(R.string.settings_dictation_language_auto),
+        ) + codes
+    }
+    val selectedLabel = options.firstOrNull { it.first == selected }?.second ?: selected.uppercase()
+
+    Card(modifier = Modifier.fillMaxWidth()) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Text(
+                stringResource(R.string.settings_dictation_language_title),
+                style = MaterialTheme.typography.titleSmall,
+                fontWeight = FontWeight.Medium,
+            )
+            Text(
+                stringResource(R.string.settings_dictation_language_subtitle),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Box {
+                OutlinedButton(
+                    onClick = { menuExpanded = true },
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text(
+                        text = selectedLabel,
+                        modifier = Modifier.weight(1f),
+                        textAlign = TextAlign.Start,
+                    )
+                    ExposedDropdownMenuDefaults.TrailingIcon(expanded = menuExpanded)
+                }
+                DropdownMenu(
+                    expanded = menuExpanded,
+                    onDismissRequest = { menuExpanded = false },
+                    modifier = Modifier.heightIn(max = 320.dp),
+                ) {
+                    options.forEach { (tag, label) ->
+                        DropdownMenuItem(
+                            text = { Text(label) },
+                            onClick = {
+                                selected = tag
+                                io.kombify.speechkit.net.StoredDictationLanguage.write(context, tag)
+                                menuExpanded = false
+                            },
+                        )
+                    }
                 }
             }
         }

@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="voice_overlay_action_screen">स्क्रीन</string>
+    <string name="voice_overlay_action_finish">समाप्त</string>
+    <string name="voice_overlay_action_close">बंद करें</string>
+    <string name="voice_overlay_action_summarize">सारांश</string>
+    <string name="voice_overlay_action_share">साझा करें</string>
+    <string name="voice_overlay_action_continue">जारी रखें</string>
+    <string name="voice_overlay_action_retry">पुनः प्रयास</string>
+    <string name="voice_overlay_finished_title">संवाद</string>
+    <string name="voice_overlay_summary_label">सारांश</string>
+    <string name="voice_overlay_screen_attached">स्क्रीन संलग्न है</string>
+    <string name="voice_overlay_speaker_you">आप</string>
+    <string name="voice_overlay_speaker_agent">एजेंट</string>
+    <string name="voice_overlay_state_connecting">कनेक्ट हो रहा है…</string>
+    <string name="voice_overlay_state_listening">सुन रहा है…</string>
+    <string name="voice_overlay_state_thinking">सोच रहा है…</string>
+    <string name="voice_overlay_state_speaking">बोल रहा है…</string>
+    <string name="voice_overlay_state_ready">बोलने के लिए ऑर्ब टैप करें</string>
+    <string name="voice_overlay_empty_dialog_hint">अभी तक कोई संवाद नहीं है। बोलने के लिए जारी रखें या स्क्रीन पर चर्चा के लिए स्क्रीन टैप करें।</string>
+    <string name="voice_overlay_setup_needed">SpeechKit सेटिंग्स में वॉइस एजेंट कनेक्ट करें, या लोकल मोड के लिए बटन दबाकर रखें।</string>
+    <string name="voice_overlay_failed">वॉइस संवाद शुरू नहीं हो सका।</string>
+    <string name="voice_overlay_nothing_to_summarize">सारांश के लिए पहले बोलें या स्क्रीन संलग्न करें।</string>
+    <string name="voice_overlay_nothing_to_share">अभी कोई संवाद पाठ नहीं है।</string>
+    <string name="voice_overlay_copied">क्लिपबोर्ड पर कॉपी किया गया</string>
+</resources>

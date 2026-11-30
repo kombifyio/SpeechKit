@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="voice_overlay_action_screen">屏幕</string>
+    <string name="voice_overlay_action_finish">完成</string>
+    <string name="voice_overlay_action_close">关闭</string>
+    <string name="voice_overlay_action_summarize">总结</string>
+    <string name="voice_overlay_action_share">分享</string>
+    <string name="voice_overlay_action_continue">继续</string>
+    <string name="voice_overlay_action_retry">重试</string>
+    <string name="voice_overlay_finished_title">对话</string>
+    <string name="voice_overlay_summary_label">摘要</string>
+    <string name="voice_overlay_screen_attached">已附加屏幕</string>
+    <string name="voice_overlay_speaker_you">你</string>
+    <string name="voice_overlay_speaker_agent">助手</string>
+    <string name="voice_overlay_state_connecting">连接中…</string>
+    <string name="voice_overlay_state_listening">正在聆听…</string>
+    <string name="voice_overlay_state_thinking">思考中…</string>
+    <string name="voice_overlay_state_speaking">正在回复…</string>
+    <string name="voice_overlay_state_ready">点击光球开始说话</string>
+    <string name="voice_overlay_empty_dialog_hint">尚无对话记录。点击“继续”开始说话，或点击“屏幕”讨论当前画面。</string>
+    <string name="voice_overlay_setup_needed">请在 SpeechKit 设置中连接语音助手，或长按语音助手按钮使用本地模式。</string>
+    <string name="voice_overlay_failed">无法启动语音对话。</string>
+    <string name="voice_overlay_nothing_to_summarize">请先对话或附加屏幕后再总结。</string>
+    <string name="voice_overlay_nothing_to_share">目前还没有对话内容。</string>
+    <string name="voice_overlay_copied">已复制到剪贴板</string>
+</resources>

@@ -8,6 +8,12 @@
 # Keep ONNX Runtime classes
 -keep class ai.onnxruntime.** { *; }
 
+# Keep Firebase AI Logic on-device registrar & ML Kit GenAI AICore bindings
+# (firebase-ai-ondevice ships without consumer ProGuard rules; R8 must keep
+# its ComponentRegistrar and interop wrappers intact in release builds).
+-keep class com.google.firebase.ai.ondevice.** { *; }
+-keep class com.google.mlkit.genai.** { *; }
+
 # Keep Moshi adapters
 -keep class io.kombify.speechkit.stt.TranscriptionResponse { *; }
 -keep class io.kombify.speechkit.ai.Chat* { *; }

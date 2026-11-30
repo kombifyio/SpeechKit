@@ -85,6 +85,12 @@ type Agent struct {
 	lastTimingTurn         string
 	completionMu           sync.Mutex
 	completedTurn          string
+	// previousMessageID is the message id of the last utterance turn this
+	// agent dispatched. The remote agent may use it to continue from the
+	// transcript it holds after that turn instead of reading it back; it is a
+	// hint only and authorizes nothing.
+	previousMu        sync.Mutex
+	previousMessageID string
 }
 
 // VerifiedCompletion is true only for a matching explicit completed A2A status.
@@ -227,6 +233,16 @@ func (a *Agent) streamTurn(ctx context.Context, input cascaded.AgentInput, turnI
 		sessionID = capability.ConversationSessionID
 		speechkit["sessionId"] = sessionID
 		speechkit["conversation_control"] = capability
+	}
+	if command == nil {
+		a.previousMu.Lock()
+		if a.previousMessageID != "" {
+			speechkit["previousMessageId"] = a.previousMessageID
+		}
+		// Recorded before the request is sent: a turn that may have reached
+		// the agent is the previous one for the next turn, whatever its outcome.
+		a.previousMessageID = requestID
+		a.previousMu.Unlock()
 	}
 	parts := []map[string]any{{"kind": "text", "text": utterance}}
 	if command != nil {

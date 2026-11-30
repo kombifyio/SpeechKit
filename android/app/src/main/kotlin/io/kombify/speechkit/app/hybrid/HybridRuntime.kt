@@ -13,9 +13,21 @@ import kotlinx.coroutines.cancelAndJoin
 
 /** Used only by foreground activities. Explicit Firebase cloud selection is separate from endpoint permission. */
 enum class HybridTextSource { FIREBASE_DEVICE, FIREBASE_CLOUD, SPEECHKIT_ENDPOINT, GEMINI }
-data class HybridTextResult(val text: String, val source: HybridTextSource)
+data class HybridTextResult(
+    val text: String,
+    val source: HybridTextSource,
+    val modelName: String = "",
+    val latencyMs: Long = 0L,
+)
 
 object HybridRuntime {
+    private val aiCache = java.util.concurrent.ConcurrentHashMap<FirebaseProject, HybridAi>()
+
+    private fun cachedHybridAi(context: Context, project: FirebaseProject): HybridAi {
+        if (aiCache.size >= 8 && !aiCache.containsKey(project)) aiCache.clear()
+        return aiCache.computeIfAbsent(project) { HybridAi(context.applicationContext, it) }
+    }
+
     suspend fun localVoiceReady(context: Context): Boolean {
         if (!BuildConfig.HYBRID_ENABLED || android.os.Build.VERSION.SDK_INT < 36) return false
         return try {
@@ -30,13 +42,18 @@ object HybridRuntime {
         catch (_: Exception) { false }
     }
 
+    fun isFirebaseConfigured(): Boolean = BuildConfig.HYBRID_ENABLED &&
+        BuildConfig.FIREBASE_APPLICATION_ID.isNotBlank() &&
+        BuildConfig.FIREBASE_PROJECT_ID.isNotBlank() &&
+        BuildConfig.FIREBASE_API_KEY.isNotBlank()
+
     fun model(context: Context, cloud: Boolean = false): HybridAi {
-        if (!BuildConfig.HYBRID_ENABLED || BuildConfig.FIREBASE_APPLICATION_ID.isBlank() || BuildConfig.FIREBASE_PROJECT_ID.isBlank() || BuildConfig.FIREBASE_API_KEY.isBlank())
+        if (!isFirebaseConfigured())
             throw ExecutionFailure(ExecutionFailureKind.UNAVAILABLE, "Firebase project is not configured")
         check(!cloud || (BuildConfig.FIREBASE_CLOUD_ENABLED && !StoredServerProfile.cloudSelected(context))) { "Firebase cloud is not available for this profile" }
-        return HybridAi(context, FirebaseProject(
+        return cachedHybridAi(context, FirebaseProject(
             BuildConfig.FIREBASE_APPLICATION_ID, BuildConfig.FIREBASE_PROJECT_ID,
-            BuildConfig.FIREBASE_API_KEY, BuildConfig.FIREBASE_CLOUD_MODEL.ifBlank { "gemini-3.5-flash-lite" }, cloud,
+            BuildConfig.FIREBASE_API_KEY, BuildConfig.FIREBASE_CLOUD_MODEL.ifBlank { "gemini-3.8-flash" }, cloud,
             if (BuildConfig.DEBUG) AppCheckMode.DEBUG else AppCheckMode.PLAY_INTEGRITY,
         ))
     }
@@ -45,12 +62,13 @@ object HybridRuntime {
         image?.let(GenerationImage::validate)
         if (profile is ConnectionProfile.Server || profile is ConnectionProfile.Byok || profile is ConnectionProfile.Firebase) StoredConnectionSelection(context).requireCurrent(profile)
         val policy = StoredExecutionPolicy(context).read(profile).restrictTo(policyOverride)
+        val startedAt = android.os.SystemClock.elapsedRealtime()
         if (profile is ConnectionProfile.Firebase || policy.mode == ExecutionMode.DEVICE_ONLY ||
             (!BuildConfig.CONNECTION_SETUP_ENABLED && firebaseCloud && BuildConfig.FIREBASE_CLOUD_ENABLED)) {
             val cloud = policy.allowNetwork && policy.mode != ExecutionMode.DEVICE_ONLY
             if (!cloud && policy.mode == ExecutionMode.ENDPOINT_ONLY) throw ExecutionFailure(ExecutionFailureKind.POLICY_DENIED, "Cloud access is disabled")
             val request: suspend () -> HybridGeneration = {
-                val firebase = if (profile is ConnectionProfile.Firebase) HybridAi(context, FirebaseProject(
+                val firebase = if (profile is ConnectionProfile.Firebase) cachedHybridAi(context, FirebaseProject(
                     profile.applicationId, profile.projectId, profile.apiKey, profile.cloudModel, cloud,
                     if (BuildConfig.DEBUG && profile.debugAppCheck) AppCheckMode.DEBUG else AppCheckMode.PLAY_INTEGRITY,
                 )) else model(context, cloud)
@@ -62,27 +80,74 @@ object HybridRuntime {
                 }, image)
             }
             val answer = if (cloud) firebaseCloudCall(context, profile, request) else request()
+            val latencyMs = (android.os.SystemClock.elapsedRealtime() - startedAt).coerceAtLeast(0L)
             val local = answer.source == InferenceLocation.DEVICE
-            return ExecutionResult(HybridTextResult(answer.text, if (local) HybridTextSource.FIREBASE_DEVICE else HybridTextSource.FIREBASE_CLOUD),
-                if (local) ExecutionLocation.DEVICE else ExecutionLocation.ENDPOINT)
+            val fallbackReason = when {
+                policy.mode == ExecutionMode.PREFER_DEVICE && !local -> ExecutionFailureKind.UNAVAILABLE
+                policy.mode == ExecutionMode.PREFER_ENDPOINT && local -> ExecutionFailureKind.UNAVAILABLE
+                else -> null
+            }
+            return ExecutionResult(
+                HybridTextResult(
+                    text = answer.text,
+                    source = if (local) HybridTextSource.FIREBASE_DEVICE else HybridTextSource.FIREBASE_CLOUD,
+                    modelName = answer.modelName,
+                    latencyMs = latencyMs,
+                ),
+                if (local) ExecutionLocation.DEVICE else ExecutionLocation.ENDPOINT,
+                fallbackReason = fallbackReason,
+            )
         }
         val device: suspend () -> HybridTextResult = {
-            val answer = model(context).generateOnDevice(prompt, image)
+            val stepStart = android.os.SystemClock.elapsedRealtime()
+            val answer = try {
+                model(context).generateOnDevice(prompt, image)
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
+            } catch (failure: ExecutionFailure) {
+                throw failure
+            } catch (failure: Exception) {
+                throw ExecutionFailure(ExecutionFailureKind.UNAVAILABLE, failure.message ?: "On-device model unavailable", failure)
+            }
             check(answer.source == InferenceLocation.DEVICE)
-            HybridTextResult(answer.text, HybridTextSource.FIREBASE_DEVICE)
+            HybridTextResult(
+                text = answer.text,
+                source = HybridTextSource.FIREBASE_DEVICE,
+                modelName = answer.modelName,
+                latencyMs = (android.os.SystemClock.elapsedRealtime() - stepStart).coerceAtLeast(0L),
+            )
         }
         val remote: (suspend () -> HybridTextResult)? = if (profile is ConnectionProfile.Byok) {
-            suspend { HybridTextResult(GeminiTextClient(profile, context).generate(prompt, image), HybridTextSource.GEMINI) }
+            suspend {
+                val stepStart = android.os.SystemClock.elapsedRealtime()
+                HybridTextResult(
+                    text = GeminiTextClient(profile, context).generate(prompt, image),
+                    source = HybridTextSource.GEMINI,
+                    modelName = GeminiTextClient.MODEL_ID,
+                    latencyMs = (android.os.SystemClock.elapsedRealtime() - stepStart).coerceAtLeast(0L),
+                )
+            }
         } else if (profile is ConnectionProfile.Server) {
             suspend {
                 if (image != null) throw ExecutionFailure(ExecutionFailureKind.UNAVAILABLE, "SpeechKit endpoint does not support image input")
-                HybridTextResult(endpointCall { SpeechKitServerApi(profile, context = context).processAssist(prompt).text }, HybridTextSource.SPEECHKIT_ENDPOINT)
+                val stepStart = android.os.SystemClock.elapsedRealtime()
+                HybridTextResult(
+                    text = endpointCall { SpeechKitServerApi(profile, context = context).processAssist(prompt).text },
+                    source = HybridTextSource.SPEECHKIT_ENDPOINT,
+                    latencyMs = (android.os.SystemClock.elapsedRealtime() - stepStart).coerceAtLeast(0L),
+                )
             }
         } else if (!BuildConfig.CONNECTION_SETUP_ENABLED && firebaseCloud && BuildConfig.FIREBASE_CLOUD_ENABLED && !StoredServerProfile.cloudSelected(context)) {
             suspend {
+                val stepStart = android.os.SystemClock.elapsedRealtime()
                 val answer = model(context, true).generateFirebaseCloud(prompt, image)
                 check(answer.source == InferenceLocation.FIREBASE_CLOUD)
-                HybridTextResult(answer.text, HybridTextSource.FIREBASE_CLOUD)
+                HybridTextResult(
+                    text = answer.text,
+                    source = HybridTextSource.FIREBASE_CLOUD,
+                    modelName = answer.modelName,
+                    latencyMs = (android.os.SystemClock.elapsedRealtime() - stepStart).coerceAtLeast(0L),
+                )
             }
         } else null
         return executeGeneration(policy, device, remote)

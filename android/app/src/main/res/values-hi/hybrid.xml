@@ -65,4 +65,22 @@
     <string name="hybrid_audio_permission_required">इस डिवाइस पर Google की वाक् पहचान की मदद से इस फ़ाइल की लिखित प्रतिलिपि बनाने के लिए माइक्रोफ़ोन का ऐक्सेस दें।</string>
     <string name="hybrid_audio_model_unavailable">इस डिवाइस पर इस भाषा के लिए Google का कोई वाक् पहचान मॉडल डाउनलोड के लिए उपलब्ध नहीं है।</string>
     <string name="hybrid_audio_local_required">अपनी Gemini कुंजी से प्रतिलेखन के लिए ऐसा मोड चुनें जो डिवाइस पर प्रोसेसिंग की अनुमति देता हो।</string>
+    <string name="hybrid_error_unavailable">इस मोड के लिए अभी कोई अनुमत AI मॉडल उपलब्ध नहीं है।</string>
+    <string name="hybrid_error_authorization">प्रमाणीकरण या App Check सत्यापन विफल रहा। अपनी कनेक्शन सेटिंग्स जांचें।</string>
+    <string name="hybrid_error_policy_denied">आपकी वर्तमान लोकल-ओनली या नेटवर्क नीति द्वारा अवरुद्ध।</string>
+    <string name="hybrid_error_safety">सुरक्षा प्रतिबंधों के कारण मॉडल इस अनुरोध का उत्तर नहीं दे सका।</string>
+    <string name="hybrid_error_transient">AI सेवा अस्थायी रूप से अनुपलब्ध है। कृपया फिर से प्रयास करें।</string>
+    <string name="hybrid_error_interrupted">अनुरोध पूरा होने से पहले बाधित हो गया।</string>
+    <string name="hybrid_readiness_title">ऑन-डिवाइस AI (Gemini Nano)</string>
+    <string name="hybrid_readiness_checking">ऑन-डिवाइस मॉडल जांचा जा रहा है…</string>
+    <string name="hybrid_readiness_available">इस डिवाइस पर तैयार</string>
+    <string name="hybrid_readiness_downloadable">डाउनलोड के लिए उपलब्ध</string>
+    <string name="hybrid_readiness_downloading">ऑन-डिवाइस मॉडल डाउनलोड हो रहा है…</string>
+    <string name="hybrid_readiness_unavailable">इस डिवाइस पर अनुपलब्ध</string>
+    <string name="hybrid_readiness_cloud_fallback">क्लाउड AI टेक्स्ट क्रियाएं संभालता है · डिक्टेशन डिवाइस पर चलता है</string>
+    <string name="hybrid_readiness_local_dictation_only">इस डिवाइस पर AICore द्वारा समर्थित नहीं · डिक्टेशन डिवाइस पर चलता है</string>
+    <string name="hybrid_readiness_unknown">स्थिति अज्ञात</string>
+    <string name="hybrid_download_progress">%1$d / %2$d MB (%3$d%%)</string>
+    <string name="hybrid_download_bytes">%1$d MB डाउनलोड हुए</string>
+    <string name="home_stat_keyboard_inactive">बंद</string>
 </resources>

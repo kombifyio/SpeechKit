@@ -58,4 +58,5 @@
     <string name="speechkit_ime_agent_setup">إعداد</string>
     <string name="speechkit_ime_agent_attention">عرض التفاصيل</string>
     <string name="speechkit_ime_agent_setup_body">اربط SpeechKit لبدء محادثة صوتية.</string>
+    <string name="speechkit_ime_dictation_done">إنهاء الإملاء</string>
 </resources>

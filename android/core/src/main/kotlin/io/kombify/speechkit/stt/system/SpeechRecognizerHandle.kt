@@ -60,6 +60,9 @@ interface SpeechRecognizerHandle {
 
         /** `RecognitionListener.onError` code (`SpeechRecognizer.ERROR_*`). */
         fun onError(errorCode: Int)
+
+        /** Live microphone loudness from `RecognitionListener.onRmsChanged`. */
+        fun onRms(rmsdB: Float) = Unit
     }
 
     /** Called on the main thread; may throw when no recognizer exists. */

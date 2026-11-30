@@ -19,5 +19,7 @@ object ShippedDefaults {
 
     val showLabTabs: Boolean get() = true
 
+    fun isRetiredOrigin(url: String?): Boolean = false
+
     fun shippedProfile(): ConnectionProfile.Server? = null
 }

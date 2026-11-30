@@ -81,9 +81,10 @@ internal class VoiceAgentEventQueue {
     }
 
     companion object {
-        // Two seconds of S16 mono at the server's 24 kHz rate; tiny frames are bounded too.
-        const val MAX_AUDIO_BYTES = VoiceAgentAudio.SERVER_SAMPLE_RATE * 2 * 2
-        private const val MAX_EVENTS = 128
+        // Thirty seconds of S16 mono at the server's 24 kHz rate: realtime models deliver
+        // a reply faster than playback consumes it. Tiny frames are bounded too.
+        const val MAX_AUDIO_BYTES = VoiceAgentAudio.SERVER_SAMPLE_RATE * 2 * 30
+        private const val MAX_EVENTS = 2048
         private const val MAX_CONTROLS = 64
     }
 }

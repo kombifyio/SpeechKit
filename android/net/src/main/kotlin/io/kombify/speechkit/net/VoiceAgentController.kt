@@ -80,7 +80,9 @@ data class VoiceAgentUiState(
  * server to extend that budget shortly before it runs out. The server owns the
  * deadline: a renewal that fails or whose outcome is unknown is never retried
  * and never ends the conversation; the session then simply ends at the
- * deadline the server holds.
+ * deadline the server holds. A registered-agent session also reports
+ * `session_expires_at`, the earlier of its budget and its delegated
+ * authorization; its renewal fires before that earlier deadline.
  */
 /**
  * The IME and in-app surfaces drive a conversation through this, so tests
@@ -88,8 +90,19 @@ data class VoiceAgentUiState(
  */
 interface VoiceAgentSessionDriver {
     val state: StateFlow<VoiceAgentUiState>
+
+    /** True when this driver captures microphone audio itself (e.g. on-device SpeechRecognizer). */
+    val capturesOwnAudio: Boolean get() = false
+
+    /** Optional live microphone level (`0f..1f`) when [capturesOwnAudio] is true. */
+    val inputLevel: StateFlow<Float>? get() = null
+
+    /** Optional live speaker level (`0f..1f`) when the driver plays TTS directly instead of PCM frames. */
+    val outputLevel: StateFlow<Float>? get() = null
+
     suspend fun start(options: VoiceAgentStartFrame = VoiceAgentStartFrame()): Flow<VoiceAgentEvent>
     fun accept(event: VoiceAgentEvent)
+    suspend fun startTurn() = Unit
     suspend fun sendAudio(pcm: ByteArray)
     suspend fun endTurn()
     suspend fun sendText(text: String)
@@ -121,6 +134,7 @@ class VoiceAgentController(
     private val localHandoff: (() -> Unit)? = null,
     private val localReady: suspend () -> Boolean = { false },
     private val policyOverride: io.kombify.speechkit.domain.ExecutionPolicy? = null,
+    private val recoverUnauthorized: (suspend (ConnectionProfile.Server) -> ConnectionProfile.Server?)? = null,
 ) : VoiceAgentSessionDriver {
 
     private val _state = MutableStateFlow(VoiceAgentUiState())
@@ -164,8 +178,22 @@ class VoiceAgentController(
         VoiceLog.i(VoiceLog.AGENT, "start ${profile.describe()}")
         cancelRenewal()
         _state.value = VoiceAgentUiState(phase = VoiceAgentUiState.Phase.Connecting)
+        var activeServer = server
         val mint = try {
-            SpeechKitServerApi(server, okHttp, context = context).createVoiceAgentSession(target)
+            try {
+                SpeechKitServerApi(activeServer, okHttp, context = context).createVoiceAgentSession(target)
+            } catch (unauthorized: SpeechKitApiException) {
+                if (unauthorized.httpStatus != 401) throw unauthorized
+                val refreshed = recoverUnauthorized?.invoke(activeServer)
+                    ?: renewalServer(activeServer)
+                    ?: throw unauthorized
+                activeServer = if (refreshed.selectionRevision == null) {
+                    refreshed.copy(selectionRevision = activeServer.selectionRevision)
+                } else {
+                    refreshed
+                }
+                SpeechKitServerApi(activeServer, okHttp, context = context).createVoiceAgentSession(target)
+            }
         } catch (failure: java.io.IOException) {
             if (failure is SpeechKitApiException && (failure.denial != null || failure.httpStatus < 500)) throw failure
             if (policy.mode == ExecutionMode.PREFER_ENDPOINT && localHandoff != null && localReady()) {
@@ -175,16 +203,16 @@ class VoiceAgentController(
             throw failure
         }
         require(target == null || mint.aiSessionId == target.aiSessionId) { "Voice session does not match the selected chat" }
-        require(sameVoiceOrigin(server.normalizedBaseUrl, mint.wsUrl)) { "Voice session URL does not match the selected origin" }
+        require(sameVoiceOrigin(activeServer.normalizedBaseUrl, mint.wsUrl)) { "Voice session URL does not match the selected origin" }
         if (target != null) {
             val store = io.kombify.speechkit.store.RoomStore(requireNotNull(context))
             try {
                 // Persist before opening media: recovery can list server-owned turns
                 // even if the socket closes before its first receipt reaches Room.
-                store.saveScopedOperation(io.kombify.speechkit.store.OperationReceipt(server.storageScope(), "session:${mint.sessionId}", "remote_session", "created", mint.sessionId, System.currentTimeMillis()))
+                store.saveScopedOperation(io.kombify.speechkit.store.OperationReceipt(activeServer.storageScope(), "session:${mint.sessionId}", "remote_session", "created", mint.sessionId, System.currentTimeMillis()))
             } finally { store.close() }
         }
-        val live = client.connect(mint, context?.let { StoredConnectionSelection(it) }, server.takeIf { context != null })
+        val live = client.connect(mint, context?.let { StoredConnectionSelection(it) }, activeServer.takeIf { context != null })
         session = live
         try {
             live.start(if (target != null) options.copy(turnReceipts = true) else options)
@@ -200,7 +228,7 @@ class VoiceAgentController(
             throw failure
         }
         return flow {
-            val renewing = if (session === live) scheduleRenewal(server, mint) else null
+            val renewing = if (session === live) scheduleRenewal(activeServer, mint) else null
             try {
                 live.events.collect { event ->
                     if (event is VoiceAgentEvent.TurnReceipt && target != null) {
@@ -208,7 +236,7 @@ class VoiceAgentController(
                         require(turn.sessionId == mint.sessionId && turn.turnId.startsWith("${mint.sessionId}:") && turn.status in setOf("unknown", "dispatched", "completed"))
                         val store = context?.let { io.kombify.speechkit.store.RoomStore(it) }
                         try {
-                            store?.saveRemoteTurnReceipt(server.storageScope(), turn.sessionId, turn.turnId, turn.status)
+                            store?.saveRemoteTurnReceipt(activeServer.storageScope(), turn.sessionId, turn.turnId, turn.status)
                         } finally { store?.close() }
                     }
                     if (event is VoiceAgentEvent.Closed) cancelRenewal(renewing)
@@ -225,17 +253,27 @@ class VoiceAgentController(
      * the server gave a budget deadline for is renewed; one without (a
      * self-hosted server reserves none) runs on its ticket alone.
      *
+     * A registered-agent session renews before the earlier of its budget and
+     * its delegation deadline (`session_expires_at`), since the session closes
+     * when the delegation ends even while budget remains.
+     *
      * The renewal request is not idempotent, so any failure ends the renewal
      * for this session instead of repeating it: the server may already have
      * adopted a reservation whose answer never arrived, and it keeps enforcing
-     * its own deadline either way. The conversation itself is never touched.
+     * its own deadline either way. A refused renewal (for example
+     * `409 voice_budget_not_renewable`) is such a failure: the session keeps
+     * its deadline and the account stays signed in. The conversation itself
+     * is never touched.
      */
     private fun scheduleRenewal(server: ConnectionProfile.Server, mint: CreateVoiceAgentSessionResponse): Job? {
         val sessionId = mint.sessionId
         if (!SpeechKitServerApi.isVoiceSessionId(sessionId)) return null
-        var deadlineMs = parseDeadlineMs(mint.budgetExpiresAt) ?: return null
+        var budgetMs = parseDeadlineMs(mint.budgetExpiresAt) ?: return null
+        var sessionMs = parseDeadlineMs(mint.sessionExpiresAt)
+        fun renewByMs() = sessionMs?.let { minOf(budgetMs, it) } ?: budgetMs
         val job = renewalScope.launch {
             while (true) {
+                val deadlineMs = renewByMs()
                 val remaining = deadlineMs - System.currentTimeMillis()
                 if (remaining <= 0) return@launch
                 delay(remaining - minOf(RENEW_LEAD_MS, remaining / 2))
@@ -254,13 +292,19 @@ class VoiceAgentController(
                     VoiceLog.w(VoiceLog.AGENT, "budget renewal failed http=${http ?: "-"}")
                     return@launch
                 }
-                val next = renewed?.takeIf { it.sessionId == sessionId }
-                    ?.let { parseDeadlineMs(it.budgetExpiresAt) }
-                if (next == null || next <= deadlineMs) {
+                val confirmed = renewed?.takeIf { it.sessionId == sessionId }
+                val next = confirmed?.let { parseDeadlineMs(it.budgetExpiresAt) }
+                if (confirmed == null || next == null || next <= budgetMs) {
                     VoiceLog.w(VoiceLog.AGENT, "budget renewal not confirmed")
                     return@launch
                 }
-                deadlineMs = next
+                budgetMs = next
+                // A renewal that reports no session deadline leaves the earlier one in force.
+                sessionMs = parseDeadlineMs(confirmed.sessionExpiresAt) ?: sessionMs
+                if (renewByMs() <= deadlineMs) {
+                    VoiceLog.w(VoiceLog.AGENT, "session deadline not extended")
+                    return@launch
+                }
             }
         }
         renewal = job
@@ -281,6 +325,9 @@ class VoiceAgentController(
                 it.normalizedBaseUrl == fallback.normalizedBaseUrl &&
                     it.cloudSessionGeneration == fallback.cloudSessionGeneration &&
                     sameVoiceRenewalAccount(fallback.bearerToken, it.bearerToken, renewalClaimNamespace)
+            }
+            ?.let {
+                if (it.selectionRevision == null) it.copy(selectionRevision = fallback.selectionRevision) else it
             }
     }
 
@@ -350,7 +397,7 @@ class VoiceAgentController(
     }
 
     private companion object {
-        /** How long before the budget deadline a renewal is requested, at most. */
+        /** How long before the session deadline (budget or delegation, whichever ends first) a renewal is requested, at most. */
         const val RENEW_LEAD_MS = 60_000L
     }
 }
@@ -364,7 +411,7 @@ private fun sameVoiceOrigin(baseUrl: String, wsUrl: String): Boolean = try {
         ws.userInfo == null && ws.fragment == null && port(ws) == port(base)
 } catch (_: Exception) { false }
 
-internal fun reduceVoiceAgentState(state: VoiceAgentUiState, event: VoiceAgentEvent): VoiceAgentUiState = when (event) {
+fun reduceVoiceAgentState(state: VoiceAgentUiState, event: VoiceAgentEvent): VoiceAgentUiState = when (event) {
             is VoiceAgentEvent.State -> state.copy(phase = event.state.toPhase(state.phase))
 
             is VoiceAgentEvent.Transcript -> if (event.input) {
@@ -401,6 +448,8 @@ private fun String.toPhase(current: VoiceAgentUiState.Phase): VoiceAgentUiState.
     else -> current
 }
 
+const val LOCAL_VOICE_HANDOFF_MESSAGE = "Continue with local voice in SpeechKit"
+
 internal fun localVoiceHandoffFailure() = io.kombify.speechkit.domain.ExecutionFailure(
-    io.kombify.speechkit.domain.ExecutionFailureKind.UNAVAILABLE, "Continue with local voice in SpeechKit",
+    io.kombify.speechkit.domain.ExecutionFailureKind.UNAVAILABLE, LOCAL_VOICE_HANDOFF_MESSAGE,
 )

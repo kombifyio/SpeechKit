@@ -58,4 +58,5 @@
     <string name="speechkit_ime_agent_setup">设置</string>
     <string name="speechkit_ime_agent_attention">查看详情</string>
     <string name="speechkit_ime_agent_setup_body">连接 SpeechKit，即可开始语音对话。</string>
+    <string name="speechkit_ime_dictation_done">完成听写</string>
 </resources>

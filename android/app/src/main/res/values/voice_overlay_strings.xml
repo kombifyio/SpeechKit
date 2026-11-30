@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="voice_overlay_action_screen">Screen</string>
+    <string name="voice_overlay_action_finish">Finish</string>
+    <string name="voice_overlay_action_close">Close</string>
+    <string name="voice_overlay_action_summarize">Summarize</string>
+    <string name="voice_overlay_action_share">Share</string>
+    <string name="voice_overlay_action_continue">Continue</string>
+    <string name="voice_overlay_action_retry">Retry</string>
+    <string name="voice_overlay_finished_title">Conversation</string>
+    <string name="voice_overlay_summary_label">Summary</string>
+    <string name="voice_overlay_screen_attached">Screen attached</string>
+    <string name="voice_overlay_speaker_you">You</string>
+    <string name="voice_overlay_speaker_agent">Agent</string>
+    <string name="voice_overlay_state_connecting">Connecting…</string>
+    <string name="voice_overlay_state_listening">Listening…</string>
+    <string name="voice_overlay_state_thinking">Thinking…</string>
+    <string name="voice_overlay_state_speaking">Speaking…</string>
+    <string name="voice_overlay_state_ready">Tap the orb to talk</string>
+    <string name="voice_overlay_empty_dialog_hint">No turns recorded yet. Tap Continue to speak or Screen to discuss what is visible.</string>
+    <string name="voice_overlay_setup_needed">Connect a Voice Agent in SpeechKit settings, or hold the Voice Agent button to use Local mode.</string>
+    <string name="voice_overlay_failed">Voice conversation could not start.</string>
+    <string name="voice_overlay_nothing_to_summarize">Speak first or attach the screen to summarize.</string>
+    <string name="voice_overlay_nothing_to_share">There is no conversation text yet.</string>
+    <string name="voice_overlay_copied">Copied to clipboard</string>
+</resources>

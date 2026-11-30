@@ -98,6 +98,11 @@ object AppModule {
 
         override suspend fun profileForRenewal(original: ConnectionProfile): ConnectionProfile =
             voiceRenewalProfile(context, companion, profiles, original, claimNamespace)
+
+        override suspend fun recoverUnauthorized(failed: ConnectionProfile.Server): ConnectionProfile.Server? =
+            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                recoverCloudSession(context, companion, failed)
+            }
     }
 
     /** The optional downloaded neural voice for assistant replies; the platform voice is its fallback. */

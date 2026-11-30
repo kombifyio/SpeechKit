@@ -23,6 +23,7 @@ import androidx.compose.ui.test.isPopup
 import androidx.compose.ui.test.isEnabled
 import androidx.compose.ui.test.isNotEnabled
 import androidx.compose.ui.test.isSelected
+import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
@@ -103,6 +104,9 @@ class HybridDeviceJourney {
         fun waitUntil(message: String, condition: () -> Boolean) {
             val deadline = SystemClock.uptimeMillis() + 15_000
             while (SystemClock.uptimeMillis() < deadline) {
+                if (!compose.mainClock.autoAdvance) {
+                    runCatching { compose.mainClock.advanceTimeByFrame() }
+                }
                 if (condition()) return
                 SystemClock.sleep(100)
             }
@@ -153,11 +157,27 @@ class HybridDeviceJourney {
         }
         fun tap(x: Float, y: Float) {
             val now = SystemClock.uptimeMillis()
-            val down = MotionEvent.obtain(now, now, MotionEvent.ACTION_DOWN, x, y, 0).apply { source = InputDevice.SOURCE_TOUCHSCREEN }
+            val props = arrayOf(MotionEvent.PointerProperties().apply {
+                id = 0
+                toolType = MotionEvent.TOOL_TYPE_FINGER
+            })
+            val downCoords = arrayOf(MotionEvent.PointerCoords().apply {
+                this.x = x
+                this.y = y
+                pressure = 1f
+                size = 1f
+            })
+            val upCoords = arrayOf(MotionEvent.PointerCoords().apply {
+                this.x = x
+                this.y = y
+                pressure = 0f
+                size = 1f
+            })
+            val down = MotionEvent.obtain(now, now, MotionEvent.ACTION_DOWN, 1, props, downCoords, 0, 0, 1f, 1f, 0, 0, InputDevice.SOURCE_TOUCHSCREEN, 0)
             try {
                 assertTrue("Touch down must reach the window", automation.injectInputEvent(down, true))
                 SystemClock.sleep(80)
-                val up = MotionEvent.obtain(now, SystemClock.uptimeMillis(), MotionEvent.ACTION_UP, x, y, 0).apply { source = InputDevice.SOURCE_TOUCHSCREEN }
+                val up = MotionEvent.obtain(now, SystemClock.uptimeMillis(), MotionEvent.ACTION_UP, 1, props, upCoords, 0, 0, 1f, 1f, 0, 0, InputDevice.SOURCE_TOUCHSCREEN, 0)
                 try { assertTrue("Touch up must reach the window", automation.injectInputEvent(up, true)) }
                 finally { up.recycle() }
             } finally { down.recycle() }
@@ -259,48 +279,15 @@ class HybridDeviceJourney {
                 instrumentation.sendStatus(0, Bundle().apply { putString("speechkit_pinned_agent_bounds", bounds.toShortString()) })
                 tap(bounds.exactCenterX(), bounds.exactCenterY())
             }
+            // Opal runs a continuous frame animation; drive Compose's test clock
+            // explicitly during the UiAutomation phase so state transitions
+            // (compact -> expanded -> collapsed) recompose without blocking on
+            // the infinite animation.
+            compose.mainClock.autoAdvance = false
             screenshot("keyboard-before.png")
             openAgentFromPinnedShortcut()
-            waitUntil("Compact Opal did not occupy the existing suggestion strip") {
-                onMain {
-                    keys.isShown && keys.alpha == originalAlpha && container.isShown &&
-                        originalStripBounds.contains(screenBounds(container)) && container.height == originalStripBounds.height() &&
-                        screenBounds(strip) == originalStripBounds &&
-                        strip.paddingTop == originalPadding && strip.layoutParams.height == originalHeight &&
-                        keyboardView.isShown && screenBounds(keyboardView) == originalKeyboardBounds
-                }
-            }
-            instrumentation.sendStatus(0, Bundle().apply {
-                putString("speechkit_original_strip_bounds", originalStripBounds.toShortString())
-                putString("speechkit_original_keyboard_bounds", originalKeyboardBounds.toShortString())
-                putString("speechkit_compact_overlay_bounds", screenBounds(container).toShortString())
-                putString("speechkit_compact_keyboard_bounds", screenBounds(keyboardView).toShortString())
-                putInt("speechkit_strip_padding_top", originalPadding)
-                putInt("speechkit_strip_layout_height", originalHeight)
-            })
-            // A fresh revision-zero install keeps the toolbar's first visit on
-            // the setup surface. The explicit local-only Voice Agent action is
-            // exercised below through Shortcuts and must open Hybrid directly.
-            val longSetupMessage = context.getString(ImeR.string.speechkit_ime_agent_error_no_server)
-            val roots = automation.windows.mapNotNull { it.root } + listOfNotNull(automation.rootInActiveWindow)
-            assertTrue("Compact Opal must not show the long server setup error", roots.none { root ->
-                root.findAccessibilityNodeInfosByText(longSetupMessage).any { it.isVisibleToUser }
-            })
-            screenshot("keyboard-compact.png")
-            val keyPoint = IntArray(2)
-            instrumentation.runOnMainSync {
-                val key = keyboardView.keyboard?.getKey('x'.code) ?: error("The active keyboard has no x key")
-                keyboardView.getLocationOnScreen(keyPoint)
-                keyPoint[0] += keyboardView.paddingLeft + key.x + key.width / 2
-                keyPoint[1] += keyboardView.paddingTop + key.y + key.height / 2
-            }
-            tap(keyPoint[0].toFloat(), keyPoint[1].toFloat())
-            waitUntil("A real compact keyboard tap did not type into the active editor") {
-                onMain { editor.text.toString() == expected + "x" }
-            }
-            clickDescription(context.getString(ImeR.string.speechkit_ime_agent_expand))
-            screenshot("keyboard-after-expand-click.png")
-            waitUntil("Expanded Opal did not replace the keyboard area") {
+            // Voice Agent now opens expanded by default over the keyboard area.
+            waitUntil("Expanded Opal did not replace the keyboard area by default") {
                 onMain {
                     keys.isShown && keys.alpha == 0f &&
                         keys.importantForAccessibility == View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS &&
@@ -331,16 +318,41 @@ class HybridDeviceJourney {
             }
             tap(panelPoint[0].toFloat(), panelPoint[1].toFloat())
             instrumentation.waitForIdleSync()
-            assertTrue("Tapping blank expanded space must not type an invisible key", onMain { editor.text.toString() == expected + "x" })
+            assertTrue("Tapping blank expanded space must not type an invisible key", onMain { editor.text.toString() == expected })
             clickDescription(context.getString(ImeR.string.speechkit_ime_agent_collapse))
-            waitUntil("Collapsed Opal did not restore the existing strip and keys") {
+            waitUntil("Collapsed Opal did not occupy the full suggestion strip") {
                 onMain {
                     keys.isShown && keys.alpha == originalAlpha && container.isShown &&
                         originalStripBounds.contains(screenBounds(container)) && container.height == originalStripBounds.height() &&
                         screenBounds(strip) == originalStripBounds &&
                         strip.paddingTop == originalPadding && strip.layoutParams.height == originalHeight &&
-                        screenBounds(keyboardView) == originalKeyboardBounds
+                        keyboardView.isShown && screenBounds(keyboardView) == originalKeyboardBounds
                 }
+            }
+            instrumentation.sendStatus(0, Bundle().apply {
+                putString("speechkit_original_strip_bounds", originalStripBounds.toShortString())
+                putString("speechkit_original_keyboard_bounds", originalKeyboardBounds.toShortString())
+                putString("speechkit_compact_overlay_bounds", screenBounds(container).toShortString())
+                putString("speechkit_compact_keyboard_bounds", screenBounds(keyboardView).toShortString())
+                putInt("speechkit_strip_padding_top", originalPadding)
+                putInt("speechkit_strip_layout_height", originalHeight)
+            })
+            val longSetupMessage = context.getString(ImeR.string.speechkit_ime_agent_error_no_server)
+            val roots = automation.windows.mapNotNull { it.root } + listOfNotNull(automation.rootInActiveWindow)
+            assertTrue("Compact Opal must not show the long server setup error", roots.none { root ->
+                root.findAccessibilityNodeInfosByText(longSetupMessage).any { it.isVisibleToUser }
+            })
+            screenshot("keyboard-compact.png")
+            val keyPoint = IntArray(2)
+            instrumentation.runOnMainSync {
+                val key = keyboardView.keyboard?.getKey('x'.code) ?: error("The active keyboard has no x key")
+                keyboardView.getLocationOnScreen(keyPoint)
+                keyPoint[0] += keyboardView.paddingLeft + key.x + key.width / 2
+                keyPoint[1] += keyboardView.paddingTop + key.y + key.height / 2
+            }
+            tap(keyPoint[0].toFloat(), keyPoint[1].toFloat())
+            waitUntil("A real compact keyboard tap did not type into the active editor") {
+                onMain { editor.text.toString() == expected + "x" }
             }
             screenshot("keyboard-collapsed.png")
             clickDescription(context.getString(ImeR.string.speechkit_ime_agent_action_end))
@@ -352,6 +364,7 @@ class HybridDeviceJourney {
                 }
             }
             screenshot("keyboard-restored.png")
+            compose.mainClock.autoAdvance = true
             assertTrue("Only the tapped key may change the active editor", onMain { editor.text.toString() == expected + "x" && editor.hasFocus() })
 
             val shortcutTitle = context.getString(io.kombify.speechkit.R.string.shortcuts_title)
@@ -365,17 +378,21 @@ class HybridDeviceJourney {
             val gesturePolicy = storedPolicy.read(ConnectionProfile.Local)
             assertEquals("Gesture journey starts local-only", ExecutionMode.DEVICE_ONLY, gesturePolicy.mode)
             assertFalse("Local-only gesture journey must not permit network use", gesturePolicy.allowNetwork)
-            assertTrue("Shortcuts page must render", host.showShortcuts(service))
-            compose.onNodeWithText(shortcutTitle).assertExists()
+            assertTrue("Shortcuts strip must render", onMain { host.showShortcuts(service) })
+            compose.onNodeWithContentDescription(shortcutTitle).assertExists()
             listOf(voiceShortcut, transcribeShortcut, summarizeShortcut, rewriteShortcut, correctShortcut).forEach {
-                compose.onNodeWithText(it).assertExists()
+                compose.onNodeWithContentDescription(it).assertExists()
             }
+            assertTrue("Keyboard must remain visible below compact shortcuts strip", onMain {
+                val keysFrame = service.window?.window?.decorView?.findViewById<View>(helium314.keyboard.latin.R.id.main_keyboard_frame)
+                keysFrame != null && keysFrame.visibility == View.VISIBLE && keysFrame.alpha > 0.9f
+            })
             screenshot("keyboard-shortcuts-idle.png")
 
             // A regular text action must open the foreground preview path; the
             // real model may be unavailable on this device, so cancel without
             // claiming generated-model evidence or inserting text.
-            compose.onNodeWithText(summarizeShortcut).performClick()
+            compose.onNodeWithContentDescription(summarizeShortcut).performClick()
             val previewTitle = context.getString(io.kombify.speechkit.R.string.keyboard_text_title)
             waitUntil("Summarize shortcut did not open its text action") {
                 val windows = automation.windows.mapNotNull { it.root } + listOfNotNull(automation.rootInActiveWindow)
@@ -390,13 +407,13 @@ class HybridDeviceJourney {
                     if (node == null) false else { node.getBoundsInScreen(target); true }
                 }
             }
-            tap(cancelPreviewBounds.exactCenterX(), cancelPreviewBounds.exactCenterY())
+            compose.onNodeWithText(cancelPreview).performClick()
             waitUntil("Cancel did not return to the keyboard") { onMain { service.isInputViewShown && editor.hasFocus() } }
-            assertTrue("Could not reopen shortcuts after canceling text preview", host.showShortcuts(service))
-            compose.onNodeWithText(shortcutTitle).assertExists()
+            assertTrue("Could not reopen shortcuts after canceling text preview", onMain { host.showShortcuts(service) })
+            compose.onNodeWithContentDescription(shortcutTitle).assertExists()
 
             // A local Voice Agent tap opens the dedicated on-device Notes entry.
-            compose.onNodeWithText(voiceShortcut).performClick()
+            compose.onNodeWithContentDescription(voiceShortcut).performClick()
             val hybridTitle = context.getString(io.kombify.speechkit.R.string.hybrid_title)
             val localRouteDetail = context.getString(io.kombify.speechkit.R.string.hybrid_local_route_detail)
             val taskLabel = context.getString(io.kombify.speechkit.R.string.hybrid_task_label)
@@ -407,13 +424,16 @@ class HybridDeviceJourney {
                         !hasVisibleText(root, taskLabel)
                 }
             }
+            val connectionSetupDetail = context.getString(io.kombify.speechkit.R.string.connection_setup_local_detail)
             assertTrue("Local-only Voice Agent tap must not open connection setup", automation.windows.mapNotNull { it.root }
-                .plus(listOfNotNull(automation.rootInActiveWindow)).none { root -> hasVisibleText(root, connectionTitle) })
+                .plus(listOfNotNull(automation.rootInActiveWindow)).none { root ->
+                    hasVisibleText(root, connectionSetupDetail)
+                })
             assertEquals("Local-only Voice Agent tap must preserve policy", gesturePolicy, storedPolicy.read(ConnectionProfile.Local))
             assertTrue("Could not return from local Hybrid", automation.performGlobalAction(android.accessibilityservice.AccessibilityService.GLOBAL_ACTION_BACK))
             waitUntil("Back did not return to the keyboard") { onMain { service.isInputViewShown && editor.hasFocus() } }
-            assertTrue("Could not reopen shortcuts after returning from local Hybrid", host.showShortcuts(service))
-            compose.onNodeWithText(shortcutTitle).assertExists()
+            assertTrue("Could not reopen shortcuts after returning from local Hybrid", onMain { host.showShortcuts(service) })
+            compose.onNodeWithContentDescription(shortcutTitle).assertExists()
 
             fun boundsFor(label: String): Rect {
                 var result: Rect? = null
@@ -445,14 +465,12 @@ class HybridDeviceJourney {
 
             val summarizeBounds = boundsFor(summarizeShortcut)
             val beforeHold = automation.takeScreenshot() ?: error("No idle shortcut screenshot")
-            var duringHold: android.graphics.Bitmap? = null
-            compose.onNodeWithText(summarizeShortcut).performTouchInput {
-                down(center)
-                advanceEventTime(720)
-                duringHold = automation.takeScreenshot()
-                cancel()
-            }
-            val held = checkNotNull(duringHold) { "No during-hold screenshot" }
+            compose.onNodeWithContentDescription(summarizeShortcut).performTouchInput { down(center) }
+            compose.mainClock.advanceTimeBy(720)
+            compose.waitForIdle()
+            val held = automation.takeScreenshot() ?: error("No during-hold screenshot")
+            compose.onNodeWithContentDescription(summarizeShortcut).performTouchInput { cancel() }
+            compose.waitForIdle()
             val ringPixels = changedHoldEdgePixels(beforeHold, held, summarizeBounds)
             assertTrue("650 ms hold ring was not visible at the shortcut edge (changed pixels=$ringPixels)", ringPixels > 20)
             val holdScreenshot = File(context.getExternalFilesDir("acceptance"), "keyboard-shortcut-hold-ring.png")
@@ -460,10 +478,10 @@ class HybridDeviceJourney {
             instrumentation.sendStatus(0, Bundle().apply { putString("speechkit_hold_ring_screenshot", holdScreenshot.absolutePath); putInt("speechkit_hold_ring_changed_pixels", ringPixels) })
             beforeHold.recycle()
             held.recycle()
-            compose.onNodeWithText(shortcutTitle).assertExists()
+            compose.onNodeWithContentDescription(shortcutTitle).assertExists()
             assertEquals("Canceling a hold must discard the action and keep local-only policy", gesturePolicy, storedPolicy.read(ConnectionProfile.Local))
 
-            compose.onNodeWithText(summarizeShortcut).performTouchInput {
+            compose.onNodeWithContentDescription(summarizeShortcut).performTouchInput {
                 down(center)
                 advanceEventTime(720)
                 up()
@@ -480,16 +498,19 @@ class HybridDeviceJourney {
                     if (node == null) false else { node.getBoundsInScreen(target); true }
                 }
             }
-            tap(alternateCancel.exactCenterX(), alternateCancel.exactCenterY())
+            compose.onNodeWithText(cancelPreview).performClick()
             waitUntil("Alternative action did not return to the keyboard") { onMain { service.isInputViewShown && editor.hasFocus() } }
-            assertTrue("Could not reopen shortcuts after canceling alternative action", host.showShortcuts(service))
-            compose.onNodeWithText(shortcutTitle).assertExists()
+            assertTrue("Could not reopen shortcuts after canceling alternative action", onMain { host.showShortcuts(service) })
+            compose.onNodeWithContentDescription(shortcutTitle).assertExists()
             assertEquals("Gesture actions must not mutate the persisted preference", gesturePolicy, storedPolicy.read(ConnectionProfile.Local))
             assertEquals(PackageManager.PERMISSION_DENIED, context.checkSelfPermission(android.Manifest.permission.RECORD_AUDIO))
+            compose.onNodeWithContentDescription(context.getString(io.kombify.speechkit.R.string.shortcuts_close)).performClick()
+            compose.waitForIdle()
+            waitUntil("Closing shortcuts did not restore the keyboard") { onMain { keys.alpha == originalAlpha && !container.isShown } }
+            compose.mainClock.autoAdvance = false
 
             openAgentFromPinnedShortcut()
-            clickDescription(context.getString(ImeR.string.speechkit_ime_agent_expand))
-            waitUntil("Reopened Opal did not expand") { onMain { keys.alpha == 0f } }
+            waitUntil("Reopened Opal did not open expanded by default") { onMain { keys.alpha == 0f } }
             val setupText = context.getString(ImeR.string.speechkit_ime_agent_setup)
             var setup: AccessibilityNodeInfo? = null
             waitUntil("Setup action did not appear") {
@@ -514,6 +535,7 @@ class HybridDeviceJourney {
             runCatching { screenshot("keyboard-failure.png") }
             throw failure
         } finally {
+            compose.mainClock.autoAdvance = true
             instrumentation.runOnMainSync { activity?.finish() }
             if (!previous.isNullOrBlank() && previous.matches(Regex("[A-Za-z0-9_.$/]+"))) shell("ime set $previous")
             if (!wasEnabled) shell("ime disable $imeId")
@@ -974,9 +996,18 @@ class HybridDeviceJourney {
         try {
             instrumentation.waitForIdleSync()
             runBlocking {
-                withTimeout(120_000) {
+                withTimeout(if (InstrumentationRegistry.getArguments().getString("downloadNano") == "true") 840_000 else 120_000) {
                     val model = HybridRuntime.model(context)
-                    val status = model.readiness()
+                    var status = model.readiness()
+                    instrumentation.sendStatus(0, Bundle().apply { putString("speechkit_initial_model_status", status.name) })
+                    // Explicit provisioning only when the run asks for it; the SDK decides availability.
+                    if (InstrumentationRegistry.getArguments().getString("downloadNano") == "true" &&
+                        (status == DeviceReadiness.DOWNLOADABLE || status == DeviceReadiness.DOWNLOADING)) {
+                        model.download { progress ->
+                            instrumentation.sendStatus(0, Bundle().apply { putString("speechkit_download", progress.toString()) })
+                        }
+                        status = model.readiness()
+                    }
                     val evidence = Bundle().apply {
                         putString("speechkit_device", "${android.os.Build.MANUFACTURER} ${android.os.Build.MODEL}")
                         putString("speechkit_android", android.os.Build.VERSION.RELEASE)
@@ -1070,9 +1101,7 @@ class HybridDeviceJourney {
             assertEquals("A rejected Firebase selection must retain local-only policy", io.kombify.speechkit.domain.ExecutionMode.DEVICE_ONLY, selection.snapshot().policy.mode)
             assertFalse(selection.snapshot().policy.allowNetwork)
 
-            io.kombify.speechkit.net.StoredConnectionSelection.configureFirebase(
-                BuildConfig.CONNECTION_SETUP_ENABLED && BuildConfig.HYBRID_ENABLED && BuildConfig.FIREBASE_CLOUD_ENABLED,
-            )
+            io.kombify.speechkit.app.di.configureDefaultConnectionSelection()
             runBlocking { selection.selectFirebase(firebase) }
             val profile = selection.snapshot().profile as ConnectionProfile.Firebase
             val appName = io.kombify.speechkit.net.FirebaseAiServices.appName(config)
@@ -1203,11 +1232,311 @@ class HybridDeviceJourney {
             pcm.fill(0)
             wav.fill(0)
             InstrumentationRegistry.registerInstance(instrumentation, originalArgs)
-            io.kombify.speechkit.net.StoredConnectionSelection.configureFirebase(
-                BuildConfig.CONNECTION_SETUP_ENABLED && BuildConfig.HYBRID_ENABLED && BuildConfig.FIREBASE_CLOUD_ENABLED,
-            )
+            io.kombify.speechkit.app.di.configureDefaultConnectionSelection()
             runBlocking(kotlinx.coroutines.NonCancellable) { runCatching { selection.selectLocal() } }
         }
+    }
+
+    /**
+     * Paced, recorded walkthrough of the real setup and Hybrid AI screens for the
+     * judge video. It drives the shipped UI only; every result shown is the
+     * SDK-attributed answer of the actual Firebase AI Logic request.
+     */
+    @Test fun judgeDemoJourney() {
+        assumeTrue("The recorded demo is an explicit run", InstrumentationRegistry.getArguments().getString("requireDemo") == "true")
+        assertTrue("Demo requires connection setup", BuildConfig.CONNECTION_SETUP_ENABLED)
+        assertTrue("Demo requires hybrid inference", BuildConfig.HYBRID_ENABLED)
+        assertTrue("Demo requires the configured Firebase cloud project", BuildConfig.FIREBASE_CLOUD_ENABLED)
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val context = instrumentation.targetContext
+        val selection = io.kombify.speechkit.net.StoredConnectionSelection(context)
+        fun label(id: Int) = context.getString(id)
+        fun pause(ms: Long) { instrumentation.waitForIdleSync(); SystemClock.sleep(ms) }
+        fun waitFor(message: String, timeoutMs: Long = 20_000, predicate: () -> Boolean): Boolean {
+            val deadline = SystemClock.uptimeMillis() + timeoutMs
+            while (SystemClock.uptimeMillis() < deadline) {
+                if (runCatching(predicate).getOrDefault(false)) return true
+                SystemClock.sleep(150)
+            }
+            instrumentation.sendStatus(0, Bundle().apply { putString("speechkit_demo_timeout", message) })
+            return false
+        }
+        fun visible(text: String, substring: Boolean = false) = runCatching {
+            compose.onAllNodes(hasText(text, substring = substring))[0].assertExists(); true
+        }.getOrDefault(false)
+        fun outside() = !hasAnyAncestor(isPopup())
+        fun click(text: String) {
+            compose.onAllNodes(hasText(text) and hasClickAction() and outside())[0].performScrollTo().performClick()
+        }
+        fun chooseInPopup(option: String) {
+            compose.onNode(hasText(option) and hasClickAction() and hasAnyAncestor(isPopup())).performClick()
+        }
+        fun setupMenu(menuLabel: String, option: String) {
+            compose.onNode(hasContentDescription(menuLabel) and hasClickAction()).performScrollTo().performClick()
+            pause(1_800)
+            chooseInPopup(option)
+            pause(1_200)
+        }
+        fun texts(): List<String> = compose.onAllNodes(hasText("", substring = true)).fetchSemanticsNodes().flatMap { node ->
+            node.config.getOrElseNullable(androidx.compose.ui.semantics.SemanticsProperties.Text) { null }.orEmpty().map { it.text }
+        }
+        fun report(key: String, value: String) = instrumentation.sendStatus(0, Bundle().apply { putString(key, value) })
+        val note = "Team sync notes: launch the Android beta on Friday, Mia owns the release checklist, " +
+            "Jonas fixes the offline sync bug first, and we review crash reports every morning next week."
+
+        // A. Connection setup: three choices, then Firebase AI Logic with its provider and model menus.
+        runBlocking { selection.selectLocal() }
+        val main = instrumentation.startActivitySync(Intent(context, io.kombify.speechkit.app.ui.MainActivity::class.java)
+            .putExtra(io.kombify.speechkit.app.ui.MainActivity.EXTRA_OPEN_CONNECTION, true)
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        var setupByUi = false
+        try {
+            val connectionMenu = label(io.kombify.speechkit.R.string.connection_setup_mode)
+            waitFor("Connection menu") { runCatching { compose.onNode(hasContentDescription(connectionMenu) and hasClickAction()).assertExists() }.isSuccess }
+            pause(2_500)
+            setupByUi = runCatching {
+                // Opening the menu shows the three connection choices before Own is selected.
+                compose.onNode(hasContentDescription(connectionMenu) and hasClickAction()).performScrollTo().performClick()
+                pause(3_500)
+                chooseInPopup(label(io.kombify.speechkit.R.string.connection_setup_own))
+                pause(1_500)
+                val gemini = io.kombify.speechkit.net.VoiceAgentCatalog.bundled().filter { it.isNativeRealtimeEndpoint }
+                    .first { it.adapterKind == "gemini_live" }
+                setupMenu(label(io.kombify.speechkit.R.string.connection_setup_profile), gemini.name)
+                setupMenu(label(io.kombify.speechkit.R.string.connection_setup_method), label(io.kombify.speechkit.R.string.connection_setup_firebase))
+                runCatching {
+                    click(label(io.kombify.speechkit.R.string.settings_voice_options))
+                    pause(1_200)
+                    val variant = gemini.variants.firstOrNull { it.recommended } ?: gemini.variants.first()
+                    setupMenu(label(io.kombify.speechkit.R.string.connection_setup_variant), variant.name)
+                }
+                click(label(io.kombify.speechkit.R.string.connection_setup_firebase_activate))
+                check(waitFor("Firebase selection") { selection.snapshot().mode == io.kombify.speechkit.domain.ConnectionMode.FIREBASE })
+                pause(2_000)
+                setupMenu(label(io.kombify.speechkit.R.string.connection_setup_preference), label(io.kombify.speechkit.R.string.connection_setup_remote_first))
+                waitFor("Cloud first preference") { selection.snapshot().policy.mode == ExecutionMode.PREFER_ENDPOINT }
+                pause(2_500)
+            }.onFailure { report("speechkit_demo_setup_failure", it.javaClass.simpleName) }.isSuccess
+        } finally {
+            instrumentation.runOnMainSync { main.finish() }
+        }
+        report("speechkit_demo_setup_by_ui", setupByUi.toString())
+        if (selection.snapshot().mode != io.kombify.speechkit.domain.ConnectionMode.FIREBASE) {
+            runBlocking {
+                selection.selectFirebase(ConnectionProfile.Firebase(
+                    applicationId = BuildConfig.FIREBASE_APPLICATION_ID,
+                    projectId = BuildConfig.FIREBASE_PROJECT_ID,
+                    apiKey = BuildConfig.FIREBASE_API_KEY,
+                    cloudModel = BuildConfig.FIREBASE_CLOUD_MODEL.ifBlank { "gemini-3.5-flash-lite" },
+                    debugAppCheck = true,
+                ), ExecutionMode.PREFER_ENDPOINT)
+            }
+        }
+
+        // B/C/E. Hybrid AI screen: readiness, the four destinations and real attributed results.
+        val modes = mapOf(
+            ExecutionMode.DEVICE_ONLY to label(io.kombify.speechkit.R.string.hybrid_device_only),
+            ExecutionMode.PREFER_DEVICE to label(io.kombify.speechkit.R.string.hybrid_prefer_device),
+            ExecutionMode.PREFER_ENDPOINT to label(io.kombify.speechkit.R.string.hybrid_prefer_endpoint),
+            ExecutionMode.ENDPOINT_ONLY to label(io.kombify.speechkit.R.string.connection_setup_cloud_only),
+        )
+        fun choosePolicy(target: ExecutionMode) {
+            val current = modes.getValue(selection.snapshot().policy.mode)
+            click(current)
+            pause(2_000)
+            chooseInPopup(modes.getValue(target))
+            waitFor("Policy $target") { selection.snapshot().policy.mode == target }
+            pause(1_500)
+        }
+        val sourceCloud = label(io.kombify.speechkit.R.string.hybrid_source_firebase)
+        val sourceDevice = label(io.kombify.speechkit.R.string.hybrid_source_device)
+        val errors = listOf(
+            io.kombify.speechkit.R.string.hybrid_error_unavailable, io.kombify.speechkit.R.string.hybrid_error_authorization,
+            io.kombify.speechkit.R.string.hybrid_error_policy_denied, io.kombify.speechkit.R.string.hybrid_error_transient,
+            io.kombify.speechkit.R.string.hybrid_error_safety, io.kombify.speechkit.R.string.hybrid_error_interrupted,
+            io.kombify.speechkit.R.string.hybrid_failed,
+        ).map(::label)
+        fun runAction(action: Int, step: String): String {
+            val before = texts().toSet()
+            click(label(action))
+            var outcome = ""
+            waitFor("$step result", 90_000) {
+                val now = texts()
+                outcome = now.firstOrNull { text -> text !in before && (text.startsWith(sourceCloud) || text.startsWith(sourceDevice)) && text.contains("·") }
+                    ?: now.firstOrNull { it in errors && it !in before }.orEmpty()
+                outcome.isNotBlank()
+            }
+            report("speechkit_demo_$step", outcome.ifBlank { "no visible outcome" })
+            // Keep the attributed source/model chip or the availability message in view.
+            if (outcome.isNotBlank()) runCatching { compose.onAllNodes(hasText(outcome) and outside())[0].performScrollTo() }
+            pause(6_000)
+            return outcome
+        }
+        val hybrid = instrumentation.startActivitySync(Intent(context, HybridActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        val outcomes = mutableMapOf<String, String>()
+        try {
+            waitFor("Hybrid screen") { visible(label(io.kombify.speechkit.R.string.hybrid_readiness_title)) }
+            pause(4_000)
+            compose.onNode(hasText(label(io.kombify.speechkit.R.string.hybrid_input)) and hasSetTextAction()).performScrollTo().performTextReplacement(note)
+            pause(1_500)
+            // The note is typed; hide the soft keyboard so results and messages stay visible.
+            instrumentation.runOnMainSync {
+                context.getSystemService(InputMethodManager::class.java)
+                    .hideSoftInputFromWindow(hybrid.window.decorView.windowToken, 0)
+            }
+            pause(1_000)
+            compose.onAllNodes(hasText(label(io.kombify.speechkit.R.string.hybrid_destination)))[0].performScrollTo()
+            choosePolicy(ExecutionMode.PREFER_ENDPOINT)
+            outcomes["cloud_first_summarize"] = runAction(io.kombify.speechkit.R.string.hybrid_summarize, "cloud_first_summarize")
+            compose.onAllNodes(hasText(label(io.kombify.speechkit.R.string.hybrid_destination)))[0].performScrollTo()
+            choosePolicy(ExecutionMode.DEVICE_ONLY)
+            outcomes["local_only_summarize"] = runAction(io.kombify.speechkit.R.string.hybrid_summarize, "local_only_summarize")
+            compose.onAllNodes(hasText(label(io.kombify.speechkit.R.string.hybrid_destination)))[0].performScrollTo()
+            choosePolicy(ExecutionMode.PREFER_DEVICE)
+            outcomes["local_first_rewrite"] = runAction(io.kombify.speechkit.R.string.hybrid_rewrite, "local_first_rewrite")
+            compose.onAllNodes(hasText(label(io.kombify.speechkit.R.string.hybrid_destination)))[0].performScrollTo()
+            choosePolicy(ExecutionMode.ENDPOINT_ONLY)
+            outcomes["cloud_only_rewrite"] = runAction(io.kombify.speechkit.R.string.hybrid_rewrite, "cloud_only_rewrite")
+        } finally {
+            runCatching {
+                val shot = instrumentation.uiAutomation.takeScreenshot()
+                File(context.getExternalFilesDir("acceptance"), "judge-demo-final.png").outputStream().use { shot.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it) }
+                shot.recycle()
+            }
+            instrumentation.runOnMainSync { hybrid.finish() }
+        }
+
+        // D. Keyboard in a plain editor: shortcut strip, text preview before insert, compact Opal.
+        var keyboardOutcome = ""
+        if (InstrumentationRegistry.getArguments().getString("requireDemoKeyboard") == "true") runCatching {
+            runBlocking { selection.updatePreference(ExecutionMode.PREFER_ENDPOINT) }
+            val automation = instrumentation.uiAutomation
+            automation.serviceInfo = automation.serviceInfo.apply {
+                flags = flags or android.accessibilityservice.AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS
+            }
+            fun shell(command: String): String = automation.executeShellCommand(command).use { descriptor ->
+                java.io.FileInputStream(descriptor.fileDescriptor).bufferedReader().use { it.readText() }
+            }
+            fun onMain(block: () -> Boolean): Boolean { var result = false; instrumentation.runOnMainSync { result = block() }; return result }
+            fun roots() = automation.windows.mapNotNull { it.root } + listOfNotNull(automation.rootInActiveWindow)
+            fun findNode(node: AccessibilityNodeInfo?, text: String): AccessibilityNodeInfo? {
+                node ?: return null
+                if (node.isVisibleToUser && (node.contentDescription?.toString() == text || node.text?.toString() == text)) return node
+                for (i in 0 until node.childCount) findNode(node.getChild(i), text)?.let { return it }
+                return null
+            }
+            fun collect(node: AccessibilityNodeInfo?, into: MutableList<String>) {
+                node ?: return
+                if (node.isVisibleToUser) { node.text?.toString()?.let(into::add); node.contentDescription?.toString()?.let(into::add) }
+                for (i in 0 until node.childCount) collect(node.getChild(i), into)
+            }
+            fun screenTexts(): List<String> = mutableListOf<String>().also { list -> roots().forEach { collect(it, list) } }
+            // The compose test clock drives every in-process composition; advance it in
+            // real time so the IME, preview and Opal keep rendering while UiAutomation acts.
+            fun live(ms: Long) {
+                val deadline = SystemClock.uptimeMillis() + ms
+                while (SystemClock.uptimeMillis() < deadline) {
+                    if (!compose.mainClock.autoAdvance) runCatching { compose.mainClock.advanceTimeByFrame() }
+                    SystemClock.sleep(16)
+                }
+            }
+            fun kbWait(message: String, timeoutMs: Long = 20_000, predicate: () -> Boolean): Boolean {
+                val deadline = SystemClock.uptimeMillis() + timeoutMs
+                while (SystemClock.uptimeMillis() < deadline) {
+                    if (runCatching(predicate).getOrDefault(false)) return true
+                    live(120)
+                }
+                report("speechkit_demo_timeout", message)
+                return false
+            }
+            fun clickNode(text: String): Boolean {
+                var target: AccessibilityNodeInfo? = null
+                kbWait("Keyboard control $text", 15_000) { target = roots().firstNotNullOfOrNull { findNode(it, text) }; target != null }
+                var clickable = target
+                while (clickable != null && !clickable.isClickable) clickable = clickable.parent
+                return clickable?.performAction(AccessibilityNodeInfo.ACTION_CLICK) == true
+            }
+            val imeId = "${context.packageName}/helium314.keyboard.latin.LatinIME"
+            val imm = context.getSystemService(InputMethodManager::class.java)
+            shell("settings put secure show_ime_with_hard_keyboard 1")
+            shell("ime enable $imeId")
+            shell("ime set $imeId")
+            kbWait("SpeechKit keyboard selected") { Settings.Secure.getString(context.contentResolver, Settings.Secure.DEFAULT_INPUT_METHOD) == imeId }
+            val editorActivity = instrumentation.startActivitySync(
+                Intent(context, KeyboardJourneyActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+            ) as KeyboardJourneyActivity
+            try {
+                val editor = editorActivity.editor
+                instrumentation.runOnMainSync {
+                    editor.setText("hey team, the beta launch moves to friday because the offline sync bug is not fixed yet. " +
+                        "mia will update the release checklist and jonas will send the crash report summary tomorrow morning.")
+                    editor.setSelection(editor.text.length)
+                }
+                kbWait("Editor focus") { onMain { editor.hasWindowFocus() && imm.isActive(editor) } }
+                instrumentation.runOnMainSync { imm.showSoftInput(editor, InputMethodManager.SHOW_IMPLICIT) }
+                val host = SpeechKitVoiceBridge.host as? InlineVoicePanel ?: error("SpeechKit IME host is missing")
+                val field = InlineVoicePanel::class.java.getDeclaredField("currentService").apply { isAccessible = true }
+                fun service(): InputMethodService? = field.get(host) as? InputMethodService
+                kbWait("Keyboard shown") { onMain { service()?.isInputViewShown == true } }
+                val service = service() ?: error("SpeechKit IME service is missing")
+                compose.mainClock.autoAdvance = false
+                live(3_000)
+                check(onMain { host.showShortcuts(service) }) { "Shortcut strip did not open" }
+                live(3_500)
+                var before = ""
+                instrumentation.runOnMainSync { before = editor.text.toString() }
+                compose.onNodeWithContentDescription(label(io.kombify.speechkit.R.string.speechkit_ime_shortcut_summarize)).performClick()
+                val firebaseTag = label(io.kombify.speechkit.R.string.keyboard_text_source_firebase)
+                var previewOutcome = ""
+                kbWait("Keyboard preview result", 90_000) {
+                    val now = screenTexts()
+                    previewOutcome = now.firstOrNull { it.startsWith(firebaseTag) && it.contains("·") }
+                        ?: now.firstOrNull { it in errors || it == label(io.kombify.speechkit.R.string.keyboard_text_failed) }.orEmpty()
+                    previewOutcome.isNotBlank()
+                }
+                report("speechkit_demo_keyboard_preview", previewOutcome.ifBlank { "no visible outcome" })
+                keyboardOutcome = previewOutcome
+                live(5_000)
+                if (previewOutcome.startsWith(firebaseTag)) {
+                    clickNode(label(io.kombify.speechkit.R.string.keyboard_text_insert))
+                    kbWait("Inserted text") { onMain { editor.text.toString() != before } }
+                    report("speechkit_demo_keyboard_inserted", onMain { editor.text.toString() != before }.toString())
+                } else {
+                    clickNode(label(io.kombify.speechkit.R.string.keyboard_text_cancel))
+                }
+                live(4_000)
+                // Compact Opal: open the pinned Voice Agent, then collapse it into the suggestion strip.
+                runCatching { clickNode(label(io.kombify.speechkit.R.string.shortcuts_close)) }
+                // The Voice Agent needs the microphone; grant it for this recorded run only.
+                shell("pm grant ${context.packageName} android.permission.RECORD_AUDIO")
+                live(1_000)
+                val decor = service.window?.window?.decorView ?: error("IME window is missing")
+                val pinned = decor.findViewById<View>(KeyboardR.id.pinned_keys)
+                val opened = onMain {
+                    val shortcut = pinned?.findViewWithTag<View>(ToolbarKey.SPEECHKIT_AGENT_DEEPGRAM)
+                    shortcut != null && shortcut.isShown && shortcut.performClick()
+                }
+                report("speechkit_demo_opal_opened", opened.toString())
+                live(3_500)
+                report("speechkit_demo_opal_collapsed", clickNode(context.getString(ImeR.string.speechkit_ime_agent_collapse)).toString())
+                live(4_500)
+                report("speechkit_demo_opal_ended", clickNode(context.getString(ImeR.string.speechkit_ime_agent_action_end)).toString())
+                live(2_500)
+            } finally {
+                compose.mainClock.autoAdvance = true
+                instrumentation.runOnMainSync { editorActivity.finish() }
+                // No revoke here: revoking a runtime permission kills the instrumented process.
+            }
+        }.onFailure { report("speechkit_demo_keyboard_failure", it.javaClass.simpleName) }
+        runBlocking(kotlinx.coroutines.NonCancellable) { runCatching { selection.selectLocal() } }
+        assertTrue("The recorded setup must run through the real UI", setupByUi)
+        assertTrue("Cloud only must show an SDK-attributed Firebase cloud result: $outcomes",
+            outcomes["cloud_only_rewrite"].orEmpty().startsWith(sourceCloud))
+        assertFalse("Device only must never show a cloud result: $outcomes",
+            outcomes["local_only_summarize"].orEmpty().startsWith(sourceCloud))
+        if (InstrumentationRegistry.getArguments().getString("requireDemoKeyboard") == "true") assertTrue(
+            "The keyboard preview must show an attributed Firebase result: $keyboardOutcome",
+            keyboardOutcome.startsWith(label(io.kombify.speechkit.R.string.keyboard_text_source_firebase)))
     }
 
     @Test fun configuredFirebaseCloudReturnsAttributedResult() {
@@ -1224,20 +1553,31 @@ class HybridDeviceJourney {
         )
         val model = HybridRuntime.model(instrumentation.targetContext, cloud = true)
         val app = FirebaseApp.getInstance(io.kombify.speechkit.net.FirebaseAiServices.appName(config))
-        DebugAppCheckTestHelper.fromInstrumentationArgs().withDebugProvider<Exception>(app) {
+        val request = {
             runBlocking {
                 withTimeout(90_000) {
                     val result = model.generateFirebaseCloud("Summarize in one short English sentence: SpeechKit keeps local notes and allows explicitly selected cloud assistance.")
                     assertEquals(InferenceLocation.FIREBASE_CLOUD, result.source)
                     assertTrue(result.text.isNotBlank())
+                    assertTrue("SDK must report the cloud model", result.modelName.isNotBlank())
                     instrumentation.sendStatus(0, Bundle().apply {
                         putString("speechkit_cloud_source", result.source.name)
                         putString("speechkit_cloud_model", BuildConfig.FIREBASE_CLOUD_MODEL)
+                        putString("speechkit_cloud_sdk_model", result.modelName)
                         putInt("speechkit_cloud_result_characters", result.text.length)
                     })
                 }
             }
         }
+        // appCheckFromApp=true proves a build that brings its own App Check access: no injected secret.
+        if (InstrumentationRegistry.getArguments().getString("appCheckFromApp") == "true") {
+            val context = instrumentation.targetContext
+            val resource = context.resources.getIdentifier("firebase_app_check_debug_token", "string", context.packageName)
+            assertTrue("The build must carry its own App Check debug token", resource != 0 && context.getString(resource).isNotBlank())
+            assertTrue("No secret may be injected", InstrumentationRegistry.getArguments().getString("firebaseAppCheckDebugSecret").isNullOrBlank())
+            request()
+        }
+        else DebugAppCheckTestHelper.fromInstrumentationArgs().withDebugProvider<Exception>(app) { request() }
     }
 
 }

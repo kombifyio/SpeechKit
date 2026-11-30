@@ -14,13 +14,16 @@ import android.webkit.MimeTypeMap
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
@@ -29,6 +32,7 @@ import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -43,6 +47,7 @@ import dagger.hilt.android.AndroidEntryPoint
 import io.kombify.speechkit.R
 import io.kombify.speechkit.BuildConfig
 import io.kombify.speechkit.app.hybrid.HybridRuntime
+import io.kombify.speechkit.app.hybrid.hybridErrorMessage
 import io.kombify.speechkit.hybrid.LocalAudioPermissionRequired
 import io.kombify.speechkit.hybrid.MlKitLocalSpeechAdapter
 import kotlinx.coroutines.cancel
@@ -131,6 +136,7 @@ class TranscribeAudioActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        enableEdgeToEdge()
         insertIntoEditor = intent.getBooleanExtra(EXTRA_INSERT, false)
         val nonce = if (intent.action != Intent.ACTION_SEND) intent.getStringExtra(EXTRA_INVOCATION) else null
         invocation = nonce?.let(::consumeInvocation)
@@ -144,6 +150,7 @@ class TranscribeAudioActivity : ComponentActivity() {
         }
         setContent {
             SpeechKitTheme {
+                Surface(Modifier.fillMaxSize()) {
                 val state by ui.collectAsState()
                 var language by remember { mutableStateOf(LANGUAGE_MULTI) }
                 var languageMenu by remember { mutableStateOf(false) }
@@ -156,6 +163,7 @@ class TranscribeAudioActivity : ComponentActivity() {
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
+                        .safeDrawingPadding()
                         .padding(24.dp)
                         .verticalScroll(rememberScrollState()),
                     verticalArrangement = Arrangement.spacedBy(12.dp),
@@ -201,6 +209,7 @@ class TranscribeAudioActivity : ComponentActivity() {
                         }
                     }
                     Button(onClick = ::finish) { Text(stringResource(R.string.shortcuts_close)) }
+                }
                 }
             }
         }
@@ -301,7 +310,7 @@ class TranscribeAudioActivity : ComponentActivity() {
                         pendingPermission = AudioImport(uri, language, expectedRevision)
                         audioPermission.launch(Manifest.permission.RECORD_AUDIO)
                     } else {
-                        ui.value = Ui.Failed(getString(R.string.hybrid_failed))
+                        ui.value = Ui.Failed(hybridErrorMessage(failure))
                     }
                 }
             }

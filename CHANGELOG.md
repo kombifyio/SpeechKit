@@ -121,6 +121,96 @@ Experimental integrations use a separate module. Voice agents now recognize
 their adapter names when resolving supported options. Command-line and MCP
 behavior is unchanged.
 
+## 0.82.1 (2026-11-30)
+
+### Features
+
+* **speechkit-android:** debug build may carry a registered App Check token
+* **speechkit-android:** floating upper-screen Voice Agent overlay with screen context and post-dialog actions
+* **speechkit-android:** hands-free Hero Orbit Voice Agent stage and compact-only dictation wave
+* **speechkit-android:** immediate dictation and voice agent start with ready greeting
+* **speechkit-android:** inline local Voice Agent, dictation auto-stop/checkmark, and live Orbit aura wave
+
+### Bug Fixes
+
+* **speechkit-android:** keep Firebase Live replies from overflowing playback; debug chat demo host and audio bridge
+* **speechkit-android:** live phrase drafts in dictation and a larger, truthful Voice Agent panel
+* **speechkit-android:** probe STABLE Gemini Nano by default and keep on-device SDK in R8
+* **speechkit-android:** replace live dictation drafts atomically instead of setComposingText
+* **speechkit-android:** whole-segment final transcription and plain-text transcripts
+* **speechkit:** accept the registered voice session renewal without its agent binding
+* **speechkit:** deploy the exact server image to Cloud Run and restore the OSS Android publish slot
+* **speechkit:** pass the OSS boundary and authenticate the MSI child with the current verifier
+
+## 0.82.0 (2026-11-30)
+
+### Features
+
+* **speechkit-android:** configurable keyboard strip toggles, compact strip, and native defaults
+* **speechkit-android:** left-side long-press mode bar and guided onboarding
+* **speechkit:** add compact and expanded Opal keyboard modes
+* **speechkit:** add native hybrid execution and durable agent outcomes
+* **speechkit:** analyze screen and shared media through hybrid AI
+* **speechkit:** expose /livez liveness alias for GCP Cloud Run origins
+* **speechkit:** extend voice agent vocabulary biasing and kombify dictionary
+* **speechkit:** integrate Firebase hybrid keyboard
+* **speechkit:** Kubi carries the AI setup (aiSetup) in panel and assist context
+* **speechkit:** wire Companion Desktop MSI into SpeechKit Delivery with drift guard
+
+### Bug Fixes
+
+* **ci:** gate SpeechKit cron and Companion MSI deploys on the exact merged-main SHA
+* **edge:** upgrade Composio SDK to 0.32.0 and bound reads through the public transport
+* **migrations:** align SpeechKit classifier pin, harden custody runners, and add pre-merge migration lint
+* **security:** bump vulnerable dependencies and clear Security scan findings
+* **security:** clear the remaining Security findings on main
+* **speechkit-android:** expanded Voice Agent default, full-width dictation, single-tap start, tool fallback, and strip hold ring
+* **speechkit-android:** migrate retired origin and repair voice agent 401 recovery
+* **speechkit,workbench:** stage mirror installer export & add complete_at
+* **speechkit:** a held shortcut ends a dictation only when every key is up
+* **speechkit:** align Android OkHttp and restore the public projection
+* **speechkit:** align NSIS download with the desktop publisher
+* **speechkit:** align the Ed25519 service signer binding
+* **speechkit:** an undecided account's aiSetup reads kombify, unknown only when unread
+* **speechkit:** enable tested hybrid features in Android releases
+* **speechkit:** honor local voice routes and simplify Android setup
+* **speechkit:** integrate Opal into the keyboard shortcut banner
+* **speechkit:** keep the internal local-ai doc link out of the exported docs README
+* **speechkit:** publish signed Android assets and repair server workspace
+* **speechkit:** repair verified runtime and installer downloads
+* **speechkit:** request permission for local audio analysis
+* **speechkit:** resolve modules from the complete server workspace
+* **speechkit:** restore Android keyboard and focus hybrid settings
+* **speechkit:** unify Opal keyboard UI, theme, More shortcuts, and Firebase Hybrid UX
+
+## 0.81.19 (2026-11-30)
+
+### Bug Fixes
+
+* **speechkit-android:** expanded Voice Agent default, full-width dictation, single-tap start, tool fallback, and strip hold ring
+
+## 0.81.18 (2026-11-30)
+
+### Bug Fixes
+
+* **speechkit:** align the Ed25519 service signer binding
+
+## 0.81.17 (2026-11-29)
+
+### Bug Fixes
+
+* **edge:** upgrade Composio SDK to 0.32.0 and bound reads through the public transport
+
+## 0.81.16 (2026-11-28)
+
+### Features
+
+* **speechkit-android:** configurable keyboard strip toggles, compact strip, and native defaults
+
+### Bug Fixes
+
+* **speechkit:** unify Opal keyboard UI, theme, More shortcuts, and Firebase Hybrid UX
+
 ## 0.81.15 (2026-11-28)
 
 ### Features

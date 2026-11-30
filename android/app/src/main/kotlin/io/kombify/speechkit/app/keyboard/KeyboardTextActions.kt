@@ -23,6 +23,9 @@ object KeyboardTextActions {
         val text: String,
         val selectionStart: Int,
         val selectionEnd: Int,
+        val beforeCount: Int = 0,
+        val afterCount: Int = 0,
+        val usedSurroundingFallback: Boolean = false,
     )
     internal data class Request internal constructor(
         val action: KeyboardTextAction,
@@ -99,7 +102,11 @@ object KeyboardTextActions {
         val text = approved.result ?: return
         val current = snapshot(service)
         val connection = service.currentInputConnection
-        if (current != original || connection == null || StoredConnectionSelection(service).revision() != approved.request.revision ||
+        val unchanged = current != null &&
+            current.packageName == original.packageName &&
+            current.fieldId == original.fieldId &&
+            current.text == original.text
+        if (!unchanged || connection == null || StoredConnectionSelection(service).revision() != approved.request.revision ||
             android.os.SystemClock.elapsedRealtime() - approved.createdAt >= MAX_AGE_MS) {
             Toast.makeText(service, R.string.keyboard_text_changed, Toast.LENGTH_LONG).show()
             return
@@ -110,7 +117,14 @@ object KeyboardTextActions {
         val replaceEnd = if (start == end) original.text.length else end
         val applied = try {
             connection.beginBatchEdit()
-            connection.setSelection(replaceStart, replaceEnd) && connection.commitText(text, 1)
+            if (!original.usedSurroundingFallback && connection.setSelection(replaceStart, replaceEnd)) {
+                connection.commitText(text, 1)
+            } else if (start != end) {
+                connection.commitText(text, 1)
+            } else {
+                connection.deleteSurroundingText(original.beforeCount, original.afterCount)
+                connection.commitText(text, 1)
+            }
         } catch (_: Exception) { false }
         finally { runCatching { connection.endBatchEdit() } }
         if (!applied) Toast.makeText(service, R.string.keyboard_text_changed, Toast.LENGTH_LONG).show()
@@ -122,15 +136,39 @@ object KeyboardTextActions {
 
     private fun readSnapshot(service: InputMethodService): EditorSnapshot? {
         val info = service.currentInputEditorInfo ?: return null
-        if (isPassword(info) || info.inputType and InputType.TYPE_MASK_CLASS != InputType.TYPE_CLASS_TEXT ||
-            info.packageName.isNullOrBlank() || info.fieldId == 0 || info.fieldId == android.view.View.NO_ID) return null
-        val extracted = service.currentInputConnection?.getExtractedText(ExtractedTextRequest(), 0) ?: return null
-        if (extracted.startOffset != 0 || extracted.partialStartOffset >= 0) return null
-        val text = extracted.text?.toString() ?: return null
-        val start = extracted.selectionStart
-        val end = extracted.selectionEnd
-        if (text.length > MAX_TEXT || start !in 0..text.length || end !in 0..text.length) return null
-        return EditorSnapshot(info.packageName, info.fieldId, text, start, end)
+        if (isPassword(info) || info.packageName.isNullOrBlank()) return null
+        val connection = service.currentInputConnection ?: return null
+        val extracted = connection.getExtractedText(ExtractedTextRequest(), 0)
+        if (extracted != null && extracted.startOffset == 0 && extracted.text != null) {
+            val text = extracted.text.toString()
+            if (text.isNotEmpty() && text.length <= MAX_TEXT) {
+                val rawStart = extracted.selectionStart
+                val rawEnd = extracted.selectionEnd
+                val validSelection = rawStart in 0..text.length && rawEnd in 0..text.length
+                val start = if (validSelection) rawStart else 0
+                val end = if (validSelection) rawEnd else 0
+                return EditorSnapshot(info.packageName, info.fieldId, text, start, end)
+            }
+        }
+        // Fallback for custom editors (Telegram, WhatsApp, WebViews, Compose fields)
+        // that return null or empty from getExtractedText().
+        val selected = connection.getSelectedText(0)?.toString().orEmpty()
+        val before = connection.getTextBeforeCursor(MAX_TEXT, 0)?.toString().orEmpty()
+        val after = connection.getTextAfterCursor(MAX_TEXT, 0)?.toString().orEmpty()
+        val combined = before + selected + after
+        if (combined.isEmpty() || combined.length > MAX_TEXT) return null
+        val selStart = before.length
+        val selEnd = before.length + selected.length
+        return EditorSnapshot(
+            packageName = info.packageName,
+            fieldId = info.fieldId,
+            text = combined,
+            selectionStart = selStart,
+            selectionEnd = selEnd,
+            beforeCount = before.length,
+            afterCount = after.length,
+            usedSurroundingFallback = true,
+        )
     }
 
     private fun isPassword(info: EditorInfo): Boolean {

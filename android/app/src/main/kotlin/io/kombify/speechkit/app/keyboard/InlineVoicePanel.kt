@@ -43,7 +43,6 @@ import io.kombify.speechkit.app.companion.CompanionProvisioner
 import io.kombify.speechkit.app.hybrid.HybridActivity
 import io.kombify.speechkit.app.hybrid.HybridRuntime
 import io.kombify.speechkit.app.ui.MainActivity
-import io.kombify.speechkit.audio.MicAudioCapture
 import io.kombify.speechkit.audio.PcmStreamPlayer
 import io.kombify.speechkit.ime.ImeVoiceAgentController
 import io.kombify.speechkit.ime.MicPermissionEvents
@@ -53,6 +52,7 @@ import io.kombify.speechkit.ime.VoicePanelController
 import io.kombify.speechkit.ime.host.isDictationBlocked
 import io.kombify.speechkit.ime.ui.VoiceAgentPanelUi
 import io.kombify.speechkit.ime.ui.VoiceAgentOpalPanel
+import io.kombify.speechkit.ime.ui.VoiceDictationOpalPanel
 import io.kombify.speechkit.ime.ui.VoicePanelUi
 import io.kombify.speechkit.domain.ConnectionProfile
 import io.kombify.speechkit.domain.ExecutionMode
@@ -77,15 +77,39 @@ import java.lang.ref.WeakReference
 import timber.log.Timber
 
 @Composable
-private fun KeyboardPanelTheme(content: @Composable () -> Unit) {
+private fun KeyboardPanelTheme(compact: Boolean = false, content: @Composable () -> Unit) {
     val colors = Settings.getValues().mColors
-    val background = Color(colors.get(ColorType.STRIP_BACKGROUND))
-    val foreground = Color(colors.get(ColorType.TOOL_BAR_KEY))
-    val scheme = if (background.luminance() < 0.5f) darkColorScheme() else lightColorScheme()
+    val mainBg = Color(colors.get(ColorType.MAIN_BACKGROUND))
+    val stripBg = Color(colors.get(ColorType.STRIP_BACKGROUND))
+    val surfaceColor = if (compact) stripBg else mainBg
+    val isDark = surfaceColor.luminance() < 0.5f
+    val foreground = Color(colors.get(if (compact) ColorType.TOOL_BAR_KEY else ColorType.KEY_TEXT))
+    val keyBg = Color(colors.get(ColorType.KEY_BACKGROUND))
+    val functionalBg = Color(colors.get(ColorType.FUNCTIONAL_KEY_BACKGROUND))
+    val accent = Color(colors.get(ColorType.ACTION_KEY_BACKGROUND))
+    val onAccent = if (accent.luminance() < 0.5f) Color.White else Color(0xFF111318)
+    val tileSurface = if (keyBg.alpha < 0.1f) {
+        if (isDark) Color.White.copy(alpha = 0.08f) else Color.Black.copy(alpha = 0.06f)
+    } else keyBg
+    val secondaryTile = if (functionalBg.alpha < 0.1f) tileSurface else functionalBg
+    val scheme = if (isDark) darkColorScheme() else lightColorScheme()
     MaterialTheme(colorScheme = scheme.copy(
-        surface = background, background = background, onSurface = foreground,
-        onBackground = foreground, onSurfaceVariant = foreground.copy(alpha = 0.8f),
-        primary = foreground, onPrimary = background,
+        surface = surfaceColor,
+        background = surfaceColor,
+        onSurface = foreground,
+        onBackground = foreground,
+        onSurfaceVariant = foreground.copy(alpha = 0.78f),
+        surfaceVariant = tileSurface,
+        surfaceContainerHigh = tileSurface,
+        surfaceContainerHighest = secondaryTile,
+        primary = accent,
+        onPrimary = onAccent,
+        primaryContainer = accent.copy(alpha = if (isDark) 0.28f else 0.18f),
+        onPrimaryContainer = foreground,
+        secondaryContainer = secondaryTile,
+        onSecondaryContainer = foreground,
+        outline = foreground.copy(alpha = 0.22f),
+        outlineVariant = foreground.copy(alpha = 0.12f),
     ), content = content)
 }
 
@@ -229,8 +253,327 @@ class InlineVoicePanel(
     override fun onInputViewStarted(service: InputMethodService) {
         currentService = service
         KeyboardTextActions.applyPending(service)
+        io.kombify.speechkit.app.voice.VoiceAgentOverlayStore.applyPendingInsert(service)
+        // HeliBoard's SuggestionStripView holds a ContextThemeWrapper rather than
+        // LatinIME directly, so its `context as? InputMethodService` check yields
+        // null, and `updateKeys()` repeatedly overwrites `setOnClickListener(this)`.
+        // Use a touch listener (which `updateKeys()` never clears) plus a click
+        // listener fallback for accessibility so tapping More reliably opens
+        // SpeechKit's ShortcutsPage.
+        fun handleMoreTap() {
+            val stripView = service.window?.window?.decorView
+                ?.findViewById<helium314.keyboard.latin.suggestions.SuggestionStripView>(R.id.suggestion_strip_view)
+            val classicToolbar = service.window?.window?.decorView?.findViewById<View>(R.id.toolbar_container)
+            if (stripView != null && classicToolbar?.visibility == View.VISIBLE) {
+                stripView.setToolbarVisibility(false)
+            } else {
+                showShortcuts(service)
+            }
+        }
+        service.window?.window?.decorView
+            ?.findViewById<View>(R.id.suggestions_strip_toolbar_key)
+            ?.let { moreKey ->
+                moreKey.setOnClickListener { handleMoreTap() }
+                var downInside = false
+                moreKey.setOnTouchListener { view, event ->
+                    when (event.actionMasked) {
+                        android.view.MotionEvent.ACTION_DOWN -> {
+                            downInside = true
+                            false
+                        }
+                        android.view.MotionEvent.ACTION_MOVE -> {
+                            if (event.x < 0f || event.x > view.width || event.y < 0f || event.y > view.height) {
+                                downInside = false
+                            }
+                            false
+                        }
+                        android.view.MotionEvent.ACTION_UP -> {
+                            val hit = downInside && event.x >= 0f && event.x <= view.width && event.y >= 0f && event.y <= view.height
+                            downInside = false
+                            view.isPressed = false
+                            if (hit) {
+                                handleMoreTap()
+                                true
+                            } else false
+                        }
+                        android.view.MotionEvent.ACTION_CANCEL -> {
+                            downInside = false
+                            false
+                        }
+                        else -> false
+                    }
+                }
+            }
+        syncPinnedStripActions(service)
         runCatching { resumeMicGrant(service) }
             .onFailure { Timber.w(it, "Could not resume the interrupted voice panel") }
+    }
+
+    /**
+     * Applies the user's [KeyboardStripPreferences] toggles to HeliBoard's
+     * `R.id.pinned_keys` bar so enabled SpeechKit actions sit cleanly beside
+     * word predictions (`suggestions_strip` takes all remaining width), and
+     * wires short-tap (default) + long-press (inverse default) on every key.
+     */
+    private fun syncPinnedStripActions(service: InputMethodService) {
+        val pinned = service.window?.window?.decorView
+            ?.findViewById<android.view.ViewGroup>(R.id.pinned_keys) ?: return
+        val colors = Settings.getValues().mColors
+        val keyWidth = pinned.resources.getDimensionPixelSize(R.dimen.config_suggestions_strip_edge_key_width)
+
+        fun stylePinnedButton(button: android.widget.ImageButton) {
+            button.layoutParams = android.widget.LinearLayout.LayoutParams(
+                keyWidth,
+                android.widget.LinearLayout.LayoutParams.MATCH_PARENT,
+            )
+            colors.setColor(button, ColorType.TOOL_BAR_KEY)
+            colors.setBackground(button, ColorType.STRIP_BACKGROUND)
+        }
+
+        // Remove any previously injected extra SpeechKit strip buttons so
+        // order and visibility always match the latest Settings toggles.
+        for (i in pinned.childCount - 1 downTo 0) {
+            if (pinned.getChildAt(i).tag is KeyboardStripAction) {
+                pinned.removeViewAt(i)
+            }
+        }
+
+        val decor = service.window?.window?.decorView ?: return
+        val stripHost = decor.findViewById<View>(R.id.suggestions_strip_wrapper) ?: pinned
+        val moreKey = decor.findViewById<View>(R.id.suggestions_strip_toolbar_key)
+        val accentColor = colors.get(ColorType.ACTION_KEY_BACKGROUND)
+        val stripBgColor = colors.get(ColorType.STRIP_BACKGROUND)
+        val stripFgColor = colors.get(ColorType.TOOL_BAR_KEY)
+        val targetProvider: () -> StripHoldButtonController.HoldTarget = {
+            val mode = io.kombify.speechkit.net.StoredConnectionSelection(service)
+                .snapshot(io.kombify.speechkit.app.build.ShippedDefaults.shippedProfile())
+                .policy
+                .forInvocation(alternative = true)
+                .mode
+            val isCloud = mode == ExecutionMode.ENDPOINT_ONLY || mode == ExecutionMode.PREFER_ENDPOINT
+            StripHoldButtonController.HoldTarget(
+                label = service.getString(
+                    if (isCloud) io.kombify.speechkit.R.string.strip_hold_cloud_mode
+                    else io.kombify.speechkit.R.string.strip_hold_local_mode,
+                ),
+                isCloud = isCloud,
+            )
+        }
+
+        val showTranscribe = KeyboardStripPreferences.isPinned(service, KeyboardStripAction.TRANSCRIBE)
+        val existingVoice = pinned.findViewWithTag<View>(helium314.keyboard.latin.utils.ToolbarKey.VOICE)
+        if (!showTranscribe) {
+            if (existingVoice != null) pinned.removeView(existingVoice)
+        } else {
+            val voiceView = existingVoice ?: helium314.keyboard.latin.utils.createToolbarKey(
+                pinned.context,
+                helium314.keyboard.latin.utils.ToolbarKey.VOICE,
+            ).also { button ->
+                stylePinnedButton(button)
+                pinned.addView(button, 0)
+            }
+            if (voiceView is android.widget.ImageButton) {
+                voiceView.setImageDrawable(ContextCompat.getDrawable(service, io.kombify.speechkit.R.drawable.ic_strip_transcribe))
+                colors.setColor(voiceView, ColorType.TOOL_BAR_KEY)
+            }
+            StripHoldButtonController.attach(
+                view = voiceView,
+                stripHost = stripHost,
+                pinnedContainer = pinned,
+                moreKey = moreKey,
+                accentColor = accentColor,
+                stripBgColor = stripBgColor,
+                stripFgColor = stripFgColor,
+                targetProvider = targetProvider,
+                onShortTap = {
+                    val connection = service.currentInputConnection ?: return@attach
+                    val editor = service.currentInputEditorInfo ?: return@attach
+                    open(service, connection, editor, tier = null, agent = false, agentProvider = null, autoStart = true)
+                },
+                onLongPress = {
+                    val connection = service.currentInputConnection ?: return@attach
+                    val editor = service.currentInputEditorInfo ?: return@attach
+                    val route = io.kombify.speechkit.net.StoredConnectionSelection(service)
+                        .snapshot(io.kombify.speechkit.app.build.ShippedDefaults.shippedProfile())
+                    val invocation = route.policy.forInvocation(alternative = true)
+                    showInvocationFlipToastIfChanged(service, route.policy.mode, invocation.mode)
+                    open(
+                        service = service,
+                        inputConnection = connection,
+                        editorInfo = editor,
+                        tier = route.profile,
+                        agent = false,
+                        agentProvider = null,
+                        policyOverride = invocation,
+                        autoStart = true,
+                    )
+                },
+            )
+        }
+
+        val showAgent = KeyboardStripPreferences.isPinned(service, KeyboardStripAction.VOICE_AGENT)
+        val existingAgent = pinned.findViewWithTag<View>(helium314.keyboard.latin.utils.ToolbarKey.SPEECHKIT_AGENT_DEEPGRAM)
+        if (!showAgent) {
+            if (existingAgent != null) pinned.removeView(existingAgent)
+        } else {
+            val agentView = existingAgent ?: helium314.keyboard.latin.utils.createToolbarKey(
+                pinned.context,
+                helium314.keyboard.latin.utils.ToolbarKey.SPEECHKIT_AGENT_DEEPGRAM,
+            ).also { button ->
+                stylePinnedButton(button)
+                val insertIndex = if (pinned.findViewWithTag<View>(helium314.keyboard.latin.utils.ToolbarKey.VOICE) != null) 1 else 0
+                pinned.addView(button, insertIndex.coerceAtMost(pinned.childCount))
+            }
+            if (agentView is android.widget.ImageButton && KeyboardIconPreferences.choice(service, STRIP_AGENT_TOOLBAR_KEY).drawable == null) {
+                agentView.setImageDrawable(ContextCompat.getDrawable(service, io.kombify.speechkit.R.drawable.ic_strip_voice_agent))
+                colors.setColor(agentView, ColorType.TOOL_BAR_KEY)
+            }
+            StripHoldButtonController.attach(
+                view = agentView,
+                stripHost = stripHost,
+                pinnedContainer = pinned,
+                moreKey = moreKey,
+                accentColor = accentColor,
+                stripBgColor = stripBgColor,
+                stripFgColor = stripFgColor,
+                targetProvider = targetProvider,
+                onShortTap = {
+                    val refusal = handleToolbarAction(service, STRIP_AGENT_TOOLBAR_KEY, alternative = false)
+                    if (refusal != null) Toast.makeText(service, refusal, Toast.LENGTH_SHORT).show()
+                },
+                onLongPress = {
+                    val refusal = handleToolbarAction(service, STRIP_AGENT_TOOLBAR_KEY, alternative = true)
+                    if (refusal != null) Toast.makeText(service, refusal, Toast.LENGTH_SHORT).show()
+                },
+            )
+        }
+
+        // Also keep long-press inverse gesture wired on any other SPEECHKIT_* toolbar key.
+        for (i in 0 until pinned.childCount) {
+            val child = pinned.getChildAt(i)
+            val key = child.tag as? helium314.keyboard.latin.utils.ToolbarKey ?: continue
+            if (key != helium314.keyboard.latin.utils.ToolbarKey.SPEECHKIT_AGENT_DEEPGRAM && key.name.startsWith("SPEECHKIT_")) {
+                StripHoldButtonController.attach(
+                    view = child,
+                    stripHost = stripHost,
+                    pinnedContainer = pinned,
+                    moreKey = moreKey,
+                    accentColor = accentColor,
+                    stripBgColor = stripBgColor,
+                    stripFgColor = stripFgColor,
+                    targetProvider = targetProvider,
+                    onShortTap = {
+                        val refusal = handleToolbarAction(service, key.name, alternative = false)
+                        if (refusal != null) Toast.makeText(service, refusal, Toast.LENGTH_SHORT).show()
+                    },
+                    onLongPress = {
+                        val refusal = handleToolbarAction(service, key.name, alternative = true)
+                        if (refusal != null) Toast.makeText(service, refusal, Toast.LENGTH_SHORT).show()
+                    },
+                )
+            }
+        }
+
+        val extras = KeyboardStripPreferences.availableActions().filter { action ->
+            action != KeyboardStripAction.TRANSCRIBE &&
+                action != KeyboardStripAction.VOICE_AGENT &&
+                KeyboardStripPreferences.isPinned(service, action)
+        }
+        for (action in extras) {
+            val button = android.widget.ImageButton(pinned.context, null, R.attr.suggestionWordStyle).apply {
+                tag = action
+                scaleType = android.widget.ImageView.ScaleType.CENTER
+                contentDescription = service.getString(action.labelRes)
+                setImageDrawable(ContextCompat.getDrawable(service, action.iconRes))
+            }
+            stylePinnedButton(button)
+            if (action == KeyboardStripAction.SETTINGS) {
+                button.setOnClickListener { invokePinnedStripAction(service, action, alternative = false) }
+            } else {
+                StripHoldButtonController.attach(
+                    view = button,
+                    stripHost = stripHost,
+                    pinnedContainer = pinned,
+                    moreKey = moreKey,
+                    accentColor = accentColor,
+                    stripBgColor = stripBgColor,
+                    stripFgColor = stripFgColor,
+                    targetProvider = targetProvider,
+                    onShortTap = { invokePinnedStripAction(service, action, alternative = false) },
+                    onLongPress = { invokePinnedStripAction(service, action, alternative = true) },
+                )
+            }
+            pinned.addView(button)
+        }
+        pinned.requestLayout()
+    }
+
+    private fun invokePinnedStripAction(
+        service: InputMethodService,
+        action: KeyboardStripAction,
+        alternative: Boolean,
+    ) {
+        if (action == KeyboardStripAction.SETTINGS) {
+            hidePanel()
+            service.startActivity(
+                Intent(service, MainActivity::class.java)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+            )
+            return
+        }
+        val selection = io.kombify.speechkit.net.StoredConnectionSelection(service)
+        val route = selection.snapshot(io.kombify.speechkit.app.build.ShippedDefaults.shippedProfile())
+        val invocation = route.policy.forInvocation(alternative)
+        if (alternative) showInvocationFlipToastIfChanged(service, route.policy.mode, invocation.mode)
+        when (action) {
+            KeyboardStripAction.SUMMARIZE -> {
+                hidePanel()
+                KeyboardTextActions.launch(service, KeyboardTextAction.SUMMARIZE, invocation, route.revision)
+            }
+            KeyboardStripAction.REWRITE -> {
+                hidePanel()
+                KeyboardTextActions.launch(service, KeyboardTextAction.REWRITE, invocation, route.revision)
+            }
+            KeyboardStripAction.CORRECT -> {
+                hidePanel()
+                KeyboardTextActions.launch(service, KeyboardTextAction.CORRECT, invocation, route.revision)
+            }
+            KeyboardStripAction.AUDIO_NOTE -> {
+                hidePanel()
+                if (!BuildConfig.CONNECTION_SETUP_ENABLED || !BuildConfig.HYBRID_ENABLED) {
+                    TranscribeAudioActivity.launchPicker(service)
+                } else {
+                    TranscribeAudioActivity.launchPicker(service, policy = invocation, expectedRevision = route.revision)
+                }
+            }
+            KeyboardStripAction.ANALYZE_SCREEN -> {
+                hidePanel()
+                service.requestHideSelf(0)
+                io.kombify.speechkit.app.context.ContextActions.capture(service, invocation, route.revision)
+            }
+            KeyboardStripAction.TRANSCRIBE,
+            KeyboardStripAction.VOICE_AGENT,
+            KeyboardStripAction.SETTINGS -> Unit
+        }
+    }
+
+    private fun showInvocationFlipToastIfChanged(
+        service: InputMethodService,
+        defaultMode: ExecutionMode,
+        invocationMode: ExecutionMode,
+    ) {
+        if (invocationMode == defaultMode) {
+            if (defaultMode == ExecutionMode.DEVICE_ONLY) {
+                Toast.makeText(service, service.getString(io.kombify.speechkit.R.string.strip_hold_local_only_hint), Toast.LENGTH_SHORT).show()
+            }
+            return
+        }
+        val labelRes = when (invocationMode) {
+            ExecutionMode.DEVICE_ONLY -> io.kombify.speechkit.R.string.hybrid_device_only
+            ExecutionMode.ENDPOINT_ONLY -> io.kombify.speechkit.R.string.connection_setup_cloud_only
+            else -> return
+        }
+        Toast.makeText(service, service.getString(labelRes), Toast.LENGTH_SHORT).show()
     }
 
     /** Opens the conversation surface for the active editor, including actionable setup errors. */
@@ -258,12 +601,17 @@ class InlineVoicePanel(
      */
     override fun iconFor(action: String): Drawable? {
         val context = keyboard ?: currentService ?: application
-        val drawable = KeyboardIconPreferences.choice(context, action).drawable ?: return null
+        val drawable = KeyboardIconPreferences.choice(context, action).drawable
+            ?: if (action == STRIP_AGENT_TOOLBAR_KEY) io.kombify.speechkit.R.drawable.ic_strip_voice_agent else return null
         return runCatching { ContextCompat.getDrawable(context, drawable) }.getOrNull()
     }
 
     override fun onToolbarAction(action: String): String? {
         val service = keyboard ?: currentService ?: return null
+        return handleToolbarAction(service, action, alternative = false)
+    }
+
+    private fun handleToolbarAction(service: InputMethodService, action: String, alternative: Boolean): String? {
         val profile = profileSource.currentProfile()
         val chosen = keyboardActionForToolbarKey(
             action,
@@ -273,22 +621,22 @@ class InlineVoicePanel(
             profile,
             companionSession = io.kombify.speechkit.net.StoredServerProfile.cloudSelected(service) && companion.currentSession() != null,
         )
-        if (chosen.opensVoiceAgentInIme() && BuildConfig.CONNECTION_SETUP_ENABLED && BuildConfig.HYBRID_ENABLED) {
-            val selection = io.kombify.speechkit.net.StoredConnectionSelection(service)
-                .snapshot(io.kombify.speechkit.app.build.ShippedDefaults.shippedProfile())
-            if (selection.policy.mode == ExecutionMode.DEVICE_ONLY && selection.revision > 0) {
-                hidePanel()
-                HybridActivity.openLocalVoice(service, selection.revision)
-                return null
-            }
-        }
+        val selection = io.kombify.speechkit.net.StoredConnectionSelection(service)
+            .snapshot(io.kombify.speechkit.app.build.ShippedDefaults.shippedProfile())
+        val invocation = selection.policy.forInvocation(alternative)
+        if (alternative) showInvocationFlipToastIfChanged(service, selection.policy.mode, invocation.mode)
+        val isLocalProfile = profile !is ConnectionProfile.Server &&
+            profile !is ConnectionProfile.Byok &&
+            profile !is ConnectionProfile.Firebase
+        val localInlineAgent = chosen.opensVoiceAgentInIme() &&
+            (invocation.mode == ExecutionMode.DEVICE_ONLY || isLocalProfile)
         val blocker = items.firstOrNull { it.action == chosen }?.blocker
-        // Missing setup opens the actionable Opal surface. The conversation
-        // controller still requires a configured endpoint before using it.
+        // Local mode runs the Voice Agent inline inside the keyboard (never redirecting
+        // to Settings or HybridActivity); missing cloud setup opens the actionable Opal surface.
         val opensSetup = BuildConfig.VOICE_AGENT_OPAL_ENABLED && chosen.opensVoiceAgentInIme() &&
             blocker == KeyboardActionBlocker.NoServer
-        if (blocker != null && !opensSetup) return service.getString(blocker.reasonResource())
-        runCatching { service.perform(chosen) }
+        if (blocker != null && !opensSetup && !localInlineAgent) return service.getString(blocker.reasonResource())
+        runCatching { service.perform(chosen, policyOverride = invocation.takeIf { alternative || localInlineAgent }) }
             .onFailure { Timber.w(it, "Toolbar action %s failed", action) }
         return null
     }
@@ -313,82 +661,23 @@ class InlineVoicePanel(
         fun openShortcut(agent: Boolean, alternate: Boolean, hold: Boolean = false) {
             if (!routeStillCurrent()) { Toast.makeText(service, service.getString(io.kombify.speechkit.R.string.hybrid_failed), Toast.LENGTH_SHORT).show(); return }
             val invocation = policy.forInvocation(alternate)
+            if (alternate) showInvocationFlipToastIfChanged(service, policy.mode, invocation.mode)
             val connection = service.currentInputConnection ?: return
             val editor = service.currentInputEditorInfo ?: return
             if (isDictationBlocked(editor.inputType)) return
-            if (agent && !hold && BuildConfig.HYBRID_ENABLED && invocation.mode == ExecutionMode.DEVICE_ONLY) {
-                hidePanel()
-                HybridActivity.openLocalVoice(service, route.revision)
-                return
-            }
             val agentChoice = KeyboardAgentPreferences.choice(service, profile)
             if (open(service, connection, editor, profile, agent,
                     if (agent) agentChoice.provider else null,
                     if (agent) agentChoice.model.ifBlank { null } else null,
-                    invocation, preserveShortcut = hold)) {
-                if (!agent && (hold || executionShortcuts)) controller?.toggleMic()
-                else if (hold) agentController?.beginTurn()
-            }
-        }
-        var localVoiceHold = false
-        var localVoiceReleased = false
-        var localVoiceText: String? = null
-        var localVoiceReadiness: kotlinx.coroutines.Job? = null
-        fun deliverLocalVoice() {
-            val text = localVoiceText?.trim().orEmpty()
-            if (!localVoiceReleased || text.isBlank() || !routeStillCurrent()) return
-            localVoiceText = null
-            localVoiceReleased = false
-            hidePanel()
-            HybridActivity.openLocalVoiceText(service, text, route.revision)
-        }
-        fun startLocalVoiceHold() {
-            if (!routeStillCurrent()) { Toast.makeText(service, service.getString(io.kombify.speechkit.R.string.hybrid_failed), Toast.LENGTH_SHORT).show(); return }
-            val target = service.currentInputConnection ?: return
-            val editor = service.currentInputEditorInfo ?: return
-            if (isDictationBlocked(editor.inputType)) return
-            localVoiceHold = true
-            localVoiceReleased = false
-            localVoiceText = null
-            localVoiceReadiness = hostScope.launch {
-                val language = java.util.Locale.getDefault().toLanguageTag()
-                if (!HybridRuntime.localVoiceReady(service)) {
-                    if (localVoiceHold) Toast.makeText(service, service.getString(io.kombify.speechkit.R.string.keyboard_local_voice_unavailable), Toast.LENGTH_SHORT).show()
-                    return@launch
+                    invocation, preserveShortcut = hold, autoStart = !hold)) {
+                if (hold) {
+                    if (!agent) controller?.toggleMic()
+                    else agentController?.beginTurn()
                 }
-                if (!localVoiceHold || !routeStillCurrent() || service.currentInputConnection !== target) return@launch
-                // Voice-agent transcripts never enter the editor; only a final released turn reaches the foreground agent.
-                val privateTranscript = object : android.view.inputmethod.InputConnectionWrapper(target, false) {
-                    override fun setComposingText(text: CharSequence?, newCursorPosition: Int): Boolean = true
-                    override fun finishComposingText(): Boolean = true
-                    override fun commitText(text: CharSequence?, newCursorPosition: Int): Boolean {
-                        if (service.currentInputConnection !== target) return false
-                        localVoiceText = text?.toString()
-                        deliverLocalVoice()
-                        return true
-                    }
-                }
-                if (open(service, privateTranscript, editor, profile, false, null,
-                        policyOverride = policy.forInvocation(false), preserveShortcut = true,
-                        initialLanguage = language)) controller?.toggleMic()
             }
         }
         fun finishHeldShortcut(agent: Boolean, completed: Boolean) {
-            if (agent && policy.mode == ExecutionMode.DEVICE_ONLY) {
-                localVoiceHold = false
-                localVoiceReadiness?.cancel(); localVoiceReadiness = null
-                localVoiceReleased = completed
-                val c = controller
-                if (completed && !localVoiceText.isNullOrBlank()) {
-                    deliverLocalVoice()
-                } else if (completed && c?.state?.value is io.kombify.speechkit.ime.VoicePanelState.Listening) {
-                    c.toggleMic()
-                } else {
-                    localVoiceReleased = false; localVoiceText = null
-                    micRequest = null; resumeAfterGrant = null
-                    if (c != null) hidePanel()
-                }
-            } else if (!completed) {
+            if (!completed) {
                 agentController?.cancelPendingHoldPermission()
                 controller?.cancelAndDiscard()
                 micRequest = null; resumeAfterGrant = null; hidePanel()
@@ -396,8 +685,7 @@ class InlineVoicePanel(
                 micRequest = null; resumeAfterGrant = null
                 agentController?.cancelPendingHoldPermission()
                 agentController?.endTurn()
-            }
-            else {
+            } else {
                 val c = controller
                 if (c?.state?.value is io.kombify.speechkit.ime.VoicePanelState.Listening) c.toggleMic()
                 else { micRequest = null; resumeAfterGrant = null; hidePanel() }
@@ -409,8 +697,9 @@ class InlineVoicePanel(
         val view = ComposeView(service).also { composeView ->
             owner.attachTo(composeView)
             composeView.setContent {
-                MaterialTheme {
+                KeyboardPanelTheme(compact = true) {
                     ShortcutsPage(
+                        executionMode = policy.mode,
                         onAnalyzeScreen = { alternate ->
                             if (routeStillCurrent()) {
                                 hidePanel()
@@ -418,16 +707,27 @@ class InlineVoicePanel(
                                 io.kombify.speechkit.app.context.ContextActions.capture(service, policy.forInvocation(alternate), route.revision)
                             } else Toast.makeText(service, io.kombify.speechkit.R.string.keyboard_text_changed, Toast.LENGTH_SHORT).show()
                         },
-                        onHybrid = { io.kombify.speechkit.app.hybrid.HybridActivity.open(service) },
+                        onHybrid = {
+                            hidePanel()
+                            io.kombify.speechkit.app.hybrid.HybridActivity.open(service)
+                        },
+                        onClassicToolbar = {
+                            hidePanel()
+                            service.window?.window?.decorView
+                                ?.findViewById<helium314.keyboard.latin.suggestions.SuggestionStripView>(R.id.suggestion_strip_view)
+                                ?.setToolbarVisibility(true)
+                        },
                         alternativeSymbol = if (policy.mode == ExecutionMode.PREFER_DEVICE || policy.mode == ExecutionMode.ENDPOINT_ONLY) "☁" else "🔒",
                         onTranscribe = { alternate -> openShortcut(false, alternate) },
                         onVoiceAgent = { alternate -> openShortcut(true, alternate) },
                         onTextAction = { action, alternate ->
                             if (routeStillCurrent()) {
-                                hidePanel(); KeyboardTextActions.launch(service, action, policy.forInvocation(alternate), route.revision)
+                                val invocation = policy.forInvocation(alternate)
+                                if (alternate) showInvocationFlipToastIfChanged(service, policy.mode, invocation.mode)
+                                hidePanel(); KeyboardTextActions.launch(service, action, invocation, route.revision)
                             } else Toast.makeText(service, service.getString(io.kombify.speechkit.R.string.hybrid_failed), Toast.LENGTH_SHORT).show()
                         },
-                        onVoiceHoldStart = if (exclusive) ({ if (policy.mode == ExecutionMode.DEVICE_ONLY) startLocalVoiceHold() else openShortcut(true, false, true) }) else null,
+                        onVoiceHoldStart = if (exclusive) ({ openShortcut(true, false, true) }) else null,
                         onVoiceHoldEnd = if (exclusive) ({ completed -> finishHeldShortcut(true, completed) }) else null,
                         onDictationHoldStart = if (exclusive) ({ openShortcut(false, false, true) }) else null,
                         onDictationHoldEnd = if (exclusive) ({ completed -> finishHeldShortcut(false, completed) }) else null,
@@ -446,28 +746,42 @@ class InlineVoicePanel(
                             } else Toast.makeText(service, service.getString(io.kombify.speechkit.R.string.hybrid_failed), Toast.LENGTH_SHORT).show()
                         },
                         onKeyboardSettings = {
+                            hidePanel()
                             service.startActivity(
                                 Intent(service, SettingsActivity::class.java)
                                     .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
                             )
                         },
                         onSpeechKitSettings = {
+                            hidePanel()
                             service.startActivity(
                                 Intent(service, MainActivity::class.java)
                                     .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
                             )
                         },
                         onClose = ::hidePanel,
+                        modifier = Modifier.fillMaxSize(),
                     )
                 }
             }
         }
         val decor = service.window?.window?.decorView
         val container = decor?.findViewById<FrameLayout>(R.id.speechkit_voice_panel) ?: return false
+        val keys = decor.findViewById<View>(R.id.main_keyboard_frame)
+        val strip = decor.findViewById<View>(R.id.strip_container)
+        val suggestions = decor.findViewById<View>(R.id.suggestions_strip)
         container.removeAllViews()
-        container.addView(view)
-        container.visibility = View.VISIBLE
-        decor.findViewById<View>(R.id.main_keyboard_frame)?.visibility = View.INVISIBLE
+        if (keys != null && strip != null && suggestions != null) {
+            val mountedLayout = InlineVoicePanelLayout(keys, strip, suggestions, container, view) {}
+            panelLayout = mountedLayout
+            container.addView(view)
+            container.visibility = View.VISIBLE
+            mountedLayout.show(compact = true, bounded = true, fullStrip = true)
+        } else {
+            container.addView(view)
+            container.visibility = View.VISIBLE
+            keys?.visibility = View.INVISIBLE
+        }
         owner.onResume()
         return true
     }
@@ -579,12 +893,9 @@ class InlineVoicePanel(
             agentProvider = pending.agentProvider,
             agentModel = pending.agentModel,
             policyOverride = pending.policyOverride,
+            autoStart = true,
         )
-        // The user had already asked to speak, and the dialog is the only
-        // reason nothing happened; reopening a panel that then sits idle would
-        // still cost them a second press. The agent side needs nothing here,
-        // because open() starts the conversation itself.
-        if (reopened && !pending.agent) controller?.toggleMic()
+        if (!reopened) Timber.w("Could not reopen interrupted voice panel")
     }
 
     /**
@@ -608,11 +919,12 @@ class InlineVoicePanel(
         agentModel: String? = null,
         policyOverride: io.kombify.speechkit.domain.ExecutionPolicy? = null,
         preserveShortcut: Boolean = false,
-        initialLanguage: String = io.kombify.speechkit.stt.LANGUAGE_MULTI,
+        initialLanguage: String = io.kombify.speechkit.net.StoredDictationLanguage.read(service),
+        autoStart: Boolean = true,
     ): Boolean {
         // Refusing here rather than showing a dead panel lets the bridge fall
         // back to upstream's behaviour, which is still better than nothing.
-        if (isDictationBlocked(editorInfo.inputType)) {
+        if (!agent && isDictationBlocked(editorInfo.inputType)) {
             Timber.i("Inline dictation refused for this editor")
             return false
         }
@@ -625,14 +937,34 @@ class InlineVoicePanel(
         resumeAfterGrant = null
 
         val profile = tier ?: profileSource.currentProfile()
-        val connectionRevision = io.kombify.speechkit.net.StoredConnectionSelection(service).revision()
-        // Setup is a presentation state, not an attempted conversation. In
-        // particular it must not request audio access or invoke local handoff.
-        val needsAgentSetup = BuildConfig.VOICE_AGENT_OPAL_ENABLED && when (profile) {
+        val effectivePolicy = policyOverride ?: io.kombify.speechkit.net.StoredExecutionPolicy(service).read(profile)
+        val isLocalProfile = profile !is ConnectionProfile.Server &&
+            profile !is ConnectionProfile.Byok &&
+            profile !is ConnectionProfile.Firebase
+        val localVoiceAgentMode = effectivePolicy.mode == ExecutionMode.DEVICE_ONLY || isLocalProfile
+        // Setup is a presentation state for unconfigured cloud endpoints.
+        // Local mode runs the Voice Agent directly without redirecting to Settings.
+        val needsAgentSetup = !localVoiceAgentMode && BuildConfig.VOICE_AGENT_OPAL_ENABLED && when (profile) {
             is ConnectionProfile.Server -> !profile.credentialAvailable
             is ConnectionProfile.Byok -> !profile.hasUsableKey
             is ConnectionProfile.Firebase -> false
             else -> true
+        }
+        // Open Voice Agent as a floating upper-screen overlay over the current app
+        // instead of constraining the conversation inside the bottom keyboard panel.
+        if (agent && !preserveShortcut) {
+            return launchVoiceAgentOverlay(
+                service = service,
+                editorInfo = editorInfo,
+                profile = profile,
+                policyOverride = policyOverride,
+                effectivePolicy = effectivePolicy,
+                localVoiceAgentMode = localVoiceAgentMode,
+                needsAgentSetup = needsAgentSetup,
+                agentProvider = agentProvider,
+                agentModel = agentModel,
+                autoStart = autoStart,
+            )
         }
         val panelScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
         // Which mode is on screen when the trampoline takes focus: the panel
@@ -669,28 +1001,40 @@ class InlineVoicePanel(
         val panelController = VoicePanelController(
             scope = panelScope,
             sessionFactory = { options -> openSession(profile, options, policyOverride) },
-            audioCapture = MicAudioCapture(),
+            audioCapture = DemoAudioBridge.capture(service),
             micPermission = gate,
             initialLanguage = initialLanguage,
         )
         val panelAgent = ImeVoiceAgentController(
             scope = panelScope,
             controllerFactory = {
-                voiceAgentDriver(
-                    profile,
-                    renewalProfile = { voiceRenewalProfiles.profileForRenewal(profile) },
-                    renewalClaimNamespace = voiceRenewalProfiles.claimNamespace,
-                    context = service,
-                    policyOverride = policyOverride,
-                    localReady = { HybridRuntime.localVoiceReady(service) },
-                    target = io.kombify.speechkit.net.StoredVoiceAgentTarget(service).read(profile),
-                    localHandoff = if (BuildConfig.HYBRID_ENABLED) ({
-                        HybridActivity.openLocalVoice(service, connectionRevision)
-                    }) else null,
-                )
+                if (localVoiceAgentMode) {
+                    io.kombify.speechkit.app.voice.LocalVoiceAgentSessionDriver(
+                        context = application,
+                        defaultLocale = java.util.Locale.getDefault(),
+                    )
+                } else {
+                    voiceAgentDriver(
+                        profile,
+                        renewalProfile = { voiceRenewalProfiles.profileForRenewal(profile) },
+                        renewalClaimNamespace = voiceRenewalProfiles.claimNamespace,
+                        context = service,
+                        policyOverride = policyOverride,
+                        localReady = { false },
+                        target = io.kombify.speechkit.net.StoredVoiceAgentTarget(service).read(profile),
+                        localHandoff = null,
+                        recoverUnauthorized = { failed -> voiceRenewalProfiles.recoverUnauthorized(failed) },
+                    )
+                }
             },
-            audioCapture = MicAudioCapture(),
+            audioCapture = DemoAudioBridge.capture(service),
             micPermission = gate,
+            onReadyGreeting = { text, locale ->
+                io.kombify.speechkit.app.voice.ReadyGreetingSpeaker.speak(application, text, locale)
+            },
+            onCancelGreeting = {
+                io.kombify.speechkit.app.voice.ReadyGreetingSpeaker.stop(application)
+            },
         )
         val player = PcmStreamPlayer(VoiceAgentAudio.SERVER_SAMPLE_RATE)
 
@@ -710,25 +1054,26 @@ class InlineVoicePanel(
             return false
         }
         var layout: InlineVoicePanelLayout? = null
-        var compactAvailable by mutableStateOf(suggestions.visibility == View.VISIBLE && suggestions.width > 0)
-        var expanded by mutableStateOf(!compactAvailable || retainShortcut)
+        var compactAvailable by mutableStateOf(strip.visibility == View.VISIBLE && strip.width > 0)
+        var expanded by mutableStateOf(agent || !compactAvailable || retainShortcut)
 
         val view = ComposeView(service).also { composeView ->
             owner.attachTo(composeView)
             composeView.setContent {
-                MaterialTheme {
-                    // Two surfaces, not one panel with a flag: dictation
-                    // commits into the editor, the agent never touches it.
-                    var agentMode by remember { mutableStateOf(agent) }
-                    var holding by remember { mutableStateOf(false) }
-                    // Read state during composition: a read only inside SideEffect
-                    // does not subscribe this host to the child's layout changes.
-                    val compactAgent = agentMode && BuildConfig.VOICE_AGENT_OPAL_ENABLED && !expanded
-                    val boundedAgent = agentMode && BuildConfig.VOICE_AGENT_OPAL_ENABLED
-                    SideEffect {
-                        layout?.show(compact = compactAgent, bounded = boundedAgent)
-                    }
+                // Two surfaces, not one panel with a flag: dictation
+                // commits into the editor, the agent never touches it.
+                var agentMode by remember { mutableStateOf(agent) }
+                val holding by panelAgent.holding.collectAsState()
+                val opalEnabled = BuildConfig.VOICE_AGENT_OPAL_ENABLED
+                // Read state during composition: a read only inside SideEffect
+                // does not subscribe this host to the child's layout changes.
+                val compactSurface = opalEnabled && !expanded
+                val boundedSurface = opalEnabled
+                SideEffect {
+                    layout?.show(compact = compactSurface, bounded = boundedSurface, fullStrip = compactSurface)
+                }
 
+                KeyboardPanelTheme(compact = compactSurface) {
                     if (agentMode) {
                         val sessionState by panelAgent.state.collectAsState()
                         val agentState = if (needsAgentSetup) {
@@ -742,89 +1087,181 @@ class InlineVoicePanel(
                         // dispatcher, which is the keyboard's main thread.
                         LaunchedEffect(Unit) {
                             try {
-                                panelAgent.consumeAudio(flush = player::flush) { player.play(it) }
+                                panelAgent.consumeAudio(flush = player::flush) { DemoAudioBridge.tee(service, it); player.play(it) }
                             } finally {
-                                holding = false
                                 player.release()
                             }
                         }
                         val onHoldChange: (Boolean) -> Unit = { hold ->
-                                holding = hold
-                                if (hold) {
-                                    // Taking the turn is the barge-in: drop the
-                                    // answer still queued and cut what the
-                                    // speaker is already reading out, instead
-                                    // of talking over it.
-                                    panelAgent.discardPendingAudio()
-                                    player.flush()
-                                    panelAgent.beginTurn()
-                                } else {
-                                    panelAgent.endTurn()
-                                }
+                            if (hold) {
+                                // Taking the turn is the barge-in: drop the
+                                // answer still queued and cut what the
+                                // speaker is already reading out, instead
+                                // of talking over it.
+                                panelAgent.discardPendingAudio()
+                                player.flush()
+                                panelAgent.beginTurn()
+                            } else {
+                                panelAgent.endTurn()
                             }
-                            // End returns to the keys, the way Gboard leaves
-                            // voice typing. Dictation is a separate strip key.
-                        val onEnd: () -> Unit = {
-                                holding = false
-                                hidePanel()
-                            }
+                        }
+                        // End returns to the keys, the way Gboard leaves
+                        // voice typing. Dictation is a separate strip key.
+                        val onEnd: () -> Unit = { hidePanel() }
                         val onDictation: () -> Unit = {
-                                holding = false
-                                panelAgent.stop()
-                                player.release()
-                                agentMode = false
-                                requestedAgent = false
-                            }
-                        if (BuildConfig.VOICE_AGENT_OPAL_ENABLED) {
-                            val inputLevel by panelAgent.inputLevel.collectAsState()
-                            val outputLevel by panelAgent.outputLevel.collectAsState()
-                            KeyboardPanelTheme { VoiceAgentOpalPanel(
-                                state = agentState, holding = holding, expanded = expanded, compactAvailable = compactAvailable,
-                                onExpandedChange = { expanded = it }, onHoldChange = onHoldChange,
-                                onEnd = onEnd, onSwitchToDictation = onDictation,
+                            panelAgent.stop()
+                            player.release()
+                            agentMode = false
+                            requestedAgent = false
+                            panelController.setLanguage(io.kombify.speechkit.net.StoredDictationLanguage.read(service))
+                            panelController.toggleMic()
+                        }
+                        if (opalEnabled) {
+                            VoiceAgentOpalPanel(
+                                state = agentState,
+                                holding = holding,
+                                expanded = expanded,
+                                compactAvailable = compactAvailable,
+                                onExpandedChange = { expanded = it },
+                                onHoldChange = onHoldChange,
+                                onEnd = onEnd,
+                                onSwitchToDictation = onDictation,
                                 onSetup = {
                                     hidePanel()
                                     service.startActivity(Intent(service, MainActivity::class.java)
                                         .putExtra(MainActivity.EXTRA_OPEN_CONNECTION, true)
                                         .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP))
                                 },
-                                inputLevel = inputLevel, outputLevel = outputLevel, provider = agentProvider,
+                                onRetry = {
+                                    panelAgent.stop()
+                                    if (!needsAgentSetup) {
+                                        panelAgent.start(
+                                            agentProvider,
+                                            agentModel,
+                                            autoGreet = true,
+                                            autoListen = true,
+                                        )
+                                    }
+                                },
+                                provider = agentProvider,
                                 modifier = Modifier.fillMaxSize(),
-                            ) }
+                                inputLevelFlow = panelAgent.inputLevel,
+                                outputLevelFlow = panelAgent.outputLevel,
+                            )
                         } else {
                             VoiceAgentPanelUi(state = agentState, holding = holding, provider = agentProvider,
                                 onHoldChange = onHoldChange, onEnd = onEnd, onSwitchToDictation = onDictation)
                         }
                     } else {
                         val state by panelController.state.collectAsState()
-                        val language by panelController.language.collectAsState()
-                        VoicePanelUi(
-                            state = state,
-                            language = language,
-                            onMicToggle = panelController::toggleMic,
-                            onRetry = panelController::retry,
-                            onLanguageToggle = panelController::cycleLanguage,
-                            // Back to keys, not to another IME: the whole point
-                            // of answering the voice key here is that the user
-                            // never leaves this keyboard.
-                            onSwitchKeyboard = ::hidePanel,
-                            // A conversation has nowhere to go without a server,
-                            // and VoiceAgentController throws for every other
-                            // profile before a frame moves.
-                            onStartAgent = if (profile is ConnectionProfile.Server) {
-                                {
-                                    agentMode = true
-                                    requestedAgent = true
-                                    // The backend the row picked, not the
-                                    // server default: coming back from one
-                                    // conversation and starting another must
-                                    // not silently change which agent answers.
-                                    panelAgent.start(agentProvider, agentModel)
+                        var dictationActivated by remember { mutableStateOf(false) }
+                        var closeAfterCommit by remember { mutableStateOf(false) }
+                        LaunchedEffect(state, expanded, closeAfterCommit) {
+                            when (state) {
+                                is io.kombify.speechkit.ime.VoicePanelState.Connecting,
+                                is io.kombify.speechkit.ime.VoicePanelState.Listening,
+                                is io.kombify.speechkit.ime.VoicePanelState.Finishing,
+                                is io.kombify.speechkit.ime.VoicePanelState.Committed,
+                                -> dictationActivated = true
+                                is io.kombify.speechkit.ime.VoicePanelState.Idle -> {
+                                    // Once a compact inline dictation segment completes (or the user
+                                    // tapped the checkmark to finish), return cleanly to the keyboard strip.
+                                    if (dictationActivated && (!expanded || closeAfterCommit)) {
+                                        hidePanel()
+                                    }
                                 }
-                            } else {
-                                null
-                            },
-                        )
+                                else -> Unit
+                            }
+                        }
+                        // Stop active dictation immediately if the user presses Send in the host app
+                        // or on the keyboard (clearing the compose field) or switches focus away.
+                        val dictationLive = state is io.kombify.speechkit.ime.VoicePanelState.Connecting ||
+                            state is io.kombify.speechkit.ime.VoicePanelState.Listening
+                        LaunchedEffect(dictationLive) {
+                            if (!dictationLive) return@LaunchedEffect
+                            var hadText = runCatching {
+                                !service.currentInputConnection
+                                    ?.getExtractedText(ExtractedTextRequest(), 0)
+                                    ?.text.isNullOrEmpty()
+                            }.getOrDefault(false)
+                            while (true) {
+                                kotlinx.coroutines.delay(250L)
+                                val currentIc = service.currentInputConnection
+                                if (currentIc == null || currentIc !== inputConnection) {
+                                    panelController.cancelAndDiscard()
+                                    hidePanel()
+                                    return@LaunchedEffect
+                                }
+                                val currentLen = runCatching {
+                                    currentIc.getExtractedText(ExtractedTextRequest(), 0)?.text?.length
+                                }.getOrNull() ?: continue
+                                if (currentLen > 0) {
+                                    hadText = true
+                                } else if (hadText) {
+                                    // Non-empty field was cleared (message sent): stop immediately.
+                                    panelController.cancelAndDiscard()
+                                    hidePanel()
+                                    return@LaunchedEffect
+                                }
+                            }
+                        }
+                        val onConfirmDone: () -> Unit = {
+                            when (state) {
+                                is io.kombify.speechkit.ime.VoicePanelState.Listening,
+                                is io.kombify.speechkit.ime.VoicePanelState.Connecting,
+                                is io.kombify.speechkit.ime.VoicePanelState.Finishing,
+                                -> {
+                                    closeAfterCommit = true
+                                    panelController.confirmDone()
+                                }
+                                else -> hidePanel()
+                            }
+                        }
+                        val canOpenAgent = profile is ConnectionProfile.Server ||
+                            profile is ConnectionProfile.Firebase ||
+                            (profile is ConnectionProfile.Byok && profile.hasUsableKey) ||
+                            opalEnabled
+                        val startAgent: (() -> Unit)? = if (canOpenAgent) {
+                            {
+                                panelController.cancelAndDiscard()
+                                hidePanel()
+                                launchVoiceAgentOverlay(
+                                    service = service,
+                                    editorInfo = editorInfo,
+                                    profile = profile,
+                                    policyOverride = policyOverride,
+                                    effectivePolicy = effectivePolicy,
+                                    localVoiceAgentMode = localVoiceAgentMode,
+                                    needsAgentSetup = needsAgentSetup,
+                                    agentProvider = agentProvider,
+                                    agentModel = agentModel,
+                                    autoStart = true,
+                                )
+                            }
+                        } else null
+                        if (opalEnabled) {
+                            VoiceDictationOpalPanel(
+                                state = state,
+                                expanded = expanded,
+                                compactAvailable = compactAvailable,
+                                inputLevelFlow = panelController.inputLevel,
+                                onExpandedChange = { expanded = it },
+                                onMicToggle = panelController::toggleMic,
+                                onConfirmDone = onConfirmDone,
+                                onRetry = panelController::retry,
+                                onSwitchKeyboard = ::hidePanel,
+                                onStartAgent = startAgent,
+                                modifier = Modifier.fillMaxSize(),
+                            )
+                        } else {
+                            VoicePanelUi(
+                                state = state,
+                                onMicToggle = panelController::toggleMic,
+                                onRetry = panelController::retry,
+                                onSwitchKeyboard = ::hidePanel,
+                                onStartAgent = startAgent,
+                            )
+                        }
                     }
                 }
             }
@@ -845,13 +1282,69 @@ class InlineVoicePanel(
         panelLayout = mountedLayout
         container.addView(view)
         container.visibility = View.VISIBLE
-        mountedLayout.show(compact = agent && BuildConfig.VOICE_AGENT_OPAL_ENABLED && !expanded,
-            bounded = agent && BuildConfig.VOICE_AGENT_OPAL_ENABLED)
+        val compactInitial = BuildConfig.VOICE_AGENT_OPAL_ENABLED && !expanded
+        mountedLayout.show(
+            compact = compactInitial,
+            bounded = BuildConfig.VOICE_AGENT_OPAL_ENABLED,
+            fullStrip = compactInitial,
+        )
 
         owner.onResume()
         panelController.showPanel(inputConnection, editorInfo)
-        if (agent && !needsAgentSetup) panelAgent.start(agentProvider, agentModel)
+        if (!agent && autoStart && !preserveShortcut) {
+            panelController.toggleMic()
+        }
+        if (agent && !needsAgentSetup) {
+            panelAgent.start(
+                provider = agentProvider,
+                model = agentModel,
+                autoGreet = autoStart && !preserveShortcut,
+                autoListen = autoStart && !preserveShortcut,
+            )
+        }
         return true
+    }
+
+    private fun launchVoiceAgentOverlay(
+        service: InputMethodService,
+        editorInfo: EditorInfo?,
+        profile: ConnectionProfile,
+        policyOverride: io.kombify.speechkit.domain.ExecutionPolicy?,
+        effectivePolicy: io.kombify.speechkit.domain.ExecutionPolicy,
+        localVoiceAgentMode: Boolean,
+        needsAgentSetup: Boolean,
+        agentProvider: String?,
+        agentModel: String?,
+        autoStart: Boolean,
+    ): Boolean {
+        val revision = io.kombify.speechkit.net.StoredConnectionSelection(service).revision()
+        val session = io.kombify.speechkit.app.voice.VoiceAgentOverlayStore.create(
+            profile = profile,
+            policyOverride = policyOverride,
+            effectivePolicy = effectivePolicy,
+            localVoiceAgentMode = localVoiceAgentMode,
+            needsAgentSetup = needsAgentSetup,
+            agentProvider = agentProvider,
+            agentModel = agentModel,
+            voiceRenewalProfiles = voiceRenewalProfiles,
+            revision = revision,
+            originEditorPackage = editorInfo?.packageName,
+            originEditorFieldId = editorInfo?.fieldId ?: View.NO_ID,
+            canInsertIntoEditor = editorInfo != null && !isDictationBlocked(editorInfo.inputType),
+        )
+        return try {
+            service.startActivity(
+                Intent(service, io.kombify.speechkit.app.voice.VoiceAgentOverlayActivity::class.java)
+                    .putExtra(io.kombify.speechkit.app.voice.VoiceAgentOverlayStore.EXTRA_NONCE, session.nonce)
+                    .putExtra(io.kombify.speechkit.app.voice.VoiceAgentOverlayStore.EXTRA_AUTO_START, autoStart)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+            )
+            true
+        } catch (failure: RuntimeException) {
+            Timber.w(failure, "Could not launch floating Voice Agent overlay")
+            io.kombify.speechkit.app.voice.VoiceAgentOverlayStore.discard(session.nonce)
+            false
+        }
     }
 
     /**
@@ -859,7 +1352,10 @@ class InlineVoicePanel(
      * as the voice key does, so a row press and a key press reach the same
      * panel through the same guards.
      */
-    private fun InputMethodService.perform(action: KeyboardAction) {
+    private fun InputMethodService.perform(
+        action: KeyboardAction,
+        policyOverride: io.kombify.speechkit.domain.ExecutionPolicy? = null,
+    ) {
         val connection = currentInputConnection ?: return
         val editor = currentInputEditorInfo ?: return
         val tier = when (action) {
@@ -890,6 +1386,7 @@ class InlineVoicePanel(
             agent = action.opensVoiceAgentInIme(),
             agentProvider = if (action == KeyboardAction.SelectedAgent) agentChoice.provider else action.agentProvider,
             agentModel = if (action == KeyboardAction.SelectedAgent) agentChoice.model.ifBlank { null } else null,
+            policyOverride = policyOverride,
         )
     }
 

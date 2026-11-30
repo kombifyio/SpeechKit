@@ -33,5 +33,8 @@ suspend fun voiceRenewalProfile(
         provisioned.normalizedBaseUrl != initial.normalizedBaseUrl ||
         !sameVoiceRenewalAccount(initial.bearerToken, provisioned.bearerToken, claimNamespace)
     ) return ConnectionProfile.SystemOnDevice()
-    return provisioned
+    return provisioned.copy(
+        custodyId = stored.custodyId,
+        selectionRevision = initial.selectionRevision,
+    )
 }

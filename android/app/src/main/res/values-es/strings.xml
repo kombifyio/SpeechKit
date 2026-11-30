@@ -290,4 +290,7 @@
     <string name="settings_pair_or_discover">Vincular o buscar un servidor</string>
     <string name="settings_expanded">Expandido</string>
     <string name="settings_collapsed">Contraído</string>
+    <string name="settings_dictation_language_title">Idioma de dictado</string>
+    <string name="settings_dictation_language_subtitle">Elige el reconocimiento multilingüe automático o fija el dictado a un solo idioma.</string>
+    <string name="settings_dictation_language_auto">Multilingüe (automático)</string>
 </resources>

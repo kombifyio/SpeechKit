@@ -30,10 +30,11 @@ object FirebaseAiServices {
             "The active Firebase project differs from the requested project"
         }
         app.setDataCollectionDefaultEnabled(false)
-        if (config.allowCloud && appCheckInstalled.add(name)) {
+        if (config.allowCloud && name !in appCheckInstalled) {
             val check = FirebaseAppCheck.getInstance(app)
             if (config.debugAppCheck) installDebugAppCheck(check)
             else check.installAppCheckProviderFactory(PlayIntegrityAppCheckProviderFactory.getInstance(), false)
+            appCheckInstalled.add(name)
         }
         return FirebaseAI.getInstance(app, GenerativeBackend.googleAI())
     }

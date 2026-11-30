@@ -305,6 +305,14 @@ class StoredConnectionSelection(context: Context) {
 
     fun revision(): Long = synchronized(stateLock) { prefs.getLong(REVISION, 0L) }
 
+    private fun resolveDefaultMode(
+        stored: ConnectionProfile.Server?,
+    ): ConnectionMode = when {
+        stored != null -> ConnectionMode.SELF_HOST
+        StoredServerProfile.loadCloud(context) != null -> ConnectionMode.KOMBIFY_CLOUD
+        else -> ConnectionMode.ON_DEVICE
+    }
+
     fun isCurrent(profile: ConnectionProfile): Boolean {
         val captured = when (profile) {
             is ConnectionProfile.Server -> profile.selectionRevision
@@ -317,10 +325,11 @@ class StoredConnectionSelection(context: Context) {
         }
         if (captured == null || captured != revision()) return false
         val mode = StoredServerProfile.loadMode(context)
-            ?: inferConnectionMode(StoredServerProfile.load(context), null)
+            ?: resolveDefaultMode(StoredServerProfile.load(context))
         return when (profile) {
             is ConnectionProfile.Byok -> mode == ConnectionMode.BYOK && prefs.getString(KEY_ID, null) == profile.credentialId
-            is ConnectionProfile.Firebase -> firebaseEnabled && mode == ConnectionMode.FIREBASE && prefs.getString(FIREBASE_PROJECT, null) == profile.projectId
+            is ConnectionProfile.Firebase -> firebaseEnabled && mode == ConnectionMode.FIREBASE &&
+                prefs.getString(FIREBASE_PROJECT, null) == profile.projectId
             is ConnectionProfile.Server -> mode in setOf(ConnectionMode.SELF_HOST, ConnectionMode.SPEECHKIT_ORIGIN, ConnectionMode.KOMBIFY_CLOUD)
             else -> false
         }
@@ -340,16 +349,17 @@ class StoredConnectionSelection(context: Context) {
     }
 
     fun snapshot(shipped: ConnectionProfile.Server? = null, companion: ConnectionProfile.Server? = null): Snapshot = synchronized(stateLock) {
+        val effectiveShipped = shipped ?: defaultShippedProfile
         val selected = ConnectionMode.fromWire(prefs.getString(StoredServerProfile.KEY_CONNECTION_MODE, null))
         val stored = if (selected == null || selected == ConnectionMode.SELF_HOST ||
-            (selected == ConnectionMode.SPEECHKIT_ORIGIN && shipped == null)) StoredServerProfile.load(context) else null
-        // Shipped endpoints are available as an explicit choice, not a fresh-install default.
-        val mode = selected ?: inferConnectionMode(stored, null)
+            (selected == ConnectionMode.SPEECHKIT_ORIGIN && effectiveShipped == null)) StoredServerProfile.load(context) else null
+        // Unauthenticated fresh installs stay local on-device; signing in activates KOMBIFY_CLOUD.
+        val mode = selected ?: resolveDefaultMode(stored)
         val revision = prefs.getLong(REVISION, 0L)
         val profile: ConnectionProfile = when (mode) {
             ConnectionMode.ON_DEVICE -> OnDeviceEngine.profile(context)
             ConnectionMode.SELF_HOST -> stored?.copy(selectionRevision = revision) ?: OnDeviceEngine.profile(context)
-            ConnectionMode.SPEECHKIT_ORIGIN -> (shipped ?: stored)?.copy(selectionRevision = revision) ?: OnDeviceEngine.profile(context)
+            ConnectionMode.SPEECHKIT_ORIGIN -> (effectiveShipped ?: stored)?.copy(selectionRevision = revision) ?: OnDeviceEngine.profile(context)
             ConnectionMode.KOMBIFY_CLOUD -> (StoredServerProfile.loadCloud(context) ?: companion)?.copy(selectionRevision = revision) ?: OnDeviceEngine.profile(context)
             ConnectionMode.BYOK -> {
                 val id = prefs.getString(KEY_ID, null).orEmpty()
@@ -360,7 +370,7 @@ class StoredConnectionSelection(context: Context) {
                 applicationId = prefs.getString(FIREBASE_APP, "").orEmpty(),
                 projectId = prefs.getString(FIREBASE_PROJECT, "").orEmpty(),
                 apiKey = prefs.getString(FIREBASE_CLIENT_KEY, "").orEmpty(),
-                cloudModel = prefs.getString(FIREBASE_TEXT_MODEL, "gemini-3.5-flash-lite").orEmpty(),
+                // A text model saved as the previous default follows the current default; a model the person chose stays.
                 liveModel = prefs.getString(FIREBASE_LIVE_MODEL, "gemini-3.8-live").orEmpty(),
                 voice = prefs.getString(FIREBASE_VOICE, "Kore").orEmpty(),
                 debugAppCheck = prefs.getBoolean(FIREBASE_DEBUG, false),
@@ -409,7 +419,7 @@ class StoredConnectionSelection(context: Context) {
 
     suspend fun selectLocal() { change(ConnectionMode.ON_DEVICE, ExecutionPolicy(ExecutionMode.DEVICE_ONLY)) }
 
-    suspend fun selectFirebase(profile: ConnectionProfile.Firebase, preference: ExecutionMode = ExecutionMode.PREFER_ENDPOINT) {
+    suspend fun selectFirebase(profile: ConnectionProfile.Firebase, preference: ExecutionMode = ExecutionMode.PREFER_DEVICE) {
         check(firebaseEnabled) { "Firebase cloud is not enabled in this build" }
         require(profile.applicationId.isNotBlank() && profile.projectId.isNotBlank() && profile.apiKey.isNotBlank()) { "Firebase project is incomplete" }
         require(profile.cloudModel.isNotBlank() && profile.liveModel.isNotBlank() && profile.voice.isNotBlank()) { "Firebase model configuration is incomplete" }
@@ -579,9 +589,17 @@ class StoredConnectionSelection(context: Context) {
     companion object {
         @Volatile private var legacyFirebaseEnabled = false
         @Volatile private var firebaseEnabled = false
+        @Volatile private var defaultShippedProfile: ConnectionProfile.Server? = null
 
         /** Each host explicitly admits Firebase for its current build; stored settings cannot override it. */
-        fun configureFirebase(enabled: Boolean) { firebaseEnabled = enabled }
+        fun configureFirebase(enabled: Boolean) {
+            firebaseEnabled = enabled
+        }
+
+        /** Registers the build's shipped SpeechKit origin (if any) for zero-setup fresh-install resolution. */
+        fun configureShipped(profile: ConnectionProfile.Server?) {
+            defaultShippedProfile = profile
+        }
 
         /** Enable only for the legacy hybrid feature when the connection setup flag is off. */
         fun configureLegacyFirebase(enabled: Boolean) { legacyFirebaseEnabled = enabled }

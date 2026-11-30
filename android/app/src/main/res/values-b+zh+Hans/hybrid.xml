@@ -65,4 +65,22 @@
     <string name="hybrid_audio_permission_required">请允许访问麦克风，以使用此设备上的 Google 语音识别来转写此文件。</string>
     <string name="hybrid_audio_model_unavailable">此设备上没有可下载的相应语言的 Google 语音识别模型。</string>
     <string name="hybrid_audio_local_required">使用自己的 Gemini 密钥转写时，请选择允许在设备上处理的模式。</string>
+    <string name="hybrid_error_unavailable">当前模式下没有可用的允许 AI 模型。</string>
+    <string name="hybrid_error_authorization">身份验证或 App Check 验证失败，请检查连接设置。</string>
+    <string name="hybrid_error_policy_denied">已被当前的仅本地或网络策略阻止。</string>
+    <string name="hybrid_error_safety">由于安全限制，模型无法回答此请求。</string>
+    <string name="hybrid_error_transient">AI 服务暂时不可用，请重试。</string>
+    <string name="hybrid_error_interrupted">请求在完成前被中断。</string>
+    <string name="hybrid_readiness_title">设备端 AI（Gemini Nano）</string>
+    <string name="hybrid_readiness_checking">正在检查设备端模型…</string>
+    <string name="hybrid_readiness_available">已在此设备上就绪</string>
+    <string name="hybrid_readiness_downloadable">可供下载</string>
+    <string name="hybrid_readiness_downloading">正在下载设备端模型…</string>
+    <string name="hybrid_readiness_unavailable">此设备暂不支持</string>
+    <string name="hybrid_readiness_cloud_fallback">云端处理 AI 文本操作 · 听写在设备端运行</string>
+    <string name="hybrid_readiness_local_dictation_only">此设备的 AICore 不支持 · 听写在设备端运行</string>
+    <string name="hybrid_readiness_unknown">状态未知</string>
+    <string name="hybrid_download_progress">%1$d / %2$d MB（%3$d%%）</string>
+    <string name="hybrid_download_bytes">已下载 %1$d MB</string>
+    <string name="home_stat_keyboard_inactive">未启用</string>
 </resources>

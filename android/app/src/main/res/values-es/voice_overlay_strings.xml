@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="voice_overlay_action_screen">Pantalla</string>
+    <string name="voice_overlay_action_finish">Finalizar</string>
+    <string name="voice_overlay_action_close">Cerrar</string>
+    <string name="voice_overlay_action_summarize">Resumir</string>
+    <string name="voice_overlay_action_share">Compartir</string>
+    <string name="voice_overlay_action_continue">Continuar</string>
+    <string name="voice_overlay_action_retry">Reintentar</string>
+    <string name="voice_overlay_finished_title">Conversación</string>
+    <string name="voice_overlay_summary_label">Resumen</string>
+    <string name="voice_overlay_screen_attached">Pantalla adjunta</string>
+    <string name="voice_overlay_speaker_you">Tú</string>
+    <string name="voice_overlay_speaker_agent">Agente</string>
+    <string name="voice_overlay_state_connecting">Conectando…</string>
+    <string name="voice_overlay_state_listening">Escuchando…</string>
+    <string name="voice_overlay_state_thinking">Pensando…</string>
+    <string name="voice_overlay_state_speaking">Hablando…</string>
+    <string name="voice_overlay_state_ready">Toca el orbe para hablar</string>
+    <string name="voice_overlay_empty_dialog_hint">Aún no hay turnos grabados. Toca Continuar para hablar o Pantalla para comentar lo visible.</string>
+    <string name="voice_overlay_setup_needed">Conecta un agente de voz en los ajustes de SpeechKit o mantén pulsado el botón para usar el modo local.</string>
+    <string name="voice_overlay_failed">No se pudo iniciar la conversación por voz.</string>
+    <string name="voice_overlay_nothing_to_summarize">Habla primero o adjunta la pantalla para resumir.</string>
+    <string name="voice_overlay_nothing_to_share">Aún no hay texto en la conversación.</string>
+    <string name="voice_overlay_copied">Copiado al portapapeles</string>
+</resources>

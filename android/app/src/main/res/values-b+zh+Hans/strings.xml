@@ -290,4 +290,7 @@
     <string name="settings_pair_or_discover">配对或查找服务器</string>
     <string name="settings_expanded">已展开</string>
     <string name="settings_collapsed">已收起</string>
+    <string name="settings_dictation_language_title">听写语言</string>
+    <string name="settings_dictation_language_subtitle">选择自动多语言识别，或将听写固定为一种语言。</string>
+    <string name="settings_dictation_language_auto">多语言（自动）</string>
 </resources>

@@ -50,13 +50,16 @@ class GeminiTextClient(
         return try { Base64.encodeToString(data, Base64.NO_WRAP) } finally { data.fill(0) }
     }
 
-    private companion object { const val MAX_ENCODED_IMAGE_BYTES = 13 * 1024 * 1024 }
+    companion object {
+        const val MODEL_ID: String = "gemini-3.5-flash-lite"
+        private const val MAX_ENCODED_IMAGE_BYTES = 13 * 1024 * 1024
+    }
 
     suspend fun generate(prompt: String, image: Bitmap? = null): String {
         image?.let(GenerationImage::validate)
         requireGeminiNetwork(context, profile)
         if (prompt.length > 64 * 1024) throw ExecutionFailure(ExecutionFailureKind.OTHER, "Text request is too large")
-        val url = "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent".toHttpUrl()
+        val url = "https://generativelanguage.googleapis.com/v1beta/models/$MODEL_ID:generateContent".toHttpUrl()
         val parts = JSONArray().put(JSONObject().put("text", prompt))
         if (image != null) {
             val encoded = withContext(Dispatchers.IO) { encodeImage(image) }

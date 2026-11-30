@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="voice_overlay_action_screen">Bildschirm</string>
+    <string name="voice_overlay_action_finish">Fertig</string>
+    <string name="voice_overlay_action_close">Schließen</string>
+    <string name="voice_overlay_action_summarize">Zusammenfassen</string>
+    <string name="voice_overlay_action_share">Teilen</string>
+    <string name="voice_overlay_action_continue">Weiter</string>
+    <string name="voice_overlay_action_retry">Erneut versuchen</string>
+    <string name="voice_overlay_finished_title">Dialog</string>
+    <string name="voice_overlay_summary_label">Zusammenfassung</string>
+    <string name="voice_overlay_screen_attached">Bildschirm angehängt</string>
+    <string name="voice_overlay_speaker_you">Du</string>
+    <string name="voice_overlay_speaker_agent">Agent</string>
+    <string name="voice_overlay_state_connecting">Verbindet…</string>
+    <string name="voice_overlay_state_listening">Hört zu…</string>
+    <string name="voice_overlay_state_thinking">Denkt nach…</string>
+    <string name="voice_overlay_state_speaking">Spricht…</string>
+    <string name="voice_overlay_state_ready">Tippe auf den Orbit zum Sprechen</string>
+    <string name="voice_overlay_empty_dialog_hint">Noch kein Gespräch aufgenommen. Tippe auf Weiter zum Sprechen oder auf Bildschirm für den aktuellen Inhalt.</string>
+    <string name="voice_overlay_setup_needed">Verbinde einen Voice Agent in den SpeechKit-Einstellungen oder halte den Button für den Lokalmodus gedrückt.</string>
+    <string name="voice_overlay_failed">Sprachdialog konnte nicht gestartet werden.</string>
+    <string name="voice_overlay_nothing_to_summarize">Sprich zuerst oder hänge den Bildschirm an, um zusammenzufassen.</string>
+    <string name="voice_overlay_nothing_to_share">Es gibt noch keinen Dialogtext.</string>
+    <string name="voice_overlay_copied">In Zwischenablage kopiert</string>
+</resources>

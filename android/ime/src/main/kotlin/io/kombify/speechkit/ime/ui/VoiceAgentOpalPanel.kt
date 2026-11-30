@@ -8,17 +8,20 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
-import androidx.compose.material.icons.filled.Mic
-import androidx.compose.material.icons.filled.MicOff
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.semantics.Role
@@ -27,6 +30,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.unit.Constraints
@@ -55,34 +59,58 @@ fun VoiceAgentOpalPanel(
     onEnd: () -> Unit,
     onSwitchToDictation: () -> Unit,
     onSetup: () -> Unit,
+    onRetry: (() -> Unit)? = null,
     inputLevel: Float = 0f,
     outputLevel: Float = 0f,
     provider: String? = null,
     modifier: Modifier = Modifier,
+    inputLevelFlow: StateFlow<Float>? = null,
+    outputLevelFlow: StateFlow<Float>? = null,
 ) {
+    val inputFlow = inputLevelFlow ?: remember(inputLevel) { MutableStateFlow(inputLevel) }
+    val outputFlow = outputLevelFlow ?: remember(outputLevel) { MutableStateFlow(outputLevel) }
     Surface(modifier = modifier.fillMaxWidth(), color = MaterialTheme.colorScheme.surface, tonalElevation = 0.dp) {
         if (expanded) {
-            ExpandedAgent(state, holding, compactAvailable, onExpandedChange, onHoldChange, onEnd, onSwitchToDictation, onSetup, inputLevel, outputLevel, provider)
+            ExpandedAgent(state, holding, compactAvailable, onExpandedChange, onHoldChange, onEnd, onSwitchToDictation, onSetup, onRetry, inputFlow, outputFlow, provider)
         } else {
-            CompactAgent(state, holding, onExpandedChange, onHoldChange, onEnd, inputLevel, outputLevel, provider)
+            CompactAgent(state, holding, onExpandedChange, onHoldChange, onEnd, inputFlow, outputFlow, provider)
         }
     }
+}
+
+@Composable
+private fun OpalMeter(
+    auraState: VoiceAuraState,
+    inputLevelFlow: StateFlow<Float>,
+    outputLevelFlow: StateFlow<Float>,
+    sizeDp: Int,
+    profile: OpalProfile,
+    modifier: Modifier = Modifier,
+) {
+    val input by inputLevelFlow.collectAsState()
+    val output by outputLevelFlow.collectAsState()
+    VoiceOpal(auraState, modifier = modifier, inputLevel = input, outputLevel = output, sizeDp = sizeDp, profile = profile)
 }
 
 @Composable
 private fun CompactAgent(
     state: VoiceAgentUiState, holding: Boolean, onExpandedChange: (Boolean) -> Unit,
     onHoldChange: (Boolean) -> Unit, onEnd: () -> Unit,
-    inputLevel: Float, outputLevel: Float, provider: String?,
+    inputLevelFlow: StateFlow<Float>, outputLevelFlow: StateFlow<Float>, provider: String?,
 ) {
     val active = state.phase in setOf(VoiceAgentUiState.Phase.Listening, VoiceAgentUiState.Phase.Processing, VoiceAgentUiState.Phase.Speaking)
+    val auraState = opalState(state)
     val opalLabel = stringResource(if (active) {
         if (holding) R.string.speechkit_ime_agent_send else R.string.speechkit_ime_agent_talk
     } else R.string.speechkit_ime_agent_title)
-    Row(Modifier.fillMaxSize(), verticalAlignment = Alignment.CenterVertically) {
+    Row(
+        Modifier.fillMaxSize().padding(horizontal = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
         // The native toolbar determines the hit target height (36–44 dp).
-        ShortcutButton(opalLabel, { if (active) onHoldChange(!holding) else onExpandedChange(true) }) {
-            VoiceOpal(opalState(state), inputLevel = inputLevel, outputLevel = outputLevel, sizeDp = 36, profile = OpalProfile.ORIGINAL)
+        ShortcutButton(opalLabel, { if (active) onHoldChange(!holding) else onExpandedChange(true) }, width = 40.dp) {
+            OpalMeter(auraState, inputLevelFlow, outputLevelFlow, sizeDp = 38, profile = OpalProfile.SMALL)
         }
         Box(Modifier.weight(1f).fillMaxHeight().clickable(role = Role.Button) { onExpandedChange(true) }, contentAlignment = Alignment.CenterStart) {
             val current = currentText(state)
@@ -104,8 +132,13 @@ private fun CompactAgent(
 }
 
 @Composable
-private fun ShortcutButton(label: String, onClick: () -> Unit, content: @Composable () -> Unit) {
-    Box(Modifier.width(36.dp).fillMaxHeight().semantics { contentDescription = label }
+private fun ShortcutButton(
+    label: String,
+    onClick: () -> Unit,
+    width: androidx.compose.ui.unit.Dp = 36.dp,
+    content: @Composable () -> Unit,
+) {
+    Box(Modifier.width(width).fillMaxHeight().semantics { contentDescription = label }
         .clickable(role = Role.Button, onClick = onClick), contentAlignment = Alignment.Center, content = { content() })
 }
 
@@ -113,37 +146,121 @@ private fun ShortcutButton(label: String, onClick: () -> Unit, content: @Composa
 private fun ExpandedAgent(
     state: VoiceAgentUiState, holding: Boolean, compactAvailable: Boolean, onExpandedChange: (Boolean) -> Unit,
     onHoldChange: (Boolean) -> Unit, onEnd: () -> Unit, onSwitchToDictation: () -> Unit,
-    onSetup: () -> Unit,
-    inputLevel: Float, outputLevel: Float, provider: String?,
+    onSetup: () -> Unit, onRetry: (() -> Unit)?,
+    inputLevelFlow: StateFlow<Float>, outputLevelFlow: StateFlow<Float>, provider: String?,
 ) {
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val needsSetup = state.errorCode == ImeVoiceAgentController.ERROR_NO_SERVER
-        val shortWindow = maxHeight < 240.dp
-        val diameter = when {
-            maxHeight < 260.dp -> 72
-            maxHeight < 280.dp -> 96
-            else -> 128
-        }
-        Column(Modifier.fillMaxSize().padding(horizontal = 12.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-            Row(Modifier.fillMaxWidth().heightIn(min = 48.dp), verticalAlignment = Alignment.CenterVertically) {
-                Text(if (needsSetup) stringResource(R.string.speechkit_ime_agent_title) else agentStatusLabel(state, provider), Modifier.weight(1f), style = MaterialTheme.typography.labelMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                if (compactAvailable) IconButton(onClick = { onExpandedChange(false) }, modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp)) {
-                    Icon(Icons.Filled.ExpandLess, contentDescription = stringResource(R.string.speechkit_ime_agent_collapse))
+        val hasFailure = state.phase == VoiceAgentUiState.Phase.Ended &&
+            !needsSetup &&
+            (state.error != null || state.errorCode != null)
+        val quietIconTint = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.45f)
+
+        if (needsSetup || hasFailure) {
+            val recoverySize = (minOf(maxWidth.value, maxHeight.value) * 0.38f).toInt().coerceIn(72, 112)
+            Column(
+                Modifier.fillMaxSize().padding(horizontal = 16.dp, vertical = 6.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+            ) {
+                Row(
+                    Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.End,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    IconButton(onClick = onEnd, modifier = Modifier.sizeIn(minWidth = 40.dp, minHeight = 40.dp)) {
+                        Icon(
+                            Icons.Filled.Close,
+                            contentDescription = stringResource(R.string.speechkit_ime_agent_action_end),
+                            tint = quietIconTint,
+                            modifier = Modifier.size(20.dp),
+                        )
+                    }
+                }
+                AgentOpal(state, holding, inputLevelFlow, outputLevelFlow, recoverySize, onHoldChange)
+                if (needsSetup) {
+                    SetupPrompt(onSetup, Modifier.weight(1f).fillMaxWidth())
+                } else {
+                    Column(
+                        Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState()).padding(vertical = 6.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.Center,
+                    ) {
+                        AgentError(state, compact = false)
+                    }
+                    Row(
+                        Modifier.fillMaxWidth().padding(bottom = 4.dp),
+                        horizontalArrangement = Arrangement.SpaceEvenly,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        AgentRecoveryControls(state, onEnd, onSwitchToDictation, onSetup, onRetry)
+                    }
                 }
             }
-            if (shortWindow) {
-                Row(Modifier.weight(1f).fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                    AgentOpal(state, inputLevel, outputLevel, 64, onHoldChange)
-                    if (needsSetup) SetupPrompt(onSetup, Modifier.weight(1f).fillMaxHeight())
-                    else AgentTranscript(state, Modifier.weight(1f).fillMaxHeight())
+        } else {
+            // Pure hands-free Hero Orbit stage: no equalizer bars, no bottom button chrome,
+            // and a quiet translucent live teleprompter caption along the bottom edge.
+            val heroDiameter = (minOf(maxWidth.value, maxHeight.value) * 0.78f).toInt().coerceIn(148, 256)
+            val current = currentText(state)
+            val caption = remember(current) { latestSentence(current) }
+                .ifBlank { agentStatusLabel(state, provider) }
+
+            Box(Modifier.fillMaxSize()) {
+                // Subtle translucent teleprompter running unobtrusively behind/below the Hero Orbit.
+                Text(
+                    text = caption,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.42f),
+                    textAlign = TextAlign.Center,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .fillMaxWidth()
+                        .padding(horizontal = 24.dp, vertical = 10.dp),
+                )
+
+                // Hero Orbit takes full visual focus in the center of the conversation surface.
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.Center)
+                        .padding(bottom = 18.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    AgentOpal(state, holding, inputLevelFlow, outputLevelFlow, heroDiameter, onHoldChange)
                 }
-            } else {
-                AgentOpal(state, inputLevel, outputLevel, diameter, onHoldChange)
-                if (needsSetup) SetupPrompt(onSetup, Modifier.weight(1f).fillMaxWidth())
-                else AgentTranscript(state, Modifier.weight(1f).fillMaxWidth())
-            }
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly, verticalAlignment = Alignment.CenterVertically) {
-                AgentControls(state, holding, onHoldChange, onEnd, onSwitchToDictation)
+
+                // Ultra-quiet corner escape controls so the hands-free stage stays uncluttered.
+                Row(
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(horizontal = 4.dp, vertical = 2.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    if (compactAvailable) {
+                        IconButton(
+                            onClick = { onExpandedChange(false) },
+                            modifier = Modifier.sizeIn(minWidth = 36.dp, minHeight = 36.dp),
+                        ) {
+                            Icon(
+                                Icons.Filled.ExpandLess,
+                                contentDescription = stringResource(R.string.speechkit_ime_agent_collapse),
+                                tint = quietIconTint,
+                                modifier = Modifier.size(20.dp),
+                            )
+                        }
+                    }
+                    IconButton(
+                        onClick = onEnd,
+                        modifier = Modifier.sizeIn(minWidth = 36.dp, minHeight = 36.dp),
+                    ) {
+                        Icon(
+                            Icons.Filled.Close,
+                            contentDescription = stringResource(R.string.speechkit_ime_agent_action_end),
+                            tint = quietIconTint,
+                            modifier = Modifier.size(20.dp),
+                        )
+                    }
+                }
             }
         }
     }
@@ -151,51 +268,73 @@ private fun ExpandedAgent(
 
 @Composable
 private fun SetupPrompt(onSetup: () -> Unit, modifier: Modifier) {
-    Column(modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.Center, horizontalAlignment = Alignment.CenterHorizontally) {
+    Column(
+        modifier.verticalScroll(rememberScrollState()).padding(vertical = 4.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterVertically),
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
         Text(stringResource(R.string.speechkit_ime_agent_setup_body), style = MaterialTheme.typography.bodyMedium,
-            textAlign = androidx.compose.ui.text.style.TextAlign.Center)
-        Button(onClick = onSetup, modifier = Modifier.padding(top = 8.dp).heightIn(min = 48.dp)) {
+            textAlign = TextAlign.Center)
+        Button(onClick = onSetup, modifier = Modifier.heightIn(min = 44.dp)) {
             Text(stringResource(R.string.speechkit_ime_agent_setup))
         }
     }
 }
 
 @Composable
-private fun AgentTranscript(state: VoiceAgentUiState, modifier: Modifier) {
-    Column(modifier.verticalScroll(rememberScrollState()).padding(vertical = 4.dp)) {
-        if (state.userText.isNotBlank()) {
-            Text(stringResource(R.string.speechkit_ime_agent_speaker_user), style = MaterialTheme.typography.labelSmall)
-            Text(state.userText, style = MaterialTheme.typography.bodyMedium)
-        }
-        if (state.agentText.isNotBlank()) {
-            Text(stringResource(R.string.speechkit_ime_agent_speaker_agent), style = MaterialTheme.typography.labelSmall)
-            Text(state.agentText, style = MaterialTheme.typography.bodyMedium)
-        }
-        AgentError(state, compact = false)
-    }
-}
-
-@Composable
-private fun AgentOpal(state: VoiceAgentUiState, input: Float, output: Float, size: Int, onHoldChange: (Boolean) -> Unit) {
+private fun AgentOpal(state: VoiceAgentUiState, holding: Boolean, input: StateFlow<Float>, output: StateFlow<Float>, size: Int, onHoldChange: (Boolean) -> Unit) {
+    val active = state.phase in setOf(VoiceAgentUiState.Phase.Listening, VoiceAgentUiState.Phase.Processing, VoiceAgentUiState.Phase.Speaking)
     val speaking = state.phase == VoiceAgentUiState.Phase.Speaking
-    val interrupt = stringResource(R.string.speechkit_ime_agent_talk)
-    val modifier = if (speaking) Modifier.clickable(onClickLabel = interrupt) { onHoldChange(true) } else Modifier
-    VoiceOpal(opalState(state), modifier = modifier, inputLevel = input, outputLevel = output, sizeDp = size, profile = OpalProfile.ORIGINAL)
+    val tapLabel = stringResource(if (speaking || !holding) R.string.speechkit_ime_agent_talk else R.string.speechkit_ime_agent_send)
+    val modifier = if (active) {
+        Modifier.clickable(role = Role.Button, onClickLabel = tapLabel) {
+            onHoldChange(if (speaking) true else !holding)
+        }
+    } else Modifier
+    OpalMeter(opalState(state), input, output, sizeDp = size, profile = OpalProfile.ORIGINAL, modifier = modifier)
 }
 
 private fun opalState(state: VoiceAgentUiState): VoiceAuraState =
     if ((state.error != null || state.errorCode != null) && state.errorCode != ImeVoiceAgentController.ERROR_NO_SERVER) VoiceAuraState.ERROR else state.phase.toAuraState()
 
 @Composable
-private fun AgentControls(state: VoiceAgentUiState, holding: Boolean, onHoldChange: (Boolean) -> Unit, onEnd: () -> Unit, onSwitchToDictation: () -> Unit) {
-    val enabled = state.phase != VoiceAgentUiState.Phase.Connecting && state.phase != VoiceAgentUiState.Phase.Inactive && state.phase != VoiceAgentUiState.Phase.Ended
-    if (state.errorCode != ImeVoiceAgentController.ERROR_NO_SERVER) IconButton(onClick = { onHoldChange(!holding) }, enabled = enabled, modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp)) {
-        Icon(if (holding) Icons.Filled.MicOff else Icons.Filled.Mic, contentDescription = stringResource(if (holding) R.string.speechkit_ime_agent_send else R.string.speechkit_ime_agent_talk))
+private fun AgentRecoveryControls(
+    state: VoiceAgentUiState,
+    onEnd: () -> Unit,
+    onSwitchToDictation: () -> Unit,
+    onSetup: () -> Unit,
+    onRetry: (() -> Unit)? = null,
+) {
+    val needsAccountAction = state.errorClass in setOf(
+        io.kombify.speechkit.net.VoiceErrorClass.EXPIRED,
+        io.kombify.speechkit.net.VoiceErrorClass.RIGHT,
+        io.kombify.speechkit.net.VoiceErrorClass.CONSENT,
+    )
+    if (needsAccountAction) {
+        TextButton(
+            onClick = onSetup,
+            modifier = Modifier.heightIn(min = 44.dp),
+            colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.primary),
+        ) {
+            Text(stringResource(R.string.speechkit_ime_agent_setup))
+        }
+    } else if (onRetry != null) {
+        TextButton(
+            onClick = onRetry,
+            modifier = Modifier.heightIn(min = 44.dp),
+            colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.primary),
+        ) {
+            Text(stringResource(R.string.speechkit_ime_action_retry))
+        }
     }
-    TextButton(onClick = onSwitchToDictation, modifier = Modifier.heightIn(min = 48.dp)) {
+    TextButton(
+        onClick = onSwitchToDictation,
+        modifier = Modifier.heightIn(min = 44.dp),
+        colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.onSurface),
+    ) {
         Text(stringResource(R.string.speechkit_ime_agent_action_dictation))
     }
-    IconButton(onClick = onEnd, modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp)) {
+    IconButton(onClick = onEnd, modifier = Modifier.sizeIn(minWidth = 44.dp, minHeight = 44.dp)) {
         Icon(Icons.Filled.Close, contentDescription = stringResource(R.string.speechkit_ime_agent_action_end))
     }
 }
@@ -220,7 +359,7 @@ private fun currentText(state: VoiceAgentUiState): String = when (state.latestSp
 
 /** Keep the newest words visible without scrolling or moving the transcript container. */
 @Composable
-private fun TrailingTranscript(sentence: String) {
+internal fun TrailingTranscript(sentence: String) {
     val measurer = rememberTextMeasurer()
     val density = LocalDensity.current
     val style = MaterialTheme.typography.bodySmall

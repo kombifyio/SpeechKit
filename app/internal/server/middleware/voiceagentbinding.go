@@ -105,7 +105,10 @@ func verifiedVoiceAgentBindingFromRequest(r *http.Request, id Identity, secret s
 		return VoiceAgentBinding{}, true, errors.New("invalid platform mode voice binding")
 	}
 	// The admission kind and the session shape must agree: a plain session has no agent, a registered one has.
-	if (mode.Admission == "plain") != (!present || binding.TargetAgentID == "") {
+	// A renewal carries only the renewed mode binding and budget: the session already holds its agent binding,
+	// and the renewal handler admits the binding only for the same session nonce and admission kind.
+	registeredRenewal := mode.Admission == "registered" && !present && isVoiceSessionRenewal(r)
+	if !registeredRenewal && (mode.Admission == "plain") != (!present || binding.TargetAgentID == "") {
 		return VoiceAgentBinding{}, true, errors.New("invalid platform mode voice binding")
 	}
 	binding.ModeBinding, binding.ModeSignature, binding.ModeEndpoint, binding.ModeExpiresAt = encoded, signature, mode.Endpoint, mode.ExpiresAt
@@ -131,6 +134,21 @@ type modeVoiceProof struct {
 		Recording       bool   `json:"voice_agent_recording"`
 		Stamp           string `json:"voice_agent_recording_updated_at"`
 	} `json:"consent"`
+}
+
+// isVoiceSessionRenewal reports whether the request renews a live voice session
+// (POST [/api]/v1/voiceagent/sessions/{id}/renew).
+func isVoiceSessionRenewal(r *http.Request) bool {
+	if r.Method != http.MethodPost {
+		return false
+	}
+	path := strings.TrimPrefix(r.URL.Path, "/api")
+	id, ok := strings.CutPrefix(path, "/v1/voiceagent/sessions/")
+	if !ok {
+		return false
+	}
+	id, ok = strings.CutSuffix(id, "/renew")
+	return ok && id != "" && !strings.Contains(id, "/")
 }
 
 // verifiedModeVoiceBinding checks the Gateway's signature, the owner and the

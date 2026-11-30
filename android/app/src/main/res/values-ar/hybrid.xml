@@ -65,4 +65,22 @@
     <string name="hybrid_audio_permission_required">اسمح بالوصول إلى الميكروفون لتحويل هذا الملف إلى نص باستخدام ميزة التعرّف على الكلام من Google على هذا الجهاز.</string>
     <string name="hybrid_audio_model_unavailable">لا يتوفر نموذج للتعرّف على الكلام من Google لتنزيله بهذه اللغة على هذا الجهاز.</string>
     <string name="hybrid_audio_local_required">للنسخ باستخدام مفتاح Gemini الخاص بك، اختر وضعًا يسمح بالمعالجة على الجهاز.</string>
+    <string name="hybrid_error_unavailable">لا يتوفر حاليًا أي نموذج ذكاء اصطناعي مسموح به لهذا الوضع.</string>
+    <string name="hybrid_error_authorization">فشلت المصادقة أو التحقق من App Check. راجع إعدادات الاتصال.</string>
+    <string name="hybrid_error_policy_denied">محظور بموجب سياسة الجهاز المحلي فقط أو الشبكة الحالية.</string>
+    <string name="hybrid_error_safety">تعذر على النموذج الإجابة بسبب قيود الأمان.</string>
+    <string name="hybrid_error_transient">خدمة الذكاء الاصطناعي غير متاحة مؤقتًا. يرجى المحاولة مرة أخرى.</string>
+    <string name="hybrid_error_interrupted">تمت مقاطعة الطلب قبل اكتماله.</string>
+    <string name="hybrid_readiness_title">الذكاء الاصطناعي على الجهاز (Gemini Nano)</string>
+    <string name="hybrid_readiness_checking">جارٍ التحقق من النموذج المحلي…</string>
+    <string name="hybrid_readiness_available">جاهز على هذا الجهاز</string>
+    <string name="hybrid_readiness_downloadable">متاح للتنزيل</string>
+    <string name="hybrid_readiness_downloading">جارٍ تنزيل النموذج المحلي…</string>
+    <string name="hybrid_readiness_unavailable">غير متاح على هذا الجهاز</string>
+    <string name="hybrid_readiness_cloud_fallback">تتولى السحابة إجراءات الذكاء الاصطناعي · يعمل الإملاء على الجهاز</string>
+    <string name="hybrid_readiness_local_dictation_only">غير مدعوم عبر AICore على هذا الجهاز · يعمل الإملاء على الجهاز</string>
+    <string name="hybrid_readiness_unknown">الحالة غير معروفة</string>
+    <string name="hybrid_download_progress">%1$d / %2$d MB (%3$d%%)</string>
+    <string name="hybrid_download_bytes">تم تنزيل %1$d MB</string>
+    <string name="home_stat_keyboard_inactive">متوقف</string>
 </resources>

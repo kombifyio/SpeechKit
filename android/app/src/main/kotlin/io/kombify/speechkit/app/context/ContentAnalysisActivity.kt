@@ -7,6 +7,7 @@ import android.graphics.Bitmap
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
@@ -28,6 +29,7 @@ import io.kombify.speechkit.R
 import io.kombify.speechkit.app.build.ShippedDefaults
 import io.kombify.speechkit.app.hybrid.HybridRuntime
 import io.kombify.speechkit.app.hybrid.HybridTextSource
+import io.kombify.speechkit.app.hybrid.hybridErrorMessage
 import io.kombify.speechkit.app.keyboard.ExecutionShortcut
 import io.kombify.speechkit.app.ui.theme.SpeechKitTheme
 import io.kombify.speechkit.domain.*
@@ -49,7 +51,7 @@ class ContentAnalysisActivity : ComponentActivity() {
     private var vertical by mutableStateOf(0f..1f)
     private var loading by mutableStateOf(true)
     private var working by mutableStateOf(false)
-    private var error by mutableStateOf<Int?>(null)
+    private var error by mutableStateOf<String?>(null)
     private var result by mutableStateOf<String?>(null)
     private var sources by mutableStateOf<List<Int>>(emptyList())
     private var pendingAudio: Pair<Boolean, Boolean>? = null
@@ -57,11 +59,12 @@ class ContentAnalysisActivity : ComponentActivity() {
         val pending = pendingAudio
         pendingAudio = null
         if (granted && pending != null && !isFinishing) analyze(pending.first, pending.second)
-        else error = R.string.context_failed
+        else error = getString(R.string.context_failed)
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        enableEdgeToEdge()
         if (!BuildConfig.CONTEXT_ACTIONS_ENABLED || !BuildConfig.HYBRID_ENABLED) { finish(); return }
         setContent { SpeechKitTheme { Content() } }
         job = scope.launch {
@@ -76,7 +79,7 @@ class ContentAnalysisActivity : ComponentActivity() {
                 text = (acquired as? ContextContent.Text)?.text.orEmpty()
                 requireCurrent()
             } catch (cancelled: CancellationException) { throw cancelled }
-            catch (_: Exception) { error = R.string.context_invalid_input }
+            catch (_: Exception) { error = getString(R.string.context_invalid_input) }
             finally { loading = false }
         }
     }
@@ -143,7 +146,7 @@ class ContentAnalysisActivity : ComponentActivity() {
                         }
                     }
                 }
-                error?.let { Text(stringResource(it), color = MaterialTheme.colorScheme.error) }
+                error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
                 result?.let { answer ->
                     HorizontalDivider()
                     Text(stringResource(R.string.context_result), style = MaterialTheme.typography.titleMedium)
@@ -215,13 +218,13 @@ class ContentAnalysisActivity : ComponentActivity() {
                 if (audioPermissionMissing) {
                     pendingAudio = alternate to transcribeOnly
                     audioPermission.launch(android.Manifest.permission.RECORD_AUDIO)
-                } else error = R.string.context_failed
+                } else error = hybridErrorMessage(failure, R.string.context_failed)
             }
             finally { if (cropped !== (item as? ContextContent.Image)?.bitmap) cropped?.recycle(); working = false }
         }
         job = task
         HybridRuntime.track(this, selected.profile, task)
-        if (!task.start()) { working = false; error = R.string.context_failed }
+        if (!task.start()) { working = false; error = getString(R.string.context_failed) }
     }
 
     override fun onStop() {

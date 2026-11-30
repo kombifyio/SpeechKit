@@ -1,5 +1,6 @@
 package io.kombify.speechkit.ime
 
+import android.os.SystemClock
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputConnection
 import io.kombify.speechkit.audio.AudioCapture
@@ -17,6 +18,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -78,10 +80,14 @@ interface MicPermissionGate {
  * ```
  *
  * InputConnection semantics (the part hosts must not re-implement):
- * - Draft  -> `setComposingText(text, 1)` — visible, never committed.
- * - Final  -> `commitText(text, 1)` — replaces the composing region.
- * - Failure -> `finishComposingText()` — the draft must not linger as
- *   composing text the next keystroke would clobber.
+ * - Draft  -> atomic diff replacement (`beginBatchEdit` / `deleteSurroundingText`
+ *   / `commitText`) verified against `getTextBeforeCursor`, never relying on
+ *   `setComposingText` (which HeliBoard's `InputLogic.onUpdateSelection` clears
+ *   on external cursor moves, otherwise causing cumulative drafts to duplicate).
+ * - Final  -> atomic replacement of any live draft into the final transcript,
+ *   with automatic leading-space separation when appending to existing text.
+ * - Failure -> removes any unverified live draft if still intact at the cursor
+ *   and calls `finishComposingText()` defensively.
  *
  * One warm [StreamingSttSession] is reused across mic presses while the
  * panel is shown (the controller-side keepalive lives in `:net`); the session
@@ -102,6 +108,9 @@ class VoicePanelController(
     private val _language = MutableStateFlow(initialLanguage)
     val language: StateFlow<String> = _language.asStateFlow()
 
+    private val _inputLevel = MutableStateFlow(0f)
+    val inputLevel: StateFlow<Float> = _inputLevel.asStateFlow()
+
     override var listener: VoiceInputHost.Listener? = null
 
     private var inputConnection: InputConnection? = null
@@ -109,8 +118,17 @@ class VoicePanelController(
     private var sessionOptions: DictationSegmentOptions? = null
     private var eventsJob: Job? = null
     private var captureJob: Job? = null
+    private var levelJob: Job? = null
+    private var silenceWatchJob: Job? = null
     private var openingJob: Job? = null
     private var policyListener: java.io.Closeable? = null
+    private var hasSpokenInSegment = false
+    private var lastActivityAtMs = 0L
+    private var lastDraftText = ""
+    private var editorDraftText = ""
+    private var editorLeadingSpace: String? = null
+    private var lastCommittedSegmentId = -1L
+    private var lastCommittedText: String? = null
 
     // ---- VoiceInputHost ----------------------------------------------------
 
@@ -125,6 +143,10 @@ class VoicePanelController(
         // composing text must not leak into the new editor.
         abandonActiveSegment()
         releaseSession()
+        editorDraftText = ""
+        editorLeadingSpace = null
+        lastCommittedSegmentId = -1L
+        lastCommittedText = null
         this.inputConnection = inputConnection
         _state.value = if (isDictationBlocked(editorInfo.inputType)) {
             VoicePanelState.Blocked
@@ -165,19 +187,32 @@ class VoicePanelController(
         }
     }
 
+    /** Confirms dictation is complete: flushes & commits the active segment cleanly. */
+    fun confirmDone() {
+        when (state.value) {
+            is VoicePanelState.Listening -> finishDictation()
+            is VoicePanelState.Connecting -> {
+                abandonActiveSegment()
+                _state.value = VoicePanelState.Idle
+            }
+            else -> Unit
+        }
+    }
+
     /** One-tap retry from the error chip. */
     fun retry() {
         if (state.value is VoicePanelState.Error) beginDictation()
     }
 
     /**
-     * Language chip tap: multilanguage -> English -> German -> multilanguage.
-     * Dictation starts multilingual; the keyboard subtype is a layout, not a
-     * speech-language choice, so only this explicit tap pins a language.
+     * Applies the dictation language configured in SpeechKit Settings.
+     * Dictation language is owned by app Settings rather than an inline
+     * keyboard switcher.
      */
-    fun cycleLanguage() {
-        val index = DICTATION_LANGUAGES.indexOf(_language.value)
-        _language.value = DICTATION_LANGUAGES[(index + 1).mod(DICTATION_LANGUAGES.size)]
+    fun setLanguage(language: String) {
+        val normalized = language.trim().ifEmpty { LANGUAGE_MULTI }
+        if (_language.value == normalized) return
+        _language.value = normalized
         if (state.value !is VoicePanelState.Connecting &&
             state.value !is VoicePanelState.Listening &&
             state.value !is VoicePanelState.Finishing
@@ -208,6 +243,10 @@ class VoicePanelController(
     /** Terminal teardown from the service's onDestroy. */
     fun shutdown() {
         policyListener?.close(); policyListener = null
+        silenceWatchJob?.cancel()
+        silenceWatchJob = null
+        levelJob?.cancel()
+        levelJob = null
         captureJob?.cancel()
         captureJob = null
         eventsJob?.cancel()
@@ -293,20 +332,45 @@ class VoicePanelController(
             // startSegment returns. Keep that host error instead of replacing
             // it with Listening.
             if (state.value !is VoicePanelState.Connecting) return@launch
+            hasSpokenInSegment = false
+            lastDraftText = ""
+            editorDraftText = ""
+            editorLeadingSpace = null
+            lastActivityAtMs = SystemClock.elapsedRealtime()
             _state.value = VoicePanelState.Listening()
+            startSilenceWatchdog()
             if (open.capturesOwnAudio) {
                 // The session records the microphone itself (system
-                // SpeechRecognizer tier, B-M2b): running our own AudioRecord
-                // would race it for the mic and only feed sendAudio no-ops.
-                // The state machine is unchanged — Listening and the capture
-                // indicator stay truthful (audio IS being captured, by the
-                // session, in this process), just without PCM-level metering.
+                // SpeechRecognizer tier, B-M2b): collect its live onRmsChanged
+                // level flow when exposed so the Orbit aura & wave react live.
+                levelJob?.cancel()
+                val sessionLevel = open.inputLevel
+                if (sessionLevel != null) {
+                    levelJob = scope.launch {
+                        sessionLevel.collect { level ->
+                            _inputLevel.value = level
+                            if (level >= SPEECH_LEVEL_THRESHOLD) {
+                                hasSpokenInSegment = true
+                                lastActivityAtMs = SystemClock.elapsedRealtime()
+                            }
+                        }
+                    }
+                }
                 return@launch
             }
             captureJob = scope.launch {
                 runCatching {
-                    audioCapture.frames().collect { pcm -> open.sendAudio(pcm) }
+                    audioCapture.frames().collect { pcm ->
+                        val level = dictationPcmLevel(pcm)
+                        _inputLevel.value = level
+                        if (level >= SPEECH_LEVEL_THRESHOLD) {
+                            hasSpokenInSegment = true
+                            lastActivityAtMs = SystemClock.elapsedRealtime()
+                        }
+                        open.sendAudio(pcm)
+                    }
                 }.onFailure { error ->
+                    _inputLevel.value = 0f
                     if (error is CancellationException) throw error
                     VoiceLog.w(VoiceLog.AUDIO, "voice panel capture failed", error)
                     abandonComposingText()
@@ -316,12 +380,34 @@ class VoicePanelController(
                         retryable = true,
                     )
                 }
+                _inputLevel.value = 0f
+            }
+        }
+    }
+
+    private fun startSilenceWatchdog() {
+        silenceWatchJob?.cancel()
+        silenceWatchJob = scope.launch {
+            while (isActive && state.value is VoicePanelState.Listening) {
+                delay(250L)
+                if (state.value !is VoicePanelState.Listening) return@launch
+                val idleMs = SystemClock.elapsedRealtime() - lastActivityAtMs
+                val timeoutMs = if (hasSpokenInSegment) SILENCE_AFTER_SPEECH_MS else NO_SPEECH_TIMEOUT_MS
+                if (idleMs >= timeoutMs) {
+                    finishDictation()
+                    return@launch
+                }
             }
         }
     }
 
     private fun finishDictation() {
         _state.value = VoicePanelState.Finishing
+        _inputLevel.value = 0f
+        silenceWatchJob?.cancel()
+        silenceWatchJob = null
+        levelJob?.cancel()
+        levelJob = null
         captureJob?.cancel()
         captureJob = null
         val open = session ?: run {
@@ -341,7 +427,12 @@ class VoicePanelController(
                     if (state.value is VoicePanelState.Listening ||
                         state.value is VoicePanelState.Finishing
                     ) {
-                        inputConnection?.setComposingText(event.text, 1)
+                        if (event.text.isNotBlank() && event.text != lastDraftText) {
+                            lastDraftText = event.text
+                            hasSpokenInSegment = true
+                            lastActivityAtMs = SystemClock.elapsedRealtime()
+                        }
+                        applyLiveDraftToEditor(event.text)
                         listener?.onDraft(event.text)
                         if (state.value is VoicePanelState.Listening) {
                             _state.value = VoicePanelState.Listening(event.text)
@@ -350,9 +441,12 @@ class VoicePanelController(
                 }
 
                 is TranscriptEvent.Final -> {
-                    // commitText replaces the composing region, so the draft
-                    // never doubles up.
-                    inputConnection?.commitText(event.text, 1)
+                    silenceWatchJob?.cancel()
+                    silenceWatchJob = null
+                    levelJob?.cancel()
+                    levelJob = null
+                    _inputLevel.value = 0f
+                    commitFinalToEditor(event.segmentId, event.text)
                     listener?.onFinal(event.text)
                     _state.value = VoicePanelState.Committed(event.text)
                 }
@@ -423,6 +517,11 @@ class VoicePanelController(
         val active = state.value is VoicePanelState.Connecting ||
             state.value is VoicePanelState.Listening ||
             state.value is VoicePanelState.Finishing
+        _inputLevel.value = 0f
+        silenceWatchJob?.cancel()
+        silenceWatchJob = null
+        levelJob?.cancel()
+        levelJob = null
         openingJob?.cancel()
         openingJob = null
         captureJob?.cancel()
@@ -430,8 +529,105 @@ class VoicePanelController(
         if (active) abandonComposingText()
     }
 
-    /** A dead draft must not linger as composing text. */
+    /**
+     * Replaces the current segment's live draft inside the editor atomically.
+     *
+     * Avoids `InputConnection.setComposingText`: HeliBoard's `InputLogic.onUpdateSelection`
+     * calls `finishComposingText()` whenever an external cursor move occurs, which previously
+     * froze every partial draft and made every subsequent cumulative draft + final multiply text.
+     */
+    private fun applyLiveDraftToEditor(rawText: String) {
+        val ic = inputConnection ?: return
+        if (rawText.isEmpty()) return
+        // Only mirror live drafts into the editor when it exposes surrounding text so we
+        // can verify and replace them cleanly; otherwise drafts stay in the SpeechKit strip
+        // and Final commits once.
+        if (editorDraftText.isEmpty()) {
+            val probe = runCatching { ic.getTextBeforeCursor(1, 0) }.getOrNull() ?: return
+            editorLeadingSpace = computeLeadingSpace(probe.toString(), rawText)
+        }
+        val desired = (editorLeadingSpace ?: "") + rawText
+        if (desired == editorDraftText) return
+        replaceEditorText(ic, desired, isFinal = false)
+    }
+
+    private fun commitFinalToEditor(segmentId: Long, rawText: String) {
+        if (segmentId == lastCommittedSegmentId && rawText == lastCommittedText && editorDraftText.isEmpty()) {
+            return
+        }
+        val ic = inputConnection ?: return
+        if (rawText.isEmpty()) {
+            clearEditorDraft(ic)
+            editorLeadingSpace = null
+            return
+        }
+        val leading = editorLeadingSpace ?: run {
+            val before = runCatching { ic.getTextBeforeCursor(1, 0)?.toString() }.getOrNull().orEmpty()
+            computeLeadingSpace(before, rawText)
+        }
+        val desired = leading + rawText
+        replaceEditorText(ic, desired, isFinal = true)
+        lastCommittedSegmentId = segmentId
+        lastCommittedText = rawText
+        editorDraftText = ""
+        editorLeadingSpace = null
+    }
+
+    private fun replaceEditorText(ic: InputConnection, desired: String, isFinal: Boolean) {
+        runCatching {
+            ic.beginBatchEdit()
+            try {
+                if (editorDraftText.isNotEmpty()) {
+                    val before = ic.getTextBeforeCursor(editorDraftText.length, 0)?.toString()
+                    if (before == editorDraftText) {
+                        val common = commonPrefixLength(editorDraftText, desired)
+                        val deleteCount = editorDraftText.length - common
+                        if (deleteCount > 0) {
+                            ic.deleteSurroundingText(deleteCount, 0)
+                        }
+                        val append = desired.substring(common)
+                        if (append.isNotEmpty()) {
+                            ic.commitText(append, 1)
+                        }
+                        editorDraftText = if (isFinal) "" else desired
+                        return
+                    }
+                    // Cursor moved or host app cleared/edited the field: never delete
+                    // unrelated user text.
+                    editorDraftText = ""
+                    if (!isFinal) return
+                }
+                if (desired.isNotEmpty()) {
+                    ic.commitText(desired, 1)
+                }
+                editorDraftText = if (isFinal) "" else desired
+            } finally {
+                ic.endBatchEdit()
+            }
+        }
+    }
+
+    private fun clearEditorDraft(ic: InputConnection) {
+        val draft = editorDraftText
+        editorDraftText = ""
+        if (draft.isEmpty()) return
+        runCatching {
+            ic.beginBatchEdit()
+            try {
+                val before = ic.getTextBeforeCursor(draft.length, 0)?.toString()
+                if (before == draft) {
+                    ic.deleteSurroundingText(draft.length, 0)
+                }
+            } finally {
+                ic.endBatchEdit()
+            }
+        }
+    }
+
+    /** Removes any unverified live draft if still intact at the cursor and clears composing state. */
     private fun abandonComposingText() {
+        inputConnection?.let(::clearEditorDraft)
+        editorLeadingSpace = null
         runCatching { inputConnection?.finishComposingText() }
     }
 
@@ -442,10 +638,18 @@ class VoicePanelController(
         session = null
         sessionOptions = null
         open ?: return
-        scope.launch(kotlinx.coroutines.NonCancellable, start = CoroutineStart.UNDISPATCHED) { runCatching { open.close() } }
+        scope.launch(start = CoroutineStart.UNDISPATCHED) {
+            withContext(kotlinx.coroutines.NonCancellable) { runCatching { open.close() } }
+        }
     }
 
     companion object {
+        private const val SPEECH_LEVEL_THRESHOLD = 0.14f
+        /** Stay active across short thinking pauses; auto-stop cleanly on a longer pause. */
+        private const val SILENCE_AFTER_SPEECH_MS = 4_500L
+        /** Auto-stop when the mic was opened but no speech ever arrived. */
+        private const val NO_SPEECH_TIMEOUT_MS = 8_500L
+
         const val ERROR_CONNECT_FAILED = "connect_failed"
         const val ERROR_SESSION_CLOSED = "session_closed"
         const val ERROR_AUDIO_CAPTURE = "audio_capture_failed"
@@ -486,4 +690,31 @@ class VoicePanelController(
     }
 }
 
-private val DICTATION_LANGUAGES = listOf(LANGUAGE_MULTI, "en", "de")
+/** Speech-calibrated PCM16 RMS; ambient floor stays zero while normal speech spans 0.25..0.95. */
+private fun dictationPcmLevel(pcm: ByteArray): Float {
+    if (pcm.size < 2) return 0f
+    var sum = 0.0
+    for (i in 0 until pcm.size - 1 step 2) {
+        val sample = ((pcm[i].toInt() and 255) or (pcm[i + 1].toInt() shl 8)).toShort().toDouble() / 32768.0
+        sum += sample * sample
+    }
+    val rms = kotlin.math.sqrt(sum / (pcm.size / 2))
+    if (rms < 0.008) return 0f
+    return (kotlin.math.sqrt(rms) * 2.2).toFloat().coerceIn(0f, 1f)
+}
+
+private fun commonPrefixLength(a: String, b: String): Int {
+    val limit = minOf(a.length, b.length)
+    var i = 0
+    while (i < limit && a[i] == b[i]) i++
+    return i
+}
+
+private fun computeLeadingSpace(beforeCursor: String, nextText: String): String {
+    if (beforeCursor.isEmpty() || nextText.isEmpty()) return ""
+    val prev = beforeCursor.last()
+    val first = nextText.first()
+    if (prev.isWhitespace() || prev in "([{„\"'«—–-/\n\r") return ""
+    if (first.isWhitespace() || first in ".,!?;:)]}\"'»") return ""
+    return " "
+}

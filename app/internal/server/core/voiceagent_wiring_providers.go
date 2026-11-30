@@ -46,7 +46,7 @@ func buildNativeVoiceConsentReader() vsserver.NativeConsentReader {
 }
 
 func authorizeNativeVoiceConsent(req *http.Request, cfg vsserver.LiveConfigFrame) error {
-	signer, err := vsserver.NewServiceTokenSigner(os.Getenv("SERVICE_AUTH_SECRET"), os.Getenv("SERVICE_AUTH_ED25519_PRIVATE_KEY"))
+	signer, err := vsserver.ServiceTokenSignerFromEnv()
 	now := time.Now().Unix()
 	if err != nil || cfg.OwnerUserID == "" || (cfg.DirectEndpoint == nil && (cfg.AgentTargetID == "" || cfg.CapabilityLease == "")) || cfg.CredentialExpiresAt <= now {
 		return errors.New("voiceagent: current consent service binding is unavailable")

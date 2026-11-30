@@ -290,4 +290,7 @@
     <string name="settings_pair_or_discover">सर्वर जोड़ें या खोजें</string>
     <string name="settings_expanded">विस्तृत</string>
     <string name="settings_collapsed">संक्षिप्त</string>
+    <string name="settings_dictation_language_title">डिक्टेशन भाषा</string>
+    <string name="settings_dictation_language_subtitle">स्वचालित बहुभाषी पहचान चुनें या डिक्टेशन को एक भाषा पर तय करें।</string>
+    <string name="settings_dictation_language_auto">बहुभाषी (स्वचालित)</string>
 </resources>

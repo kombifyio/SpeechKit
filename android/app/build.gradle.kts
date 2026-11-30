@@ -33,22 +33,22 @@ android {
         applicationId = "io.kombify.speechkit"
         minSdk = 26
         targetSdk = 36
-        versionCode = 8115
-        versionName = "0.81.15"
+        versionCode = 8201
+        versionName = "0.82.1"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
-        val hybridEnabled = speechKitBuildValue("speechkitHybridEnabled", "SPEECHKIT_HYBRID_ENABLED").equals("true", ignoreCase = true)
+        val hybridEnabled = !speechKitBuildValue("speechkitHybridEnabled", "SPEECHKIT_HYBRID_ENABLED").equals("false", ignoreCase = true)
         val firebaseCloud = speechKitBuildValue("speechkitFirebaseAllowCloud", "SPEECHKIT_FIREBASE_ALLOW_CLOUD").equals("true", ignoreCase = true)
         buildConfigField("boolean", "HYBRID_ENABLED", hybridEnabled.toString())
-        val contextActions = hybridEnabled && speechKitBuildValue("speechkitContextActionsEnabled", "SPEECHKIT_CONTEXT_ACTIONS_ENABLED").equals("true", ignoreCase = true)
+        val contextActions = hybridEnabled && !speechKitBuildValue("speechkitContextActionsEnabled", "SPEECHKIT_CONTEXT_ACTIONS_ENABLED").equals("false", ignoreCase = true)
         buildConfigField("boolean", "CONTEXT_ACTIONS_ENABLED", contextActions.toString())
         manifestPlaceholders["contextActionsEnabled"] = contextActions.toString()
         buildConfigField("boolean", "CONNECTION_SETUP_ENABLED",
-            speechKitBuildValue("speechkitConnectionSetupEnabled", "SPEECHKIT_CONNECTION_SETUP_ENABLED").equals("true", ignoreCase = true).toString())
+            (!speechKitBuildValue("speechkitConnectionSetupEnabled", "SPEECHKIT_CONNECTION_SETUP_ENABLED").equals("false", ignoreCase = true)).toString())
         // Public OAuth application identifier; credentials are obtained only after explicit Connect.
         buildConfigField("String", "CLOUD_AUTH_CLIENT_ID",
             "\"" + speechKitBuildValue("speechkit.cloudAuthClientId", "SPEECHKIT_CLOUD_AUTH_CLIENT_ID") + "\"")
         buildConfigField("boolean", "VOICE_AGENT_OPAL_ENABLED",
-            speechKitBuildValue("speechkitVoiceAgentOpalEnabled", "SPEECHKIT_VOICE_AGENT_OPAL_ENABLED").equals("true", ignoreCase = true).toString())
+            (!speechKitBuildValue("speechkitVoiceAgentOpalEnabled", "SPEECHKIT_VOICE_AGENT_OPAL_ENABLED").equals("false", ignoreCase = true)).toString())
         buildConfigField("boolean", "FIREBASE_CLOUD_ENABLED", firebaseCloud.toString())
         for ((field, names) in mapOf(
             "FIREBASE_APPLICATION_ID" to ("speechkitFirebaseApplicationId" to "SPEECHKIT_FIREBASE_APPLICATION_ID"),
@@ -95,6 +95,19 @@ android {
     }
 
     buildTypes {
+        debug {
+            // Debug only: a privately distributed test build may carry a registered
+            // App Check debug token from the build environment, never from source.
+            // Firebase ignores this resource in non-debuggable builds; release never sets it.
+            val appCheckDebugToken = (providers.gradleProperty("speechkitAppCheckDebugToken").orNull
+                ?: System.getenv("SPEECHKIT_APP_CHECK_DEBUG_TOKEN") ?: "").trim()
+            if (appCheckDebugToken.isNotEmpty()) {
+                require(appCheckDebugToken.matches(Regex("[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}"))) {
+                    "The App Check debug token must be a UUID"
+                }
+                resValue("string", "firebase_app_check_debug_token", appCheckDebugToken)
+            }
+        }
         release {
             isMinifyEnabled = true
             proguardFiles(
@@ -324,6 +337,7 @@ dependencies {
     implementation(libs.compose.ui)
     implementation(libs.compose.ui.graphics)
     implementation(libs.compose.material3)
+    implementation(libs.compose.material.icons.extended)
     implementation(libs.compose.ui.tooling.preview)
     debugImplementation(libs.compose.ui.tooling)
     implementation(libs.activity.compose)

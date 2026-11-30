@@ -24,6 +24,7 @@ import io.kombify.speechkit.net.KombifyCloudAuth
 import io.kombify.speechkit.net.StoredCloudSession
 import io.kombify.speechkit.net.VoiceRenewalProfileSource
 import io.kombify.speechkit.stt.parakeet.ParakeetOnDevice
+import kotlinx.coroutines.launch
 import timber.log.Timber
 
 /**
@@ -71,12 +72,7 @@ class SpeechKitApplication : App() {
             if (BuildConfig.CONNECTION_SETUP_ENABLED && BuildConfig.HYBRID_ENABLED)
                 ({ context -> listOf(io.kombify.speechkit.hybrid.MlKitLocalSpeechAdapter(context)) }) else null,
         )
-        io.kombify.speechkit.net.StoredConnectionSelection.configureLegacyFirebase(
-            !BuildConfig.CONNECTION_SETUP_ENABLED && BuildConfig.FIREBASE_CLOUD_ENABLED,
-        )
-        io.kombify.speechkit.net.StoredConnectionSelection.configureFirebase(
-            BuildConfig.CONNECTION_SETUP_ENABLED && BuildConfig.HYBRID_ENABLED && BuildConfig.FIREBASE_CLOUD_ENABLED,
-        )
+        io.kombify.speechkit.app.di.configureDefaultConnectionSelection()
         io.kombify.speechkit.net.StoredConnectionSelection(this).snapshot(ShippedDefaults.shippedProfile())
         installCloudSessionLifecycle()
         // The signed-in account's vocabulary: last synced pack first, so an
@@ -90,6 +86,11 @@ class SpeechKitApplication : App() {
         // keyboard restarts.
         val entry = EntryPointAccessors
             .fromApplication(this, KeyboardEntryPoint::class.java)
+        kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.IO).launch {
+            runCatching {
+                io.kombify.speechkit.app.di.autoConnectCompanionIfUnselected(this@SpeechKitApplication, entry.companionProvisioner())
+            }
+        }
         SpeechKitVoiceBridge.host = InlineVoicePanel(
             application = this,
             profileSource = entry.profileSource(),

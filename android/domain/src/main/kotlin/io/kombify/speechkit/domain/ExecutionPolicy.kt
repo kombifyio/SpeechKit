@@ -18,9 +18,10 @@ data class ExecutionPolicy(val mode: ExecutionMode, val allowNetwork: Boolean = 
     }
 
     companion object {
-        /** Retain an existing explicit endpoint choice; a fresh install stays local. */
+        /** Default hybrid routing: Firebase starts local-first; endpoints start remote-first; unconfigured stays local. */
         fun fromLegacy(profile: ConnectionProfile): ExecutionPolicy = when (profile) {
-            is ConnectionProfile.Server, is ConnectionProfile.Byok, is ConnectionProfile.Firebase -> ExecutionPolicy(ExecutionMode.PREFER_ENDPOINT, true)
+            is ConnectionProfile.Firebase -> ExecutionPolicy(ExecutionMode.PREFER_DEVICE, true)
+            is ConnectionProfile.Server, is ConnectionProfile.Byok -> ExecutionPolicy(ExecutionMode.PREFER_ENDPOINT, true)
             else -> ExecutionPolicy(ExecutionMode.DEVICE_ONLY)
         }
     }

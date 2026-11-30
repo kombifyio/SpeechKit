@@ -91,7 +91,12 @@
         <service android:name=".app.context.capture.ScreenCaptureService" android:exported="false"
             android:enabled="${contextActionsEnabled}" android:foregroundServiceType="mediaProjection" />
         <activity android:name=".app.keyboard.KeyboardTextActivity" android:exported="false"
-            android:excludeFromRecents="true" android:theme="@android:style/Theme.Material.Light.Dialog.NoActionBar" />
+            android:excludeFromRecents="true" android:taskAffinity="" android:launchMode="singleInstance"
+            android:theme="@style/Theme.SpeechKit.Dialog" />
+        <activity android:name=".app.voice.VoiceAgentOverlayActivity" android:exported="false"
+            android:excludeFromRecents="true" android:taskAffinity="" android:launchMode="singleInstance"
+            android:windowSoftInputMode="stateUnchanged"
+            android:theme="@style/Theme.SpeechKit.VoiceAgentOverlay" />
 
         <!-- Main Activity -->
         <service android:name=".app.companion.CoinstallVoiceAgentService"

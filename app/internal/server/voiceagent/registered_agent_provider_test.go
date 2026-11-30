@@ -194,6 +194,7 @@ func TestModeTurnHeadersAreNarrowRequestBoundAndEd25519Only(t *testing.T) {
 	body := []byte(`{"stream":true,"idempotencyKey":"turn-0000001","messages":[{"role":"user","content":"hi"}],"modelMode":"default"}`)
 	ctx := context.Background()
 	t.Setenv("SERVICE_AUTH_SECRET", "shared-secret")
+	t.Setenv("SPEECHKIT_SERVICE_AUTH_ED25519_PRIVATE_KEY", "")
 	t.Setenv("SERVICE_AUTH_ED25519_PRIVATE_KEY", "")
 	if _, err := modeTurnHeaders(modeTestConfig(time.Now().Add(time.Hour).Unix()))(ctx, body); err == nil {
 		t.Fatal("a mode turn must not be signed with the shared secret when the per-service key is absent")
@@ -201,9 +202,18 @@ func TestModeTurnHeadersAreNarrowRequestBoundAndEd25519Only(t *testing.T) {
 	if err := ModeTurnSignerPreflight(); err == nil {
 		t.Fatal("the preflight must fail without the per-service Ed25519 key")
 	}
-	t.Setenv("SERVICE_AUTH_ED25519_PRIVATE_KEY", "speechkit-1="+base64.RawURLEncoding.EncodeToString(make([]byte, 32)))
+	encodedSeed := base64.RawURLEncoding.EncodeToString(make([]byte, 32))
+	t.Setenv("SERVICE_AUTH_ED25519_PRIVATE_KEY", "speechkit-legacy="+encodedSeed)
 	if err := ModeTurnSignerPreflight(); err != nil {
-		t.Fatalf("a valid per-service key must pass the preflight: %v", err)
+		t.Fatalf("the legacy Ed25519 binding must still pass preflight: %v", err)
+	}
+	t.Setenv("SPEECHKIT_SERVICE_AUTH_ED25519_PRIVATE_KEY", "invalid")
+	if err := ModeTurnSignerPreflight(); err == nil {
+		t.Fatal("a malformed canonical key must not fall back to the legacy Ed25519 binding")
+	}
+	t.Setenv("SPEECHKIT_SERVICE_AUTH_ED25519_PRIVATE_KEY", "speechkit-1="+encodedSeed)
+	if err := ModeTurnSignerPreflight(); err != nil {
+		t.Fatalf("a valid canonical key must pass preflight: %v", err)
 	}
 	if _, err := modeTurnHeaders(modeTestConfig(time.Now().Add(-time.Minute).Unix()))(ctx, body); !errors.Is(err, errAuthorizationExpired) {
 		t.Fatalf("an expired binding must refuse the turn, got %v", err)

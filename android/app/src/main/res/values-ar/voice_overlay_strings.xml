@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="voice_overlay_action_screen">الشاشة</string>
+    <string name="voice_overlay_action_finish">إنهاء</string>
+    <string name="voice_overlay_action_close">إغلاق</string>
+    <string name="voice_overlay_action_summarize">تلخيص</string>
+    <string name="voice_overlay_action_share">مشاركة</string>
+    <string name="voice_overlay_action_continue">متابعة</string>
+    <string name="voice_overlay_action_retry">إعادة المحاولة</string>
+    <string name="voice_overlay_finished_title">المحادثة</string>
+    <string name="voice_overlay_summary_label">الملخص</string>
+    <string name="voice_overlay_screen_attached">الشاشة مرفقة</string>
+    <string name="voice_overlay_speaker_you">أنت</string>
+    <string name="voice_overlay_speaker_agent">الوكيل</string>
+    <string name="voice_overlay_state_connecting">جارٍ الاتصال…</string>
+    <string name="voice_overlay_state_listening">جارٍ الاستماع…</string>
+    <string name="voice_overlay_state_thinking">جارٍ التفكير…</string>
+    <string name="voice_overlay_state_speaking">يتحدث…</string>
+    <string name="voice_overlay_state_ready">اضغط على المدار للتحدث</string>
+    <string name="voice_overlay_empty_dialog_hint">لم تُسجّل محادثة بعد. اضغط متابعة للتحدث أو الشاشة لمناقشة ما يظهر أمامك.</string>
+    <string name="voice_overlay_setup_needed">اربط وكيل الصوت في إعدادات SpeechKit أو اضغط مطولاً لاستخدام الوضع المحلي.</string>
+    <string name="voice_overlay_failed">تعذّر بدء المحادثة الصوتية.</string>
+    <string name="voice_overlay_nothing_to_summarize">تحدث أولاً أو أرفق الشاشة للتلخيص.</string>
+    <string name="voice_overlay_nothing_to_share">لا يوجد نص محادثة بعد.</string>
+    <string name="voice_overlay_copied">تم النسخ إلى الحافظة</string>
+</resources>

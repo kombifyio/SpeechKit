@@ -58,4 +58,5 @@
     <string name="speechkit_ime_agent_setup">सेट अप करें</string>
     <string name="speechkit_ime_agent_attention">विवरण देखें</string>
     <string name="speechkit_ime_agent_setup_body">वॉइस बातचीत शुरू करने के लिए SpeechKit कनेक्ट करें।</string>
+    <string name="speechkit_ime_dictation_done">डिक्टेशन पूरा करें</string>
 </resources>

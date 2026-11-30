@@ -332,6 +332,30 @@ func TestVerifiedModeVoiceBindingRefusesForgedOrMismatchedProofs(t *testing.T) {
 			t.Fatal("a plain admission must not accompany a registered agent binding")
 		}
 	})
+	// A registered session renews with its mode binding and budget alone; the agent binding stays with the
+	// session (the renewal handler checks nonce and admission). The same pair is still refused at mint.
+	t.Run("registered renewal without agent binding", func(t *testing.T) {
+		registered, registeredSignature := modeBindingPair(t, "edge-secret", func(p map[string]any) {
+			p["admission"], p["consent"] = "registered", map[string]any{"cloud_processing": true}
+		})
+		for target, admitted := range map[string]bool{
+			"POST /v1/voiceagent/sessions/s-1/renew": true, "POST /api/v1/voiceagent/sessions/s-1/renew": true,
+			"POST /v1/voiceagent/sessions": false, "POST /v1/voiceagent/sessions/s-1/ws": false, "POST /v1/voiceagent/sessions//renew": false,
+			"GET /v1/voiceagent/sessions/s-1/renew": false, "POST /v1/voiceagent/sessions/s-1%2Fx/renew": false,
+		} {
+			method, path, _ := strings.Cut(target, " ")
+			request := httptest.NewRequest(method, path, nil)
+			request.Header.Set(ModeVoiceBindingHeader, registered)
+			request.Header.Set(ModeVoiceHMACHeader, registeredSignature)
+			binding, present, err := verifiedVoiceAgentBindingFromRequest(request, id, "edge-secret")
+			if admitted && (err != nil || !present || binding.ModeAdmission != "registered" || binding.TargetAgentID != "") {
+				t.Fatalf("%s: registered renewal refused: present=%v err=%v", path, present, err)
+			}
+			if !admitted && err == nil {
+				t.Fatalf("%s: registered binding without an agent admitted outside a renewal", path)
+			}
+		}
+	})
 	t.Run("valid", func(t *testing.T) {
 		request := httptest.NewRequest(http.MethodPost, "/v1/voiceagent/sessions", nil)
 		request.Header.Set(ModeVoiceBindingHeader, encoded)

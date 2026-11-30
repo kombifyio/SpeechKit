@@ -103,8 +103,7 @@ object CrashDiagnostics {
     private fun initializeSafely(context: Context) {
         if (!available()) return
         this.context = context.applicationContext
-        StoredConnectionSelection.configureLegacyFirebase(!BuildConfig.CONNECTION_SETUP_ENABLED && BuildConfig.FIREBASE_CLOUD_ENABLED)
-        StoredConnectionSelection.configureFirebase(BuildConfig.CONNECTION_SETUP_ENABLED && BuildConfig.HYBRID_ENABLED && BuildConfig.FIREBASE_CLOUD_ENABLED)
+        io.kombify.speechkit.app.di.configureDefaultConnectionSelection()
         // snapshot initializes NetworkUseGuard from the persisted selection, rather than its permissive process default.
         runCatching { StoredConnectionSelection(context).snapshot(ShippedDefaults.shippedProfile()) }.getOrElse { return }
         guardListener = NetworkUseGuard.listen {

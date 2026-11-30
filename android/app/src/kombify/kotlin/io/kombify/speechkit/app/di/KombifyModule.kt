@@ -28,6 +28,16 @@ object KombifyModule {
      */
     const val TOKEN_CLAIM_NAMESPACE: String = "https://kombify.io/"
 
+    /**
+     * The retired operator-only tester host. It sits behind Cloudflare Access
+     * and rejects customer voice endpoints with 302/404, so a build or an
+     * install pointing at it is migrated away.
+     */
+    fun isRetiredOperatorOrigin(url: String?): Boolean {
+        val host = runCatching { java.net.URI(url?.trim().orEmpty()).host }.getOrNull()
+        return host.equals("speechkit.kombify.io", ignoreCase = true)
+    }
+
     @Provides
     @Singleton
     fun provideSttRouter(): SttRouter {

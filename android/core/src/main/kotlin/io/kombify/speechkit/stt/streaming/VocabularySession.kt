@@ -25,6 +25,7 @@ class VocabularySession(
 ) : StreamingSttSession {
 
     override val capturesOwnAudio: Boolean get() = delegate.capturesOwnAudio
+    override val inputLevel get() = delegate.inputLevel
 
     override val events: Flow<TranscriptEvent> =
         if (rewriteResults) delegate.events.map(::rewrite) else delegate.events

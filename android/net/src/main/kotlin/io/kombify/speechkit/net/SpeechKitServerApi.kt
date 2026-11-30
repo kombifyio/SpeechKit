@@ -89,6 +89,12 @@ data class CreateVoiceAgentSessionResponse(
      * which is the WebSocket ticket expiry.
      */
     @Json(name = "budget_expires_at") val budgetExpiresAt: String = "",
+    /**
+     * RFC 3339 effective deadline of a registered-agent session with a signed
+     * chat: the earlier of the budget and the delegated authorization. Empty
+     * for every other session, which is renewed against [budgetExpiresAt].
+     */
+    @Json(name = "session_expires_at") val sessionExpiresAt: String = "",
 )
 
 /** Response of POST /v1/voiceagent/sessions/{id}/renew. */
@@ -96,6 +102,8 @@ data class CreateVoiceAgentSessionResponse(
 data class RenewVoiceAgentSessionResponse(
     @Json(name = "session_id") val sessionId: String,
     @Json(name = "budget_expires_at") val budgetExpiresAt: String,
+    /** The renewed effective deadline of a registered-agent session; empty otherwise. */
+    @Json(name = "session_expires_at") val sessionExpiresAt: String = "",
 )
 
 /** Server-side capability flags returned at session-create time. */
@@ -188,7 +196,8 @@ class SpeechKitServerApi(
                     .post(EMPTY_JSON.toRequestBody(JSON_MEDIA_TYPE)),
                 mintsSession = true,
             ).build()
-            awaitParsed(client.newCall(request)) { response ->
+            val mintClient = client.newBuilder().followRedirects(false).followSslRedirects(false).build()
+            awaitParsed(mintClient.newCall(request)) { response ->
                 val body = requireSuccess(response)
                 sessionAdapter.fromJson(body)
                     ?: throw SpeechKitApiException(response.code, "invalid_response", "empty session response")
@@ -289,7 +298,8 @@ class SpeechKitServerApi(
                 .url(profile.endpoint("/v1/voiceagent/sessions"))
                 .post(payload.toRequestBody(JSON_MEDIA_TYPE))
             val request = authorized(builder, mintsSession = true).build()
-            awaitParsed(client.newCall(request)) { response ->
+            val mintClient = client.newBuilder().followRedirects(false).followSslRedirects(false).build()
+            awaitParsed(mintClient.newCall(request)) { response ->
                 val body = requireSuccess(response)
                 voiceAgentSessionAdapter.fromJson(body)
                     ?: throw SpeechKitApiException(

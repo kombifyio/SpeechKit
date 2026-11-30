@@ -7,6 +7,7 @@ import com.google.firebase.ai.type.PermissionMissingException
 import com.google.firebase.ai.type.PromptBlockedException
 import com.google.firebase.ai.type.QuotaExceededException
 import com.google.firebase.ai.type.RequestTimeoutException
+import com.google.firebase.ai.type.ServerException
 import com.google.firebase.ai.type.PublicPreviewAPI
 import com.google.mlkit.genai.common.GenAiException
 import io.kombify.speechkit.domain.ExecutionFailure
@@ -25,7 +26,10 @@ internal suspend fun <T> classifySdkFailure(block: suspend () -> T): T = try {
     val causes = generateSequence(failure as Throwable?) { it.cause }.take(12).toList()
     causes.filterIsInstance<CancellationException>().firstOrNull()?.let { throw it }
     val kind = when {
-        causes.any { it is PermissionMissingException || it is InvalidAPIKeyException || it is SecurityException } -> ExecutionFailureKind.AUTHORIZATION
+        causes.any {
+            it is PermissionMissingException || it is InvalidAPIKeyException || it is SecurityException ||
+                (it is ServerException && it.message?.contains("App Check", ignoreCase = true) == true)
+        } -> ExecutionFailureKind.AUTHORIZATION
         causes.any { it is PromptBlockedException || it is ContentBlockedException } -> ExecutionFailureKind.SAFETY
         causes.filterIsInstance<GenAiException>().any { it.errorCode in listOf(
             GenAiException.ErrorCode.REQUEST_PROCESSING_ERROR,

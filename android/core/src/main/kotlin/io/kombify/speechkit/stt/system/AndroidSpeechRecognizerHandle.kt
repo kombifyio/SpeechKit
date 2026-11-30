@@ -58,7 +58,7 @@ internal class AndroidSpeechRecognizerHandle private constructor(
         override fun onError(error: Int) = callbacks.onError(error)
 
         override fun onBeginningOfSpeech() = Unit
-        override fun onRmsChanged(rmsdB: Float) = Unit
+        override fun onRmsChanged(rmsdB: Float) = callbacks.onRms(rmsdB)
         override fun onBufferReceived(buffer: ByteArray?) = Unit
         override fun onEndOfSpeech() = Unit
         override fun onEvent(eventType: Int, params: Bundle?) = Unit

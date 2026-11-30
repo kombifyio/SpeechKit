@@ -10,16 +10,25 @@ import android.net.Uri
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.ContentCopy
+import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.Info
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import dagger.hilt.android.AndroidEntryPoint
@@ -52,11 +61,21 @@ class HybridActivity : ComponentActivity() {
     private var input by mutableStateOf("")
     private var output by mutableStateOf("")
     private var status by mutableStateOf("")
+    private var resultSourceLabel by mutableStateOf("")
+    private var resultModelName by mutableStateOf("")
+    private var resultLatencyMs by mutableLongStateOf(0L)
+    private var resultFallback by mutableStateOf(false)
+    private var deviceReadiness by mutableStateOf<DeviceReadiness?>(null)
+    private var deviceModelName by mutableStateOf("")
+    private var downloadTotalBytes by mutableLongStateOf(0L)
+    private var downloadCurrentBytes by mutableLongStateOf(0L)
+    private var downloadingModel by mutableStateOf(false)
     private var busy by mutableStateOf(false)
     private var recording by mutableStateOf(false)
     private var localVoiceRequested = false
     private var localVoiceEntry = false
     private var runCapturedLocalVoice = false
+    private var autoStartLocalVoice = false
     private var agentConnected by mutableStateOf(false)
     private var agentRecording by mutableStateOf(false)
     // In-memory only: permission results delivered after recreation are ignored.
@@ -98,6 +117,7 @@ class HybridActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        enableEdgeToEdge()
         if (!BuildConfig.HYBRID_ENABLED) { finish(); return }
         draftProfile = profiles.currentProfile()
         val selection = StoredConnectionSelection(this)
@@ -106,7 +126,9 @@ class HybridActivity : ComponentActivity() {
         if (localVoiceEntry) {
             if (intent.getLongExtra(EXTRA_LOCAL_VOICE_REVISION, -1) != selectionRevision ||
                 StoredExecutionPolicy(this).read(draftProfile).mode == ExecutionMode.ENDPOINT_ONLY) { finish(); return }
-            runCapturedLocalVoice = savedInstanceState == null && !intent.getStringExtra(EXTRA_TEXT).isNullOrBlank()
+            val hasCapturedText = !intent.getStringExtra(EXTRA_TEXT).isNullOrBlank()
+            runCapturedLocalVoice = savedInstanceState == null && hasCapturedText
+            autoStartLocalVoice = savedInstanceState == null && !hasCapturedText
         }
         policyListener = NetworkUseGuard.listen {
             val jobs = listOfNotNull(work, capture)
@@ -149,7 +171,7 @@ class HybridActivity : ComponentActivity() {
                     selectionRevision = selection.revision()
                     policy = StoredExecutionPolicy(this@HybridActivity).read(draftProfile)
                 }
-                catch (_: Exception) { status = getString(R.string.hybrid_failed) }
+                catch (failure: Exception) { status = hybridErrorMessage(failure) }
                 finally { changingPolicy = false }
             }
         }
@@ -165,8 +187,16 @@ class HybridActivity : ComponentActivity() {
         val unsupportedAudio = task == HybridTask.AUDIO && draftProfile is ConnectionProfile.Byok &&
             policy.mode == ExecutionMode.ENDPOINT_ONLY
         val cloudAllowed = !BuildConfig.CONNECTION_SETUP_ENABLED && BuildConfig.FIREBASE_CLOUD_ENABLED && !StoredServerProfile.cloudSelected(this@HybridActivity)
+        LaunchedEffect(Unit) {
+            if (!localVoiceEntry && HybridRuntime.isFirebaseConfigured()) {
+                refreshReadiness()
+            }
+        }
         Column(Modifier.fillMaxSize().safeDrawingPadding().imePadding().verticalScroll(rememberScrollState()).padding(20.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Text(stringResource(R.string.hybrid_title), style = MaterialTheme.typography.headlineSmall)
+            if (!localVoiceEntry && HybridRuntime.isFirebaseConfigured()) {
+                OnDeviceReadinessCard(enabled = idle)
+            }
             if (remoteRoute) {
                 HybridDropdown(
                     label = stringResource(R.string.hybrid_destination), selected = policy.mode,
@@ -185,7 +215,7 @@ class HybridActivity : ComponentActivity() {
                 }
             } else {
                 Text(stringResource(R.string.hybrid_local_route_detail), style = MaterialTheme.typography.bodyMedium)
-                TextButton(enabled = !busy, onClick = {
+                if (!localVoiceEntry) TextButton(enabled = !busy, onClick = {
                     startActivity(Intent(this@HybridActivity, MainActivity::class.java).putExtra(MainActivity.EXTRA_OPEN_CONNECTION, true))
                 }) { Text(stringResource(R.string.hybrid_connection_settings)) }
             }
@@ -219,8 +249,7 @@ class HybridActivity : ComponentActivity() {
             if (task == HybridTask.VOICE_AGENT) {
                 val server = (draftProfile as? ConnectionProfile.Server)?.takeIf { it.credentialAvailable }
                 val target = server?.let { StoredVoiceAgentTarget(this@HybridActivity).read(it) }
-                val canUseRemoteAgent = policy.allowNetwork &&
-                    (policy.mode == ExecutionMode.PREFER_ENDPOINT || policy.mode == ExecutionMode.ENDPOINT_ONLY)
+                val canUseRemoteAgent = policy.allowNetwork && policy.mode != ExecutionMode.DEVICE_ONLY
                 val discoveryServer = server?.takeIf {
                     StoredServerProfile.cloudSelected(this@HybridActivity) && it.normalizedBaseUrl.endsWith("/v1/speechkit")
                 }
@@ -351,8 +380,176 @@ class HybridActivity : ComponentActivity() {
             } }) { Text(stringResource(R.string.hybrid_erase_history)) }
             }
             if (output.isNotBlank()) {
-                Text(output, style = MaterialTheme.typography.bodyLarge)
-                Button(onClick = { (getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager).setPrimaryClip(ClipData.newPlainText("SpeechKit", output)) }) { Text(stringResource(R.string.hybrid_copy)) }
+                ElevatedCard(modifier = Modifier.fillMaxWidth()) {
+                    Column(
+                        modifier = Modifier.padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        val meta = buildList {
+                            if (resultSourceLabel.isNotBlank()) add(resultSourceLabel)
+                            if (resultModelName.isNotBlank()) add(resultModelName)
+                            val latency = formatLatency(resultLatencyMs)
+                            if (latency.isNotBlank()) add(latency)
+                            if (resultFallback) add(stringResource(R.string.hybrid_fallback))
+                        }
+                        if (meta.isNotEmpty()) {
+                            Surface(
+                                color = MaterialTheme.colorScheme.secondaryContainer,
+                                shape = RoundedCornerShape(8.dp),
+                            ) {
+                                Text(
+                                    text = meta.joinToString(" · "),
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                                )
+                            }
+                        }
+                        Text(output, style = MaterialTheme.typography.bodyLarge)
+                        OutlinedButton(onClick = {
+                            (getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager)
+                                .setPrimaryClip(ClipData.newPlainText("SpeechKit", output))
+                        }) {
+                            Icon(Icons.Rounded.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text(stringResource(R.string.hybrid_copy))
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    @Composable
+    private fun OnDeviceReadinessCard(enabled: Boolean) {
+        ElevatedCard(modifier = Modifier.fillMaxWidth()) {
+            Column(
+                modifier = Modifier.padding(14.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Icon(
+                            imageVector = if (deviceReadiness == DeviceReadiness.AVAILABLE) Icons.Rounded.CheckCircle else Icons.Rounded.Info,
+                            contentDescription = null,
+                            tint = if (deviceReadiness == DeviceReadiness.AVAILABLE) MaterialTheme.colorScheme.primary
+                            else MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(20.dp),
+                        )
+                        Column {
+                            Text(
+                                text = stringResource(R.string.hybrid_readiness_title),
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = FontWeight.Medium,
+                            )
+                            val label = readinessLabel(deviceReadiness)
+                            Text(
+                                text = if (deviceModelName.isNotBlank()) "$label · $deviceModelName" else label,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
+                    IconButton(
+                        enabled = enabled && !downloadingModel,
+                        onClick = { activityScope.launch { refreshReadiness() } },
+                    ) {
+                        Icon(Icons.Rounded.Refresh, contentDescription = stringResource(R.string.hybrid_check))
+                    }
+                }
+                if (downloadingModel) {
+                    if (downloadTotalBytes > 0L) {
+                        val fraction = (downloadCurrentBytes.toFloat() / downloadTotalBytes.toFloat()).coerceIn(0f, 1f)
+                        LinearProgressIndicator(progress = { fraction }, modifier = Modifier.fillMaxWidth())
+                        val downloadedMb = (downloadCurrentBytes / (1024L * 1024L)).toInt()
+                        val totalMb = (downloadTotalBytes / (1024L * 1024L)).coerceAtLeast(1L).toInt()
+                        val pct = (fraction * 100f).toInt()
+                        Text(
+                            text = stringResource(R.string.hybrid_download_progress, downloadedMb, totalMb, pct),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    } else {
+                        LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                    }
+                } else if (deviceReadiness == DeviceReadiness.DOWNLOADABLE) {
+                    FilledTonalButton(
+                        enabled = enabled,
+                        onClick = { startDeviceModelDownload() },
+                    ) {
+                        Icon(Icons.Rounded.Download, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text(stringResource(R.string.hybrid_download))
+                    }
+                }
+            }
+        }
+    }
+
+    private suspend fun refreshReadiness() {
+        try {
+            val (readiness, modelName) = withContext(Dispatchers.IO) {
+                val model = HybridRuntime.model(this@HybridActivity)
+                val state = model.readiness()
+                val name = if (state == DeviceReadiness.AVAILABLE) model.deviceModelNameOrNull().orEmpty() else ""
+                state to name
+            }
+            deviceReadiness = readiness
+            deviceModelName = modelName
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            deviceReadiness = DeviceReadiness.UNAVAILABLE
+            deviceModelName = ""
+        }
+    }
+
+    private fun startDeviceModelDownload() {
+        launchWork {
+            downloadingModel = true
+            downloadTotalBytes = 0L
+            downloadCurrentBytes = 0L
+            try {
+                val model = HybridRuntime.model(this@HybridActivity)
+                model.download { progress ->
+                    updateDownloadProgress(progress)
+                }
+                refreshReadiness()
+                status = readinessLabel(deviceReadiness)
+            } finally {
+                downloadingModel = false
+            }
+        }
+    }
+
+    private fun updateDownloadProgress(progress: DownloadProgress) {
+        when (progress) {
+            is DownloadProgress.Started -> {
+                downloadTotalBytes = progress.bytes
+                downloadCurrentBytes = 0L
+                status = getString(R.string.hybrid_readiness_downloading)
+            }
+            is DownloadProgress.Progress -> {
+                downloadCurrentBytes = progress.bytes
+                val downloadedMb = (progress.bytes / (1024L * 1024L)).toInt()
+                status = if (downloadTotalBytes > 0L) {
+                    val totalMb = (downloadTotalBytes / (1024L * 1024L)).coerceAtLeast(1L).toInt()
+                    val pct = ((progress.bytes * 100L) / downloadTotalBytes).toInt().coerceIn(0, 100)
+                    getString(R.string.hybrid_download_progress, downloadedMb, totalMb, pct)
+                } else {
+                    getString(R.string.hybrid_download_bytes, downloadedMb)
+                }
+            }
+            DownloadProgress.Completed -> {
+                status = getString(R.string.hybrid_ready)
             }
         }
     }
@@ -364,15 +561,11 @@ class HybridActivity : ComponentActivity() {
             when (task) {
                 HybridTask.TEXT -> {
                     Button(enabled = enabled, onClick = { launchWork {
-                        val model = HybridRuntime.model(this@HybridActivity)
-                        val readiness = model.readiness()
-                        status = if (readiness == DeviceReadiness.AVAILABLE) "${readiness.name} - ${model.deviceModelName()}" else readiness.name
+                        refreshReadiness()
+                        val label = readinessLabel(deviceReadiness)
+                        status = if (deviceModelName.isNotBlank()) "$label · $deviceModelName" else label
                     } }) { Text(stringResource(R.string.hybrid_check)) }
-                    Button(enabled = enabled, onClick = { launchWork {
-                        val model = HybridRuntime.model(this@HybridActivity)
-                        model.download { status = it.toString() }
-                        status = model.readiness().name
-                    } }) { Text(stringResource(R.string.hybrid_download)) }
+                    Button(enabled = enabled, onClick = { startDeviceModelDownload() }) { Text(stringResource(R.string.hybrid_download)) }
                 }
                 HybridTask.AUDIO -> {
                     if (audioLanguage in MlKitLocalSpeechAdapter.supportedLanguageTags) {
@@ -386,7 +579,7 @@ class HybridActivity : ComponentActivity() {
                         val store = RoomStore(this@HybridActivity)
                         try {
                             val agent = LocalNoteAgent(this@HybridActivity, store)
-                            status = if (agent.noteToolsSupported()) agent.readiness().name else "Android 16+"
+                            status = if (agent.noteToolsSupported()) readinessLabel(agent.readiness()) else "Android 16+"
                         } finally { store.close() }
                     } }) { Text(stringResource(R.string.hybrid_agent_check)) }
                     Button(enabled = enabled, onClick = { launchWork {
@@ -394,7 +587,7 @@ class HybridActivity : ComponentActivity() {
                         try {
                             val agent = LocalNoteAgent(this@HybridActivity, store)
                             check(agent.noteToolsSupported())
-                            agent.download { status = it.toString() }
+                            agent.download { updateDownloadProgress(it) }
                         } finally { store.close() }
                     } }) { Text(stringResource(R.string.hybrid_agent_download)) }
                 }
@@ -411,7 +604,7 @@ class HybridActivity : ComponentActivity() {
                     when (model.readiness()) {
                         DeviceReadiness.AVAILABLE -> true
                         DeviceReadiness.DOWNLOADABLE, DeviceReadiness.DOWNLOADING -> {
-                            model.download { status = it.toString() }
+                            model.download { updateDownloadProgress(it) }
                             model.readiness() == DeviceReadiness.AVAILABLE
                         }
                         else -> false
@@ -483,7 +676,7 @@ class HybridActivity : ComponentActivity() {
         busy = true
         work = activityScope.launch(start = CoroutineStart.LAZY) {
             try { block() } catch (cancelled: CancellationException) { throw cancelled }
-            catch (_: Exception) { status = getString(R.string.hybrid_failed) }
+            catch (failure: Exception) { status = hybridErrorMessage(failure) }
             finally { busy = false }
         }
         work?.let { job ->
@@ -505,8 +698,17 @@ class HybridActivity : ComponentActivity() {
                 HybridTextSource.SPEECHKIT_ENDPOINT -> "speechkit_endpoint"
                 HybridTextSource.GEMINI -> "gemini"
             }
-            status = getString(when (source) { "firebase_on_device" -> R.string.hybrid_source_device; "firebase_cloud" -> R.string.hybrid_source_firebase; "gemini" -> R.string.hybrid_source_gemini; else -> R.string.hybrid_source_endpoint }) +
-                if (result.fallbackReason != null) " - " + getString(R.string.hybrid_fallback) else ""
+            val label = getString(when (source) {
+                "firebase_on_device" -> R.string.hybrid_source_device
+                "firebase_cloud" -> R.string.hybrid_source_firebase
+                "gemini" -> R.string.hybrid_source_gemini
+                else -> R.string.hybrid_source_endpoint
+            })
+            resultSourceLabel = label
+            resultModelName = result.value.modelName
+            resultLatencyMs = result.value.latencyMs
+            resultFallback = result.fallbackReason != null
+            status = label + if (result.fallbackReason != null) " - " + getString(R.string.hybrid_fallback) else ""
             persistResult(source, output, HybridRuntime.scope(profile))
         }
     }
@@ -600,7 +802,7 @@ class HybridActivity : ComponentActivity() {
                     } finally { playback.close(); playing.cancelAndJoin() }
                 }
             } catch (cancelled: CancellationException) { throw cancelled }
-            catch (_: Exception) { status = getString(R.string.hybrid_failed) }
+            catch (failure: Exception) { status = hybridErrorMessage(failure) }
             finally {
                 withContext(NonCancellable) { capture?.cancelAndJoin(); controller.stop() }
                 player.release(); selectedAgent = null; agentConnected = false; agentRecording = false; busy = false
@@ -672,7 +874,7 @@ class HybridActivity : ComponentActivity() {
                 runAfter = localVoiceRequested && finalRecognized
                 localVoiceRequested = false
             } catch (cancelled: CancellationException) { throw cancelled }
-            catch (_: Exception) { status = getString(R.string.hybrid_failed) }
+            catch (failure: Exception) { status = hybridErrorMessage(failure) }
             finally {
                 withContext(NonCancellable) { capture?.cancelAndJoin(); voice?.close() }
                 localVoiceRequested = false
@@ -708,7 +910,7 @@ class HybridActivity : ComponentActivity() {
         pendingAudioPicker = null
         pendingAudioPermission = null
         localVoiceRequested = false
-        io.kombify.speechkit.app.voice.NeuralVoiceEngine.get(this).stop()
+        io.kombify.speechkit.app.voice.ReadyGreetingSpeaker.stop(this)
         capture?.cancel()
         work?.cancel()
         recording = false
@@ -718,8 +920,36 @@ class HybridActivity : ComponentActivity() {
         if (!::draftProfile.isInitialized || isFinishing) return
         if (StoredConnectionSelection(this).revision() != selectionRevision) { input = ""; output = ""; finish(); return }
         if (runCapturedLocalVoice) { runCapturedLocalVoice = false; runAgent(true, NoteAccess.READ_ONLY) }
+        if (autoStartLocalVoice) {
+            autoStartLocalVoice = false
+            startLocalVoiceWithGreeting()
+        }
         val server = draftProfile as? ConnectionProfile.Server ?: return
         if (!StoredServerProfile.withActiveProfile(this, server) {}) { input = ""; output = ""; finish() }
+    }
+
+    private fun startLocalVoiceWithGreeting() {
+        if (busy || recording) return
+        val greeting = getString(R.string.speechkit_local_voice_greeting)
+        status = greeting
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            pendingMicrophone = PendingMicrophone.LOCAL_NOTES
+            permission.launch(Manifest.permission.RECORD_AUDIO)
+            return
+        }
+        activityScope.launch {
+            runCatching {
+                io.kombify.speechkit.app.voice.ReadyGreetingSpeaker.speak(
+                    this@HybridActivity,
+                    greeting,
+                    Locale.getDefault(),
+                )
+            }
+            if (!isFinishing && !busy && !recording) {
+                localVoiceRequested = true
+                startRecording()
+            }
+        }
     }
     override fun onStop() {
         // Picker and permission results are valid only for this activity instance.

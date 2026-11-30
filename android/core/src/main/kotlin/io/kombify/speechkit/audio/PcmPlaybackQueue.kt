@@ -12,11 +12,13 @@ import kotlinx.coroutines.channels.Channel
  * [clear] invalidates queued chunks; the host also calls its player's flush to cut
  * the in-flight chunk. The host owns and cancels one [consume] coroutine per queue.
  */
-class PcmPlaybackQueue(sampleRateHz: Int, maxBufferedMillis: Int = 2000) {
+class PcmPlaybackQueue(sampleRateHz: Int, maxBufferedMillis: Int = 30_000) {
     init { require(sampleRateHz > 0 && maxBufferedMillis > 0) }
     private data class Frame(val generation: Long, val pcm: ByteArray)
     private val lock = Any()
-    private val frames = Channel<Frame>(64)
+    // Realtime models such as Gemini Live stream a reply faster than it plays; the byte
+    // bound below is the only limit, so many small frames do not overflow a short reply.
+    private val frames = Channel<Frame>(Channel.UNLIMITED)
     private val maxBytes = sampleRateHz.toLong() * AudioFormat.BYTES_PER_SAMPLE * maxBufferedMillis / 1000
     private var pendingBytes = 0L
     private var generation = 0L

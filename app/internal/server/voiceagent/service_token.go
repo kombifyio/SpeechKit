@@ -6,10 +6,24 @@ import (
 	"crypto/ed25519"
 	"encoding/base64"
 	"errors"
+	"os"
 	"strings"
 
 	"github.com/golang-jwt/jwt/v5"
 )
+
+const speechKitServiceAuthKeyEnv = "SPEECHKIT_SERVICE_AUTH_ED25519_PRIVATE_KEY"
+
+func serviceTokenPrivateKeyFromEnv() string {
+	if key := os.Getenv(speechKitServiceAuthKeyEnv); key != "" {
+		return key
+	}
+	return os.Getenv("SERVICE_AUTH_ED25519_PRIVATE_KEY")
+}
+
+func ServiceTokenSignerFromEnv() (*ServiceTokenSigner, error) {
+	return NewServiceTokenSigner(os.Getenv("SERVICE_AUTH_SECRET"), serviceTokenPrivateKeyFromEnv())
+}
 
 // ServiceTokenSigner selects the configured service identity without changing
 // the caller's claims or authorization lifetime.

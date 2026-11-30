@@ -365,4 +365,10 @@ export interface SessionTicket {
   expires_at?: string;
   /** Voice budget deadline, distinct from the WebSocket ticket expiry. */
   budget_expires_at?: string;
+  /**
+   * Registered-agent session with a signed chat only: the effective session
+   * deadline, the earlier of the budget and the delegated authorization. A
+   * host that renews schedules the renewal before this time when present.
+   */
+  session_expires_at?: string;
 }

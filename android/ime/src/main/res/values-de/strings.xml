@@ -6,7 +6,7 @@
 
     <string name="speechkit_ime_mic_start">Diktat starten</string>
     <string name="speechkit_ime_mic_stop">Diktat beenden</string>
-    <string name="speechkit_ime_status_idle">Tippe auf das Mikrofon, um zu diktieren</string>
+    <string name="speechkit_ime_status_idle">Bereit</string>
     <string name="speechkit_ime_status_connecting">Verbinde…</string>
     <string name="speechkit_ime_status_listening">Höre zu…</string>
     <string name="speechkit_ime_status_finishing">Wird abgeschlossen…</string>
@@ -61,4 +61,5 @@
     <string name="speechkit_ime_agent_setup">Einrichten</string>
     <string name="speechkit_ime_agent_attention">Details ansehen</string>
     <string name="speechkit_ime_agent_setup_body">Verbinde SpeechKit, um ein Sprachgespräch zu starten.</string>
+    <string name="speechkit_ime_dictation_done">Diktat abschließen</string>
 </resources>

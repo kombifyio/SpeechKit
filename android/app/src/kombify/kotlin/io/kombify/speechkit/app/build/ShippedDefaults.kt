@@ -31,9 +31,16 @@ object ShippedDefaults {
     /** Dev/Voice lab tabs are not a tester surface. */
     val showLabTabs: Boolean get() = false
 
-    /** Hosted tester origin only when the baked bearer is present. */
+    /** True when [url] is an origin this distribution has retired and must not connect to. */
+    fun isRetiredOrigin(url: String?): Boolean = KombifyModule.isRetiredOperatorOrigin(url)
+
+    /**
+     * Hosted tester origin only when the baked bearer is present and the baked
+     * address is not a retired origin.
+     */
     fun shippedProfile(): ConnectionProfile.Server? {
         val url = serverUrl ?: return null
+        if (isRetiredOrigin(url)) return null
         val token = serverToken ?: return null
         return ConnectionProfile.Server(url, token)
     }

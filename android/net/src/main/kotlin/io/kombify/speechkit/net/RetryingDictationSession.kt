@@ -42,6 +42,7 @@ class RetryingDictationSession(
 ) : StreamingSttSession {
 
     override val capturesOwnAudio: Boolean get() = delegate.capturesOwnAudio
+    override val inputLevel get() = delegate.inputLevel
 
     private val buffer = ByteArrayOutputStream()
 

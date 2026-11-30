@@ -76,7 +76,7 @@ sealed interface ConnectionProfile {
         val applicationId: String,
         val projectId: String,
         val apiKey: String,
-        val cloudModel: String = "gemini-3.5-flash-lite",
+        val cloudModel: String = "gemini-3.8-flash",
         val liveModel: String = "gemini-3.8-live",
         val voice: String = "Kore",
         val debugAppCheck: Boolean = false,

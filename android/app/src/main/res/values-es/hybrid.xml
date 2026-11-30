@@ -65,4 +65,22 @@
     <string name="hybrid_audio_permission_required">Permite el acceso al micrófono para transcribir este archivo con el reconocimiento de Google en este dispositivo.</string>
     <string name="hybrid_audio_model_unavailable">No hay un modelo de reconocimiento de voz de Google disponible para descargar en este idioma en este dispositivo.</string>
     <string name="hybrid_audio_local_required">Para transcribir con una clave propia de Gemini, selecciona un modo que permita procesar en el dispositivo.</string>
+    <string name="hybrid_error_unavailable">No hay ningún modelo de IA permitido disponible para este modo.</string>
+    <string name="hybrid_error_authorization">Error de autenticación o verificación de App Check. Revisa la configuración de conexión.</string>
+    <string name="hybrid_error_policy_denied">Bloqueado por tu política actual de solo dispositivo o red.</string>
+    <string name="hybrid_error_safety">El modelo no pudo responder debido a restricciones de seguridad.</string>
+    <string name="hybrid_error_transient">El servicio de IA no está disponible temporalmente. Inténtalo de nuevo.</string>
+    <string name="hybrid_error_interrupted">La solicitud se interrumpió antes de completarse.</string>
+    <string name="hybrid_readiness_title">IA en el dispositivo (Gemini Nano)</string>
+    <string name="hybrid_readiness_checking">Comprobando modelo local…</string>
+    <string name="hybrid_readiness_available">Listo en este dispositivo</string>
+    <string name="hybrid_readiness_downloadable">Disponible para descargar</string>
+    <string name="hybrid_readiness_downloading">Descargando modelo local…</string>
+    <string name="hybrid_readiness_unavailable">No disponible en este dispositivo</string>
+    <string name="hybrid_readiness_cloud_fallback">La nube gestiona las acciones de IA · El dictado funciona en el dispositivo</string>
+    <string name="hybrid_readiness_local_dictation_only">No compatible con AICore en este dispositivo · El dictado funciona en el dispositivo</string>
+    <string name="hybrid_readiness_unknown">Estado desconocido</string>
+    <string name="hybrid_download_progress">%1$d / %2$d MB (%3$d%%)</string>
+    <string name="hybrid_download_bytes">%1$d MB descargados</string>
+    <string name="home_stat_keyboard_inactive">Inactivo</string>
 </resources>

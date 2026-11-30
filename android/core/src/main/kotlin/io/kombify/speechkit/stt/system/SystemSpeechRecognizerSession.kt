@@ -10,6 +10,9 @@ import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.withContext
 
@@ -54,6 +57,9 @@ class SystemSpeechRecognizerSession internal constructor(
     )
 
     override val capturesOwnAudio: Boolean get() = true
+
+    private val _inputLevel = MutableStateFlow(0f)
+    override val inputLevel: StateFlow<Float> = _inputLevel.asStateFlow()
 
     private val channel = Channel<TranscriptEvent>(Channel.UNLIMITED)
     override val events: Flow<TranscriptEvent> = channel.receiveAsFlow()
@@ -105,6 +111,7 @@ class SystemSpeechRecognizerSession internal constructor(
         // the empty-Final no-match path) still arrive via the callbacks. If
         // the recognizer already auto-endpointed, there is nothing to stop.
         if (!segmentActive) return@withContext
+        _inputLevel.value = 0f
         handle?.stopListening()
     }
 
@@ -112,6 +119,7 @@ class SystemSpeechRecognizerSession internal constructor(
         if (closed) return@withContext
         closed = true
         segmentActive = false
+        _inputLevel.value = 0f
         handle?.let { open ->
             runCatching { open.cancel() }
             runCatching { open.destroy() }
@@ -148,6 +156,7 @@ class SystemSpeechRecognizerSession internal constructor(
         override fun onResult(text: String) {
             if (stale()) return
             segmentActive = false
+            _inputLevel.value = 0f
             channel.trySend(TranscriptEvent.Final(id, text, sequence++))
             channel.trySend(TranscriptEvent.SegmentDone(id))
         }
@@ -155,6 +164,7 @@ class SystemSpeechRecognizerSession internal constructor(
         override fun onError(errorCode: Int) {
             if (stale()) return
             segmentActive = false
+            _inputLevel.value = 0f
             when (errorCode) {
                 SpeechRecognizer.ERROR_NO_MATCH,
                 SpeechRecognizer.ERROR_SPEECH_TIMEOUT,
@@ -173,6 +183,13 @@ class SystemSpeechRecognizerSession internal constructor(
                     ),
                 )
             }
+        }
+
+        override fun onRms(rmsdB: Float) {
+            if (stale()) return
+            // Android SpeechRecognizer reports roughly -2 dB (quiet) to +10 dB (loud speech).
+            val normalized = ((rmsdB + 2f) / 10f).coerceIn(0f, 1f)
+            _inputLevel.value = if (normalized < 0.06f) 0f else normalized
         }
     }
 

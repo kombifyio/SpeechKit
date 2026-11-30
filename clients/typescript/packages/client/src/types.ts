@@ -255,6 +255,11 @@ export interface VoiceAgentSessionTicket {
   expires_at: string;
   /** Voice budget deadline, distinct from the WebSocket ticket expiry. */
   budget_expires_at?: NonNullable<components["schemas"]["CreateSessionResponse"]["budget_expires_at"]>;
+  /**
+   * Registered-agent session with a signed chat only: the effective session
+   * deadline, the earlier of the budget and the delegated authorization.
+   */
+  session_expires_at?: string;
 }
 
 export interface VoiceAgentTranscript {

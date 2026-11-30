@@ -3,8 +3,10 @@
 This optional adapter isolates Firebase AI Logic and ML Kit. Its host must gate
 the feature off by default, provide an explicitly configured Firebase project,
 and enforce the destination policy before invoking either generation method.
-The device method uses `ONLY_ON_DEVICE` and a preview category; the cloud method
-requires `allowCloud`. Neither method silently falls back. Device and cloud use
+The device method uses `ONLY_ON_DEVICE` and automatically resolves the best supported
+AICore model category (`STABLE`, `PREVIEW`, `PREVIEW_FAST`) so consumer devices with
+stable Gemini Nano (such as Galaxy Z Flip 6 / S24 / S25) work by default alongside
+preview-channel devices; the cloud method requires `allowCloud`. Neither method silently falls back. Device and cloud use
 separate named Firebase apps with default data collection disabled. Play Integrity
 App Check is installed only for the cloud app with automatic token refresh disabled.
 A debug build can explicitly select

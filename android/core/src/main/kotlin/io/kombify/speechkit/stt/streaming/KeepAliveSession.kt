@@ -80,6 +80,7 @@ class KeepAliveSession(
     }
 
     override val capturesOwnAudio: Boolean get() = delegate.capturesOwnAudio
+    override val inputLevel get() = delegate.inputLevel
 
     override suspend fun startSegment(options: DictationSegmentOptions) {
         markActivity()

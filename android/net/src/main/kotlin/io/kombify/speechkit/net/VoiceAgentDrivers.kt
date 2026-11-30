@@ -13,6 +13,7 @@ fun voiceAgentDriver(
     localHandoff: (() -> Unit)? = null,
     localReady: suspend () -> Boolean = { false },
     policyOverride: io.kombify.speechkit.domain.ExecutionPolicy? = null,
+    recoverUnauthorized: (suspend (ConnectionProfile.Server) -> ConnectionProfile.Server?)? = null,
 ): VoiceAgentSessionDriver = when (profile) {
     is ConnectionProfile.Firebase -> FirebaseVoiceAgentDriver(
         profile, requireNotNull(context), localHandoff, localReady, policyOverride,
@@ -29,5 +30,6 @@ fun voiceAgentDriver(
         localHandoff = localHandoff,
         localReady = localReady,
         policyOverride = policyOverride,
+        recoverUnauthorized = recoverUnauthorized,
     )
 }

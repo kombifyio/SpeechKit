@@ -88,7 +88,12 @@ class DictationController(
         }
         val firebaseOnline = if (profile is ConnectionProfile.Firebase && context != null) {
             val manager = context.getSystemService(android.net.ConnectivityManager::class.java)
-            manager?.getNetworkCapabilities(manager.activeNetwork)?.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_VALIDATED) == true
+            // Validation can lag or be blocked on managed networks; an internet network that is not a
+            // captive portal counts. A failing cloud call still falls back under Cloud First.
+            val caps = manager?.getNetworkCapabilities(manager.activeNetwork)
+            caps != null && (caps.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_VALIDATED) ||
+                (caps.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+                    !caps.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_CAPTIVE_PORTAL)))
         } else true
         val remoteAvailable = profile is ConnectionProfile.Server || (profile is ConnectionProfile.Firebase &&
             (firebaseOnline || policy?.mode == io.kombify.speechkit.domain.ExecutionMode.ENDPOINT_ONLY))
@@ -123,7 +128,7 @@ class DictationController(
             return result.text
         }
         fun localSession(): StreamingSttSession = when {
-            bufferedLocal -> BatchDictationSession.withPcmTranscriber(LocalSpeechLimits.MAX_PCM_BYTES) { pcm, segment ->
+            bufferedLocal -> BatchDictationSession.withPcmTranscriber(LocalSpeechLimits.MAX_PCM_BYTES, phraseDrafts = true) { pcm, segment ->
                 val remote: (suspend () -> String)? = if (policy?.mode == io.kombify.speechkit.domain.ExecutionMode.PREFER_DEVICE && remoteAvailable) ({ remotePcm(pcm, segment) }) else null
                 val result = io.kombify.speechkit.domain.executeGeneration(
                     if (remote != null) checkNotNull(policy) else io.kombify.speechkit.domain.ExecutionPolicy(io.kombify.speechkit.domain.ExecutionMode.DEVICE_ONLY),
@@ -138,7 +143,8 @@ class DictationController(
             localProfile is ConnectionProfile.Local -> LocalParakeetSession(checkNotNull(nativeFiles))
             else -> throw IllegalStateException("No permitted local speech adapter")
         }
-        fun endpointBatch(): StreamingSttSession = BatchDictationSession.withPcmTranscriber(FirebaseAudioTranscriber.MAX_AUDIO_BYTES - 44) { pcm, segment ->
+        // Phrase drafts: text appears in the editor at each pause while the person is still speaking.
+        fun endpointBatch(): StreamingSttSession = BatchDictationSession.withPcmTranscriber(FirebaseAudioTranscriber.MAX_AUDIO_BYTES - 44, phraseDrafts = true) { pcm, segment ->
             val result = io.kombify.speechkit.domain.executeGeneration(
                 policy ?: io.kombify.speechkit.domain.ExecutionPolicy(io.kombify.speechkit.domain.ExecutionMode.ENDPOINT_ONLY, true),
                 if (localSpeech != null && policy?.mode == io.kombify.speechkit.domain.ExecutionMode.PREFER_ENDPOINT) ({ localPcm(pcm, segment) }) else null,

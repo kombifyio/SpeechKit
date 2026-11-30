@@ -290,4 +290,7 @@
     <string name="settings_pair_or_discover">إقران خادم أو البحث عنه</string>
     <string name="settings_expanded">موسّع</string>
     <string name="settings_collapsed">مطوي</string>
+    <string name="settings_dictation_language_title">لغة الإملاء</string>
+    <string name="settings_dictation_language_subtitle">اختر التعرف التلقائي متعدد اللغات أو ثبّت الإملاء على لغة واحدة.</string>
+    <string name="settings_dictation_language_auto">متعدد اللغات (تلقائي)</string>
 </resources>

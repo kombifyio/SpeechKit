@@ -58,4 +58,5 @@
     <string name="speechkit_ime_agent_setup">Configurar</string>
     <string name="speechkit_ime_agent_attention">Ver detalles</string>
     <string name="speechkit_ime_agent_setup_body">Conecta SpeechKit para iniciar una conversación de voz.</string>
+    <string name="speechkit_ime_dictation_done">Finalizar dictado</string>
 </resources>

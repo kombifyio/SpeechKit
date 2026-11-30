@@ -65,4 +65,22 @@
     <string name="hybrid_audio_permission_required">Allow microphone access to transcribe this file with Google recognition on this device.</string>
     <string name="hybrid_audio_model_unavailable">No Google speech model is available to download for this language on this device.</string>
     <string name="hybrid_audio_local_required">For transcription with a direct Gemini key, choose a mode that allows on-device processing.</string>
+    <string name="hybrid_error_unavailable">No allowed AI model is currently available for this mode.</string>
+    <string name="hybrid_error_authorization">Authentication or App Check verification failed. Check your connection settings.</string>
+    <string name="hybrid_error_policy_denied">Blocked by your current local-only or network policy.</string>
+    <string name="hybrid_error_safety">The model could not answer this request due to safety restrictions.</string>
+    <string name="hybrid_error_transient">The AI service is temporarily unreachable. Please try again.</string>
+    <string name="hybrid_error_interrupted">The request was interrupted before completion.</string>
+    <string name="hybrid_readiness_title">On-device AI (Gemini Nano)</string>
+    <string name="hybrid_readiness_checking">Checking on-device model…</string>
+    <string name="hybrid_readiness_available">Ready on this device</string>
+    <string name="hybrid_readiness_downloadable">Available to download</string>
+    <string name="hybrid_readiness_downloading">Downloading on-device model…</string>
+    <string name="hybrid_readiness_unavailable">Unavailable on this device</string>
+    <string name="hybrid_readiness_cloud_fallback">Cloud handles AI text tools · Dictation runs on device</string>
+    <string name="hybrid_readiness_local_dictation_only">Not supported by AICore on this device · Dictation runs on device</string>
+    <string name="hybrid_readiness_unknown">Status unknown</string>
+    <string name="hybrid_download_progress">%1$d / %2$d MB (%3$d%%)</string>
+    <string name="hybrid_download_bytes">%1$d MB downloaded</string>
+    <string name="home_stat_keyboard_inactive">Off</string>
 </resources>
