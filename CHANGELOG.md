@@ -121,6 +121,17 @@ Experimental integrations use a separate module. Voice agents now recognize
 their adapter names when resolving supported options. Command-line and MCP
 behavior is unchanged.
 
+## 0.82.4 (2026-11-30)
+
+### Features
+
+* **speechkit-android:** settings in three tabs and a Test connections page per feature
+
+### Bug Fixes
+
+* **speechkit-android:** hands-free Voice Agent answers on Firebase and direct Gemini (automatic end-of-speech)
+* **speechkit:** hosted Gemini Voice Agent declares valid function schemas and an extended-thinking-safe delegate tool
+
 ## 0.82.3 (2026-11-30)
 
 ### Bug Fixes

@@ -25,6 +25,8 @@ import androidx.compose.ui.test.isNotEnabled
 import androidx.compose.ui.test.isSelected
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.onAllNodesWithText
+import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performTouchInput
@@ -75,6 +77,61 @@ import org.junit.Test
 /** Installed-app foreground and real Firebase SDK acceptance on a physical device. */
 class HybridDeviceJourney {
     @get:Rule val compose = createEmptyComposeRule()
+
+    /** Settings: the three areas and a full connection test on a Firebase connection, with screenshots. */
+    @Test fun settingsConnectionTestsJourney() {
+        assumeTrue("Settings test journey is an explicit device run", InstrumentationRegistry.getArguments().getString("requireSettingsTests") == "true")
+        assertTrue("Connection tests need connection setup", BuildConfig.CONNECTION_SETUP_ENABLED)
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val context = instrumentation.targetContext
+        val automation = instrumentation.uiAutomation
+        fun label(id: Int) = context.getString(id)
+        fun screenshot(name: String) {
+            instrumentation.waitForIdleSync()
+            SystemClock.sleep(400)
+            val bitmap = automation.takeScreenshot() ?: error("No screenshot for $name")
+            val file = File(context.getExternalFilesDir("acceptance"), name)
+            file.outputStream().use { bitmap.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it) }
+            bitmap.recycle()
+            instrumentation.sendStatus(0, Bundle().apply { putString("speechkit_settings_screenshot", file.absolutePath) })
+        }
+        fun visible(text: String) = runCatching { compose.onAllNodesWithText(text)[0].assertExists(); true }.getOrDefault(false)
+        if (BuildConfig.FIREBASE_CLOUD_ENABLED) kotlinx.coroutines.runBlocking {
+            io.kombify.speechkit.net.StoredConnectionSelection(context).selectFirebase(ConnectionProfile.Firebase(
+                applicationId = BuildConfig.FIREBASE_APPLICATION_ID, projectId = BuildConfig.FIREBASE_PROJECT_ID,
+                apiKey = BuildConfig.FIREBASE_API_KEY, cloudModel = BuildConfig.FIREBASE_CLOUD_MODEL.ifBlank { "gemini-3.5-flash-lite" },
+                debugAppCheck = true,
+            ), io.kombify.speechkit.domain.ExecutionMode.PREFER_ENDPOINT)
+        }
+        context.getSharedPreferences("speechkit_app", android.content.Context.MODE_PRIVATE).edit().putBoolean("onboarding_done", true).commit()
+        val activity = instrumentation.startActivitySync(Intent(context, io.kombify.speechkit.app.ui.MainActivity::class.java)
+            .putExtra(io.kombify.speechkit.app.ui.MainActivity.EXTRA_OPEN_CONNECTION, true).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        try {
+            compose.waitUntil(15_000) { visible(label(io.kombify.speechkit.R.string.settings_tab_tests)) }
+            screenshot("settings-models.png")
+            compose.onNode(hasText(label(io.kombify.speechkit.R.string.settings_tab_tests)) and hasClickAction()).performClick()
+            compose.waitUntil(10_000) { visible(label(io.kombify.speechkit.R.string.connection_tests_subtitle)) }
+            compose.onNode(hasText(label(io.kombify.speechkit.R.string.connection_tests_run)) and hasClickAction()).performClick()
+            // Every check is bounded at 30 s; the run ends when the button is enabled again.
+            compose.waitUntil(170_000) {
+                visible(label(io.kombify.speechkit.R.string.connection_tests_feature_voice_agent)) &&
+                    runCatching { compose.onNode(hasText(label(io.kombify.speechkit.R.string.connection_tests_run)) and hasClickAction()).assertIsEnabled(); true }.getOrDefault(false)
+            }
+            screenshot("settings-tests-top.png")
+            runCatching { compose.onAllNodesWithText(label(io.kombify.speechkit.R.string.connection_tests_feature_voice_agent))[0].performScrollTo() }
+            screenshot("settings-tests-voice.png")
+            val results = ArrayList<String>()
+            listOf(io.kombify.speechkit.R.string.connection_tests_status_ok, io.kombify.speechkit.R.string.connection_tests_status_warn, io.kombify.speechkit.R.string.connection_tests_status_fail, io.kombify.speechkit.R.string.connection_tests_status_skipped).forEach { id ->
+                results += "${label(id)}=${compose.onAllNodes(hasText(label(id), substring = true)).fetchSemanticsNodes().size}"
+            }
+            instrumentation.sendStatus(0, Bundle().apply { putString("speechkit_settings_test_counts", results.joinToString(",")) })
+            compose.onNode(hasText(label(io.kombify.speechkit.R.string.settings_tab_keyboard)) and hasClickAction()).performClick()
+            compose.waitForIdle()
+            screenshot("settings-keyboard.png")
+        } finally {
+            instrumentation.runOnMainSync { activity.finish() }
+        }
+    }
     @Test fun keyboardOpalPresentationJourney() {
         val args = InstrumentationRegistry.getArguments()
         assumeTrue("Keyboard capture is an explicit device journey", args.getString("requireKeyboardOpal") == "true")

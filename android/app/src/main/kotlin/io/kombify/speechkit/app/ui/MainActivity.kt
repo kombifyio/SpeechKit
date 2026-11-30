@@ -194,11 +194,12 @@ private fun SpeechKitApp(
     var gettingStartedDismissed by remember { mutableStateOf(prefs.getBoolean("getting_started_dismissed_v2", false)) }
     var onboardingConnectRequested by remember { mutableStateOf(false) }
     var selectedTab by remember { mutableIntStateOf(0) }
+    var settingsSubTab by rememberSaveable { mutableIntStateOf(SETTINGS_TAB_KEYBOARD) }
     LaunchedEffect(connectCloudRequested) {
-        if (connectCloudRequested) selectedTab = 2
+        if (connectCloudRequested) { selectedTab = 2; settingsSubTab = SETTINGS_TAB_MODELS }
     }
     LaunchedEffect(connectionSettingsRequest) {
-        if (connectionSettingsRequest > 0) selectedTab = 2
+        if (connectionSettingsRequest > 0) { selectedTab = 2; settingsSubTab = SETTINGS_TAB_MODELS }
     }
 
     // Live-refresh keyboard status and auto-adopt Companion on resume.
@@ -286,6 +287,7 @@ private fun SpeechKitApp(
                         onboardingStartStep = 3
                         onboardingConnectRequested = true
                         selectedTab = 2
+                        settingsSubTab = SETTINGS_TAB_MODELS
                     },
                     onComplete = {
                         prefs.edit().putBoolean("onboarding_done", true).apply()
@@ -316,6 +318,9 @@ private fun SpeechKitApp(
                     1 -> LibraryTab(profileSource = profileSource)
                     2 -> SettingsTab(
                         companionProvisioner = companionProvisioner,
+                        profileSource = profileSource,
+                        settingsTab = settingsSubTab,
+                        onSettingsTab = { settingsSubTab = it },
                         connectCloudRequested = connectCloudRequested || onboardingConnectRequested,
                         onConnectSucceeded = {
                             onboardingConnectRequested = false
@@ -843,20 +848,36 @@ private const val COMPANION_TESTER_URL = "https://appdistribution.firebase.googl
 @Composable
 private fun SettingsTab(
     companionProvisioner: CompanionProvisioner,
+    profileSource: ConnectionProfileSource,
+    settingsTab: Int,
+    onSettingsTab: (Int) -> Unit,
     connectCloudRequested: Boolean = false,
     onConnectSucceeded: () -> Unit = {},
     onConnectAbandoned: () -> Unit = {},
     onOpenOnboarding: () -> Unit = {},
 ) {
+    // Three areas instead of one long list: what the keyboard does, which models and providers
+    // answer, and a live check of every connection. The app selects the area: every "set up a
+    // connection" entry lands on models.
+    Column(modifier = Modifier.fillMaxSize()) {
+        TabRow(selectedTabIndex = settingsTab) {
+            listOf(R.string.settings_tab_keyboard, R.string.settings_tab_models, R.string.settings_tab_tests).forEachIndexed { index, label ->
+                Tab(selected = settingsTab == index, onClick = { onSettingsTab(index) }) {
+                    Text(stringResource(label), Modifier.padding(horizontal = 4.dp, vertical = 12.dp), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+            }
+        }
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .verticalScroll(rememberScrollState())
+            .weight(1f)
+            // Each area keeps its own scroll position.
+            .verticalScroll(key(settingsTab) { rememberScrollState() })
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp),
     ) {
-        Text(stringResource(R.string.nav_settings), style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
-
+      when (settingsTab) {
+        SETTINGS_TAB_MODELS -> {
         var modeVersion by remember { mutableIntStateOf(0) }
         ServerConnectionCard(
             provisioner = companionProvisioner,
@@ -867,7 +888,11 @@ private fun SettingsTab(
         )
 
         OnDeviceModelCard(onModeChanged = { modeVersion += 1 })
+        }
 
+        SETTINGS_TAB_TESTS -> ConnectionTestsSection(profileSource = profileSource, onOpenModels = { onSettingsTab(SETTINGS_TAB_MODELS) })
+
+        else -> {
         DictationLanguageCard()
 
         KeyboardBarCard()
@@ -972,8 +997,15 @@ private fun SettingsTab(
                 Text("github.com/kombifyio/SpeechKit", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
             }
         }
+        }
+      }
+    }
     }
 }
+
+private const val SETTINGS_TAB_KEYBOARD = 0
+private const val SETTINGS_TAB_MODELS = 1
+private const val SETTINGS_TAB_TESTS = 2
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable

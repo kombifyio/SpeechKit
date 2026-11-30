@@ -86,9 +86,9 @@ class FirebaseVoiceAgentDriver(
                     .setSpeechConfig(SpeechConfig(Voice(profile.voice)))
                     .setInputAudioTranscription(AudioTranscriptionConfig())
                     .setOutputAudioTranscription(AudioTranscriptionConfig())
-                    .setRealtimeInputConfig(RealtimeInputConfig.builder()
-                        .setAutomaticActivityDetection(ActivityDetectionConfig.disabled())
-                        .setActivityHandling(RealtimeInputConfig.ActivityHandling.INTERRUPT).build()).build()
+                    // Gemini's own end-of-speech detection decides when a turn is over: the hands-free
+                    // Voice Agent never sends an explicit end, and speaking over an answer interrupts it.
+                    .build()
                 val ai = FirebaseAiServices.get(context, FirebaseAiProject(profile.applicationId, profile.projectId, profile.apiKey, true, profile.debugAppCheck))
                 val live = ai.liveModel(profile.liveModel, config).connect()
                 session = live
@@ -175,20 +175,33 @@ class FirebaseVoiceAgentDriver(
     override suspend fun sendAudio(pcm: ByteArray) {
         requireCurrent(); require(pcm.size <= 64_000 && pcm.size % 2 == 0)
         val live = checkNotNull(session)
-        if (!holding) { live.sendStartActivityRealtime(); holding = true }
+        holding = true
         live.sendAudioRealtime(InlineData(pcm, "audio/pcm;rate=16000"))
     }
     override suspend fun endTurn() {
-        requireCurrent(); if (holding) { holding = false; checkNotNull(session).sendStopActivityRealtime(); queue.offer(VoiceAgentEvent.State(VoiceAgentStates.PROCESSING)) }
+        requireCurrent()
+        if (!holding) return
+        holding = false
+        // A released push-to-talk turn ends abruptly; trailing silence lets the server detect the end of speech.
+        val live = checkNotNull(session)
+        repeat(END_OF_TURN_SILENCE_FRAMES) { live.sendAudioRealtime(InlineData(ByteArray(SILENCE_FRAME_BYTES), "audio/pcm;rate=16000")) }
+        queue.offer(VoiceAgentEvent.State(VoiceAgentStates.PROCESSING))
     }
     override suspend fun sendText(text: String) { requireCurrent(); require(text.length <= 16_384); checkNotNull(session).send(text) }
     override suspend fun respondToTool(id: String, name: String, response: Map<String, Any?>) { throw UnsupportedOperationException("Tools are unavailable for Firebase Live") }
     override suspend fun advanceStep(reason: String?) { throw UnsupportedOperationException("Sequences are unavailable for Firebase Live") }
-    override suspend fun cancelReply() { requireCurrent(); if (!holding && queue.interrupt()) { checkNotNull(session).sendStartActivityRealtime(); holding = true } }
+    // Speaking over the answer interrupts it on the server; locally the queued speech is dropped at once.
+    override suspend fun cancelReply() { requireCurrent(); queue.interrupt() }
     override suspend fun stop() {
         withContext(NonCancellable) { job?.cancelAndJoin(); job = null; listener?.close(); listener = null; scope.cancel() }
         queue.finish(VoiceAgentEndReasons.CLIENT)
         stateValue.value = stateValue.value.copy(phase = VoiceAgentUiState.Phase.Ended)
+    }
+
+    private companion object {
+        /** 100 ms of 16 kHz PCM16 silence. */
+        const val SILENCE_FRAME_BYTES = 3_200
+        const val END_OF_TURN_SILENCE_FRAMES = 12
     }
 }
 
@@ -196,4 +209,5 @@ class FirebaseVoiceAgentDriver(
 suspend fun testFirebaseLiveConnection(profile: ConnectionProfile.Firebase, context: Context) {
     val driver = FirebaseVoiceAgentDriver(profile, context)
     try { driver.start() } finally { driver.stop() }
+
 }

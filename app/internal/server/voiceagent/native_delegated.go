@@ -68,11 +68,17 @@ func applyNativeDelegation(cfg *LiveConfigFrame, provider string) {
 		return
 	}
 	cfg.SystemPrompt = fmt.Sprintf(nativeDelegationPrompt, "call the function "+nativeDelegateTool+" exactly once")
-	cfg.Tools = []ToolDefinitionFrame{{
+	tool := ToolDefinitionFrame{
 		Name:        nativeDelegateTool,
 		Description: "Hands the caller's latest request to the registered agent and returns the answer to speak.",
 		Behavior:    "blocking",
-	}}
+	}
+	// Extended-thinking Live models run tools in the background and refuse a
+	// blocking declaration: leave the behavior to the provider there.
+	if strings.Contains(strings.ToLower(cfg.Model), "live-extended-thinking") {
+		tool.Behavior = ""
+	}
+	cfg.Tools = []ToolDefinitionFrame{tool}
 }
 
 // delegateTurns records the caller's transcript and starts one agent turn per

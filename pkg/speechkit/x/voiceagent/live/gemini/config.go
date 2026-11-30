@@ -248,13 +248,21 @@ func toolDefinitionsToGenAI(defs []live.ToolDefinition, model string) []*genai.T
 		if strings.TrimSpace(def.Name) == "" {
 			continue
 		}
-		functions = append(functions, &genai.FunctionDeclaration{
-			Name:                 def.Name,
-			Description:          def.Description,
-			ParametersJsonSchema: def.ParametersJSONSchema,
-			ResponseJsonSchema:   def.ResponseJSONSchema,
-			Behavior:             mapToolBehaviorForModel(def.Behavior, model),
-		})
+		declaration := &genai.FunctionDeclaration{
+			Name:        def.Name,
+			Description: def.Description,
+			Behavior:    mapToolBehaviorForModel(def.Behavior, model),
+		}
+		// A nil map stored in the SDK's any-typed schema fields would marshal as
+		// JSON null, which Gemini Live closes with 1007 ("schema at top-level
+		// must be a boolean or an object"): set the fields only when present.
+		if len(def.ParametersJSONSchema) > 0 {
+			declaration.ParametersJsonSchema = def.ParametersJSONSchema
+		}
+		if len(def.ResponseJSONSchema) > 0 {
+			declaration.ResponseJsonSchema = def.ResponseJSONSchema
+		}
+		functions = append(functions, declaration)
 	}
 	if len(functions) == 0 {
 		return nil

@@ -125,8 +125,8 @@ internal class GeminiLiveSession(private val profile: ConnectionProfile.Byok, co
                     .put("generationConfig", JSONObject().put("responseModalities", org.json.JSONArray().put("AUDIO"))
                         .put("speechConfig", JSONObject().put("voiceConfig", JSONObject().put("prebuiltVoiceConfig", JSONObject().put("voiceName", profile.voice)))))
                     .put("inputAudioTranscription", JSONObject()).put("outputAudioTranscription", JSONObject())
-                    .put("realtimeInputConfig", JSONObject().put("automaticActivityDetection", JSONObject().put("disabled", true))
-                        .put("activityHandling", "START_OF_ACTIVITY_INTERRUPTS"))
+                    // Gemini detects the end of speech itself (hands-free Voice Agent); speaking interrupts an answer.
+                    .put("realtimeInputConfig", JSONObject().put("activityHandling", "START_OF_ACTIVITY_INTERRUPTS"))
                 if (!webSocket.send(JSONObject().put("setup", setup).toString())) fail("gemini_send_failed", VoiceErrorClass.OUTAGE)
             }
             override fun onMessage(webSocket: WebSocket, text: String) {
@@ -231,15 +231,13 @@ internal class GeminiLiveSession(private val profile: ConnectionProfile.Byok, co
     override suspend fun sendAudio(pcm: ByteArray) {
         if (pcm.size > 64_000 || pcm.size % 2 != 0) { fail("gemini_overflow", VoiceErrorClass.OUTAGE); socket.cancel(); return }
         synchronized(lock) {
-            if (!holding) {
-                if (!send(JSONObject().put("realtimeInput", JSONObject().put("activityStart", JSONObject())))) return
-                holding = true
-            }
+            holding = true
             send(JSONObject().put("realtimeInput", JSONObject().put("audio", JSONObject()
                 .put("data", Base64.encodeToString(pcm, Base64.NO_WRAP)).put("mimeType", "audio/pcm;rate=16000"))))
         }
     }
-    override suspend fun endTurn() { synchronized(lock) { if (holding) { holding = false; send(JSONObject().put("realtimeInput", JSONObject().put("activityEnd", JSONObject()))); emit(VoiceAgentEvent.State(VoiceAgentStates.PROCESSING)) } } }
+    // A released push-to-talk turn flushes the stream so the server answers without waiting for more audio.
+    override suspend fun endTurn() { synchronized(lock) { if (holding) { holding = false; send(JSONObject().put("realtimeInput", JSONObject().put("audioStreamEnd", true))); emit(VoiceAgentEvent.State(VoiceAgentStates.PROCESSING)) } } }
     override suspend fun sendText(text: String) {
         if (text.length > 16_384) throw IllegalArgumentException("Text is too long")
         send(JSONObject().put("clientContent", JSONObject().put("turns", org.json.JSONArray().put(JSONObject().put("role", "user").put("parts", org.json.JSONArray().put(JSONObject().put("text", text))))).put("turnComplete", true)))
@@ -249,9 +247,7 @@ internal class GeminiLiveSession(private val profile: ConnectionProfile.Byok, co
     }
     override suspend fun cancelReply() {
         synchronized(lock) {
-            if (!holding && queue.interrupt()) {
-                if (send(JSONObject().put("realtimeInput", JSONObject().put("activityStart", JSONObject())))) holding = true
-            }
+            queue.interrupt()
         }
     }
     override suspend fun advanceStep(reason: String?) { throw UnsupportedOperationException("Sequences are unavailable for direct Gemini") }
