@@ -154,8 +154,20 @@ func failureNoticeFor(locale string) string {
 	}
 }
 
+// endReason is the reason the session reports: a fatal error frame already
+// sent decides it (writeJSONLocked puts it on the terminal frame), otherwise
+// the caller's. The log, the outcome event and OnEnd use the same value.
+func (a *Adapter) endReason(reason string) string {
+	a.writeMu.Lock()
+	defer a.writeMu.Unlock()
+	if a.failureEndReason != "" {
+		return a.failureEndReason
+	}
+	return reason
+}
+
 func (a *Adapter) sendSessionEnd(ctx context.Context, reason string) {
-	a.logSessionEnd(reason)
+	a.logSessionEnd(a.endReason(reason))
 	a.sendJSON(ctx, SessionEndFrame{
 		Type:             MsgSessionEnd,
 		EventFrameFields: a.eventFrameFields(nil, EventSessionEnd),

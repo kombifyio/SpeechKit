@@ -121,6 +121,12 @@ Experimental integrations use a separate module. Voice agents now recognize
 their adapter names when resolving supported options. Command-line and MCP
 behavior is unchanged.
 
+## 0.82.8 (2026-12-01)
+
+### Bug Fixes
+
+* **speechkit-voice:** a client-ended session reports reason client, outcome events name the build
+
 ## 0.82.7 (2026-11-30)
 
 ### Bug Fixes

@@ -194,7 +194,7 @@ func (a *Adapter) Run(parent context.Context) {
 	}()
 	defer func() {
 		if a.OnEnd != nil {
-			a.OnEnd(endReason)
+			a.OnEnd(a.endReason(endReason))
 		}
 		a.sendSessionEnd(context.WithoutCancel(parent), endReason)
 	}()
@@ -664,7 +664,10 @@ func (a *Adapter) Run(parent context.Context) {
 	case <-done:
 		// One of the pumps returned: a client disconnect, provider EOF,
 		// GoAway, or explicit MsgStop. The other pumps exit naturally
-		// when ctx cancels below.
+		// when ctx cancels below. A client that sent stop or closed its
+		// socket ended the session itself ("client", the reason the stop
+		// frame already carries); a fatal error frame sent before still
+		// wins (Adapter.endReason).
 		if budgetEnded() {
 			endReason = "voice_budget_exhausted"
 		} else if authorizationEnded() {
@@ -673,6 +676,8 @@ func (a *Adapter) Run(parent context.Context) {
 			endReason = "shutdown"
 		} else if clientGone.Load() {
 			endReason = "client_gone"
+		} else if a.dialog.clientClosed.Load() {
+			endReason = "client"
 		}
 	case <-ctx.Done():
 		if budgetEnded() {
