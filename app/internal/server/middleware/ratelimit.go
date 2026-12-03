@@ -91,6 +91,8 @@ func RateLimit(opts RateLimitOptions) Middleware {
 	if now == nil {
 		now = time.Now
 	}
+	const voiceAgentSessionsPath = "/v1/voiceagent/sessions"
+	const voiceAccountMintMultiplier = 3
 	buckets := &bucketStore{
 		perSecond:  opts.RequestsPerSecond,
 		burst:      float64(opts.Burst),
@@ -99,29 +101,47 @@ func RateLimit(opts RateLimitOptions) Middleware {
 		lru:        list.New(),
 		now:        now,
 	}
+	voiceAccounts := &bucketStore{
+		perSecond:  opts.RequestsPerSecond * voiceAccountMintMultiplier,
+		burst:      float64(opts.Burst * voiceAccountMintMultiplier),
+		maxBuckets: maxBuckets,
+		m:          map[string]*list.Element{},
+		lru:        list.New(),
+		now:        now,
+	}
 	demoQuota := newDemoQuotaStore(opts.DemoDailyQuota, now)
 	costs := normalizeEndpointCosts(opts.EndpointCosts)
 	startSweeper(opts, buckets)
+	startSweeper(opts, voiceAccounts)
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if _, public := publicSet[r.URL.Path]; public {
 				next.ServeHTTP(w, r)
 				return
 			}
-			if skipRateLimit(IdentityFromContext(r.Context())) {
+			identity := IdentityFromContext(r.Context())
+			if skipRateLimit(identity) {
 				next.ServeHTTP(w, r)
 				return
 			}
-			key := rateLimitKey(r)
 			cost := endpointCost(costs, r.Method, r.URL.Path)
+			// Enforce the per-account aggregate voice-mint cap BEFORE touching
+			// per-device buckets so rotating device IDs cannot churn the shared LRU
+			// or burn device tokens once the account cap is exhausted.
+			if r.Method == http.MethodPost && r.URL.Path == voiceAgentSessionsPath && identity.UserID != "" && identity.UserID != "service" {
+				if !voiceAccounts.allowN(identity.UserID, cost) {
+					writeRateLimitError(w)
+					return
+				}
+			}
+			key := rateLimitKey(r)
 			if !buckets.allowN(key, cost) {
 				writeRateLimitError(w)
 				return
 			}
 			if demoQuota != nil {
-				id := IdentityFromContext(r.Context())
-				if strings.EqualFold(id.Plan, "demo") {
-					if retry, ok := demoQuota.allow(id.UserID, clientIPFromRemoteAddr(r)); !ok {
+				if strings.EqualFold(identity.Plan, "demo") {
+					if retry, ok := demoQuota.allow(identity.UserID, clientIPFromRemoteAddr(r)); !ok {
 						writeDemoQuotaExceededError(w, retry)
 						return
 					}
@@ -227,6 +247,9 @@ func skipRateLimit(id Identity) bool {
 
 func rateLimitKey(r *http.Request) string {
 	id := IdentityFromContext(r.Context())
+	if r.Method == http.MethodPost && r.URL.Path == "/v1/voiceagent/sessions" && id.UserID != "" && id.DeviceID != "" && id.Source == "edge_hmac" {
+		return fmt.Sprintf("voice-mint:%q:%q", id.UserID, id.DeviceID)
+	}
 	// Audit S-4: when the entire bearer-auth surface shares one
 	// UserID="service" (the upstream service-to-service private-network
 	// pattern), keying on that single string puts every consumer in

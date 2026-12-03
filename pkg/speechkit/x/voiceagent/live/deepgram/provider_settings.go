@@ -398,6 +398,10 @@ func buildDeepgramFunctions(defs []live.ToolDefinition) []map[string]any {
 		entry := map[string]any{
 			"name":        def.Name,
 			"description": def.Description,
+			"client_side": true,
+		}
+		if def.Behavior == live.ToolBehaviorBlocking {
+			entry["defer_until_eot"] = true
 		}
 		if def.ParametersJSONSchema != nil {
 			entry["parameters"] = def.ParametersJSONSchema

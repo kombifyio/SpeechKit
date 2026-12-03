@@ -364,7 +364,8 @@ class StoredConnectionSelection(context: Context) {
             ConnectionMode.BYOK -> {
                 val id = prefs.getString(KEY_ID, null).orEmpty()
                 val apiKey = runCatching { keys.load(id) }.getOrDefault("")
-                ConnectionProfile.Byok(apiKey, prefs.getString(KEY_MODEL, null) ?: "gemini-3.8-live", prefs.getString(KEY_VOICE, null) ?: "Kore", id, selectionRevision = revision)
+                val savedModel = VoiceAgentCatalog.normalizeGeminiLiveModel(prefs.getString(KEY_MODEL, null))
+                ConnectionProfile.Byok(apiKey, savedModel, prefs.getString(KEY_VOICE, null) ?: "Kore", id, selectionRevision = revision)
             }
             ConnectionMode.FIREBASE -> if (!firebaseEnabled) OnDeviceEngine.profile(context) else ConnectionProfile.Firebase(
                 applicationId = prefs.getString(FIREBASE_APP, "").orEmpty(),
@@ -374,7 +375,7 @@ class StoredConnectionSelection(context: Context) {
                 // measured 2026-11-30) follows the current default; a model the person chose stays.
                 cloudModel = prefs.getString(FIREBASE_TEXT_MODEL, null)
                     .takeUnless { it.isNullOrBlank() || it == "gemini-3.8-flash" } ?: "gemini-3.5-flash-lite",
-                liveModel = prefs.getString(FIREBASE_LIVE_MODEL, "gemini-3.8-live").orEmpty(),
+                liveModel = VoiceAgentCatalog.normalizeGeminiLiveModel(prefs.getString(FIREBASE_LIVE_MODEL, null)),
                 voice = prefs.getString(FIREBASE_VOICE, "Kore").orEmpty(),
                 debugAppCheck = prefs.getBoolean(FIREBASE_DEBUG, false),
                 selectionRevision = revision,
@@ -469,7 +470,7 @@ class StoredConnectionSelection(context: Context) {
         }
     }
 
-    suspend fun selectByok(apiKey: String, model: String = "gemini-3.8-live", voice: String = "Kore", preference: ExecutionMode = ExecutionMode.PREFER_ENDPOINT) {
+    suspend fun selectByok(apiKey: String, model: String = VoiceAgentCatalog.defaultGeminiLiveModel(), voice: String = "Kore", preference: ExecutionMode = ExecutionMode.PREFER_ENDPOINT) {
         require(model.isNotBlank() && voice.isNotBlank()) { "Enter a Gemini model and voice" }
         val id = keys.save(apiKey)
         var oldId: String? = null

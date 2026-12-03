@@ -121,6 +121,13 @@ func (p *Provider) parseEvent(data []byte) (*live.LiveMessage, bool, error) {
 		return live.NormalizeMessageEvents(&live.LiveMessage{EventType: live.LiveEventTurnEnd, Done: true}, env.Type), false, nil
 	case "FunctionCallRequest":
 		var ev struct {
+			Functions []struct {
+				ID         string          `json:"id"`
+				Name       string          `json:"name"`
+				Arguments  json.RawMessage `json:"arguments"`
+				ClientSide *bool           `json:"client_side"`
+			} `json:"functions"`
+			// Legacy flat beta/v0 fallback fields.
 			FunctionCallID string          `json:"function_call_id"`
 			FunctionName   string          `json:"function_name"`
 			Input          json.RawMessage `json:"input"`
@@ -132,19 +139,85 @@ func (p *Provider) parseEvent(data []byte) (*live.LiveMessage, bool, error) {
 		p.turnMu.Lock()
 		p.turnEffectful = true
 		p.turnMu.Unlock()
-		args := map[string]any{}
-		if len(ev.Input) > 0 {
-			if err := json.Unmarshal(ev.Input, &args); err != nil {
-				p.log().Warn("deepgram agent: function call input not an object", "name", ev.FunctionName)
+		decodeArgs := func(raw json.RawMessage, name string) map[string]any {
+			args := map[string]any{}
+			trimmed := strings.TrimSpace(string(raw))
+			if trimmed == "" || trimmed == "null" {
+				return args
 			}
+			if strings.HasPrefix(trimmed, "\"") {
+				var encoded string
+				if err := json.Unmarshal(raw, &encoded); err == nil {
+					if strings.TrimSpace(encoded) != "" {
+						if err := json.Unmarshal([]byte(encoded), &args); err != nil {
+							p.log().Warn("deepgram agent: function call arguments string not a JSON object", "name", name)
+						}
+					}
+					return args
+				}
+			}
+			if err := json.Unmarshal(raw, &args); err != nil {
+				p.log().Warn("deepgram agent: function call input not an object", "name", name)
+			}
+			return args
+		}
+		var calls []live.ToolCall
+		if len(ev.Functions) > 0 {
+			for _, fn := range ev.Functions {
+				if fn.ClientSide != nil && !*fn.ClientSide {
+					continue
+				}
+				calls = append(calls, live.ToolCall{
+					ID:   fn.ID,
+					Name: fn.Name,
+					Args: decodeArgs(fn.Arguments, fn.Name),
+				})
+			}
+			if len(calls) == 0 {
+				return nil, true, nil
+			}
+		} else {
+			calls = []live.ToolCall{{
+				ID:   ev.FunctionCallID,
+				Name: ev.FunctionName,
+				Args: decodeArgs(ev.Input, ev.FunctionName),
+			}}
 		}
 		return live.NormalizeMessageEvents(&live.LiveMessage{
 			EventType: live.LiveEventToolCall,
-			ToolCalls: []live.ToolCall{{
-				ID:   ev.FunctionCallID,
-				Name: ev.FunctionName,
-				Args: args,
-			}},
+			ToolCalls: calls,
+		}, env.Type), false, nil
+	case "FunctionCallCancelled":
+		var ev struct {
+			Functions []struct {
+				ID string `json:"id"`
+			} `json:"functions"`
+			FunctionCallID string `json:"function_call_id"`
+			ID             string `json:"id"`
+		}
+		if err := json.Unmarshal(data, &ev); err != nil {
+			return nil, false, fmt.Errorf("deepgram agent: decode function cancellation: %w", err)
+		}
+		ids := make([]string, 0, len(ev.Functions)+1)
+		for _, fn := range ev.Functions {
+			if id := strings.TrimSpace(fn.ID); id != "" {
+				ids = append(ids, id)
+			}
+		}
+		if len(ids) == 0 {
+			for _, candidate := range []string{ev.FunctionCallID, ev.ID} {
+				if id := strings.TrimSpace(candidate); id != "" {
+					ids = append(ids, id)
+					break
+				}
+			}
+		}
+		if len(ids) == 0 {
+			return nil, true, nil
+		}
+		return live.NormalizeMessageEvents(&live.LiveMessage{
+			EventType:               live.LiveEventToolCall,
+			ToolCallCancellationIDs: ids,
 		}, env.Type), false, nil
 	case "Error":
 		var ev struct {
@@ -319,6 +392,7 @@ func (p *Provider) injectionRefused() (*live.LiveMessage, bool, error) {
 	}
 	p.turnMu.Unlock()
 	if !reasking {
+		p.log().Warn("deepgram agent: message injection refused")
 		return nil, true, nil
 	}
 	p.log().Warn("deepgram agent: re-asked turn refused by the agent")

@@ -20,13 +20,13 @@ import (
 	"github.com/kombifyio/SpeechKit/pkg/speechkit/speaker"
 )
 
-// googleSTTScope is the OAuth scope required for Cloud Speech-to-Text.
 // Default environment-variable names for Google credentials. A host may
-// override them per provider through SetStreamingCredentialEnvs; these are
-// the fallbacks used when it does not.
+// override the JSON and file names through SetStreamingCredentialEnvs.
+// Ambient discovery is a process-level opt-in.
 const (
 	envGoogleSTTAPIKey          = "SPEECHKIT_GOOGLE_STT_API_KEY"
 	envGoogleSTTCredentialsJSON = "SPEECHKIT_GOOGLE_STT_CREDENTIALS_JSON"
+	envGoogleSTTCredentials     = "SPEECHKIT_GOOGLE_STT_CREDENTIALS"
 	envGoogleApplicationCreds   = "GOOGLE_APPLICATION_CREDENTIALS"
 	envGoogleCloudSTTAPIKey     = "GOOGLE_CLOUD_STT_API_KEY"
 	envGoogleLegacySTTAPIKey    = "GOOGLE_STT_API_KEY"
@@ -40,6 +40,7 @@ const (
 	maxGoogleChannels     = 8
 )
 
+// googleSTTScope is the OAuth scope required for Cloud Speech-to-Text.
 const googleSTTScope = "https://www.googleapis.com/auth/cloud-platform"
 
 // StartSpeakerStream opens a Google Cloud Speech-to-Text v2 StreamingRecognize
@@ -248,7 +249,8 @@ func googleLinear16Decoding(sampleRateHz, channels int) (*speechpb.ExplicitDecod
 // resolveGoogleStreamingCredentials loads OAuth credentials for v2 streaming:
 // an inline service-account JSON (SPEECHKIT_GOOGLE_STT_CREDENTIALS_JSON) if
 // present, otherwise Application Default Credentials (GOOGLE_APPLICATION_CREDENTIALS
-// file path or ambient ADC). SPEECHKIT_GOOGLE_STT_API_KEY is batch REST only and
+// file path or explicit SPEECHKIT_GOOGLE_STT_CREDENTIALS=ambient opt-in).
+// SPEECHKIT_GOOGLE_STT_API_KEY is batch REST only and
 // is never sufficient for v2 streaming.
 func (p *Provider) resolveGoogleStreamingCredentials() (*auth.Credentials, error) {
 	credentialsJSONEnv := stt.FirstNonEmptyTrimmed(p.STTCredentialsJSONEnv, envGoogleSTTCredentialsJSON)
@@ -282,8 +284,8 @@ func (p *Provider) resolveGoogleStreamingCredentials() (*auth.Credentials, error
 		return creds, nil
 	}
 
-	return nil, fmt.Errorf("google stt v2 streaming transcription requires service-account/ADC credentials via %s or %s; %s is batch REST only",
-		credentialsJSONEnv, applicationCredentialsEnv, envGoogleSTTAPIKey)
+	return nil, fmt.Errorf("google stt v2 streaming transcription requires service-account/ADC credentials via %s, %s or %s=ambient; %s is batch REST only",
+		credentialsJSONEnv, applicationCredentialsEnv, envGoogleSTTCredentials, envGoogleSTTAPIKey)
 }
 
 // googleCredentialType reads the "type" field a Google credential JSON
@@ -304,6 +306,9 @@ func googleCredentialType(raw string) (credentials.CredType, error) {
 }
 
 func googleStreamingCredentialsPresent(resolver stt.SecretResolver, applicationCredentialsEnv, credentialsJSONEnv string) bool {
+	if strings.TrimSpace(os.Getenv(envGoogleSTTCredentials)) == "ambient" {
+		return true
+	}
 	applicationCredentialsEnv = stt.FirstNonEmptyTrimmed(applicationCredentialsEnv, envGoogleApplicationCreds)
 	credentialsJSONEnv = stt.FirstNonEmptyTrimmed(credentialsJSONEnv, envGoogleSTTCredentialsJSON)
 	if value, ok := os.LookupEnv(applicationCredentialsEnv); ok {
@@ -325,13 +330,14 @@ const (
 	EnvCloudAPIKey            = envGoogleCloudSTTAPIKey
 	EnvLegacyAPIKey           = envGoogleLegacySTTAPIKey
 	EnvCredentialsJSON        = envGoogleSTTCredentialsJSON
+	EnvCredentials            = envGoogleSTTCredentials
 	EnvApplicationCredentials = envGoogleApplicationCreds
 )
 
 // StreamingCredentialsPresent reports whether service-account or ADC
 // credentials are configured for streaming recognition under the default env
-// names, consulting the process environment and the process-wide secret
-// resolver. Batch transcription only needs an API key and is unaffected.
+// names, or ambient ADC is explicitly enabled in the process environment.
+// Batch transcription only needs an API key and is unaffected.
 // Use (*Provider).StreamingCredentialsPresent to honour a per-instance
 // resolver and custom env names.
 func StreamingCredentialsPresent() bool {

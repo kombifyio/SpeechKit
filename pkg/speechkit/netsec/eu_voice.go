@@ -9,11 +9,15 @@ import (
 	"github.com/kombifyio/SpeechKit/internal/dataprofilev1"
 )
 
+// DataProfileEU reports whether the request context carries the EU data
+// profile.
 func DataProfileEU(ctx context.Context) bool {
 	profile, ok := dataprofile.FromContext(ctx)
 	return ok && profile.EU()
 }
 
+// EUVoiceProfileError returns an error when an EU profile would run a cloud
+// voice under a zero-retention setting, and nil otherwise.
 func EUVoiceProfileError(ctx context.Context) error {
 	profile, ok := dataprofile.FromContext(ctx)
 	if ok && profile.EU() && profile.Zero() {
@@ -22,10 +26,12 @@ func EUVoiceProfileError(ctx context.Context) error {
 	return nil
 }
 
+// EUVoiceClient clones client and restricts redirects to the original HTTPS
+// host, so a regional voice provider cannot redirect egress elsewhere.
 func EUVoiceClient(client *http.Client) *http.Client {
-	copy := *client
+	clone := *client
 	previous := client.CheckRedirect
-	copy.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+	clone.CheckRedirect = func(req *http.Request, via []*http.Request) error {
 		if len(via) == 0 || len(via) >= 10 || !strings.EqualFold(req.URL.Scheme, "https") || !strings.EqualFold(req.URL.Host, via[0].URL.Host) {
 			return fmt.Errorf("netsec: regional voice redirect rejected")
 		}
@@ -39,5 +45,5 @@ func EUVoiceClient(client *http.Client) *http.Client {
 		}
 		return nil
 	}
-	return &copy
+	return &clone
 }

@@ -311,7 +311,7 @@ export class VoiceAgentSession {
       return;
     }
     if (bytes + (this.socket.bufferedAmount ?? 0) > this.maxOutboundBytes) {
-      this.fail("voice_buffer_overflow");
+      if (typeof data === "string") this.fail("voice_buffer_overflow");
       return;
     }
     try {
@@ -539,7 +539,7 @@ export async function mintSessionTicket(options: MintSessionTicketOptions): Prom
 
 export const MAX_CONTROL_BYTES = 65_536;
 export const MAX_OUTBOUND_BYTES = 64_000; // Two seconds of 16 kHz S16 microphone audio.
-export const MAX_PLAYBACK_BYTES = 96_000; // Two seconds of 24 kHz S16 playback.
+export const MAX_PLAYBACK_BYTES = 2_880_000; // Sixty seconds of 24 kHz S16 playback.
 
 export class VoiceAgentClientError extends Error {
   constructor(

@@ -8,6 +8,29 @@ import (
 	"github.com/kombifyio/SpeechKit/pkg/speechkit/voiceagent/live"
 )
 
+func TestInjectAgentMessage(t *testing.T) {
+	provider, frames := thinkRecoveryPeer(t)
+	for _, behavior := range []string{"", "default", "queue", "interrupt"} {
+		if err := provider.InjectAgentMessage("result", behavior); err != nil {
+			t.Fatal(err)
+		}
+		frame := nextFrame(t, frames)
+		want := behavior
+		if want == "" {
+			want = "queue"
+		}
+		if frame["type"] != "InjectAgentMessage" || frame["content"] != "result" || frame["behavior"] != want {
+			t.Fatalf("unexpected frame: %#v", frame)
+		}
+	}
+	if err := provider.InjectAgentMessage("result", "invalid"); err == nil {
+		t.Fatal("invalid behavior accepted")
+	}
+	if msg, swallowed := mustParse(t, provider, map[string]any{"type": "InjectionRefused"}); !swallowed || msg != nil {
+		t.Fatal("refusal was not swallowed")
+	}
+}
+
 func TestDeepgramParseConversationText(t *testing.T) {
 	t.Parallel()
 	p := &Provider{}
@@ -101,13 +124,56 @@ func TestDeepgramParseError(t *testing.T) {
 func TestDeepgramParseFunctionCall(t *testing.T) {
 	t.Parallel()
 	p := &Provider{}
+	// Deepgram V1 FunctionCallRequest schema: functions[] with JSON-string arguments + client_side.
+	v1Frame := mustMarshal(t, map[string]any{
+		"type": "FunctionCallRequest",
+		"functions": []map[string]any{
+			{
+				"id":          "call_v1",
+				"name":        "ask_companion",
+				"arguments":   `{"request":"Check homelab status"}`,
+				"client_side": true,
+			},
+			{
+				"id":          "call_server",
+				"name":        "server_only",
+				"arguments":   `{}`,
+				"client_side": false,
+			},
+		},
+	})
+	msg, swallow, err := p.parseEvent(v1Frame)
+	if err != nil || swallow {
+		t.Fatalf("V1 FunctionCallRequest: swallow=%v err=%v", swallow, err)
+	}
+	if len(msg.ToolCalls) != 1 {
+		t.Fatalf("expected 1 client-side tool call, got %d (%+v)", len(msg.ToolCalls), msg.ToolCalls)
+	}
+	if msg.EventType != live.LiveEventToolCall || msg.ProviderMetadata["provider_event"] != "FunctionCallRequest" {
+		t.Fatalf("V1 tool call event metadata mismatch: %+v", msg)
+	}
+	if tc := msg.ToolCalls[0]; tc.ID != "call_v1" || tc.Name != "ask_companion" || tc.Args["request"] != "Check homelab status" {
+		t.Errorf("V1 tool call mismatch: %+v", tc)
+	}
+
+	// FunctionCallCancelled surfaces ToolCallCancellationIDs for barge-in cancellation.
+	cancelFrame := mustMarshal(t, map[string]any{
+		"type":             "FunctionCallCancelled",
+		"function_call_id": "call_v1",
+	})
+	cancelMsg, swallow, err := p.parseEvent(cancelFrame)
+	if err != nil || swallow || cancelMsg == nil || len(cancelMsg.ToolCallCancellationIDs) != 1 || cancelMsg.ToolCallCancellationIDs[0] != "call_v1" {
+		t.Fatalf("FunctionCallCancelled mismatch: msg=%+v swallow=%v err=%v", cancelMsg, swallow, err)
+	}
+
+	// Legacy flat FunctionCallRequest fallback remains supported.
 	frame := mustMarshal(t, map[string]any{
 		"type":             "FunctionCallRequest",
 		"function_call_id": "call_1",
 		"function_name":    "get_time",
 		"input":            map[string]any{"zone": "UTC"},
 	})
-	msg, swallow, err := p.parseEvent(frame)
+	msg, swallow, err = p.parseEvent(frame)
 	if err != nil || swallow {
 		t.Fatalf("FunctionCallRequest: swallow=%v err=%v", swallow, err)
 	}
@@ -131,16 +197,30 @@ func TestDeepgramBuildSettingsManagedThink(t *testing.T) {
 	if _, err := (&Provider{}).thinkRoute(); err != ErrThinkNotConfigured {
 		t.Fatalf("bare provider route error = %v, want ErrThinkNotConfigured", err)
 	}
-	// Explicit provider/model override without an endpoint stays managed.
+	// Explicit provider/model override without an endpoint stays managed,
+	// and blocking client tools carry client_side + defer_until_eot.
 	p := &Provider{}
 	p.ConfigureThink("anthropic", "claude-haiku", "", "")
-	think := deepgramThinkFromSettings(t, p.buildSettings(live.LiveConfig{}))
+	think := deepgramThinkFromSettings(t, p.buildSettings(live.LiveConfig{
+		Tools: []live.ToolDefinition{{
+			Name:        "ask_companion",
+			Description: "Ask Companion",
+			Behavior:    "blocking",
+			ParametersJSONSchema: map[string]any{
+				"type": "object",
+			},
+		}},
+	}))
 	provider := think["provider"].(map[string]any)
 	if provider["type"] != "anthropic" || provider["model"] != "claude-haiku" {
 		t.Errorf("configured managed think mismatch: %#v", provider)
 	}
 	if _, hasEndpoint := think["endpoint"]; hasEndpoint {
 		t.Errorf("override without endpoint must stay managed, got %#v", think["endpoint"])
+	}
+	fns, ok := think["functions"].([]map[string]any)
+	if !ok || len(fns) != 1 || fns[0]["client_side"] != true || fns[0]["defer_until_eot"] != true {
+		t.Errorf("blocking tool must set client_side and defer_until_eot: %#v", think["functions"])
 	}
 }
 

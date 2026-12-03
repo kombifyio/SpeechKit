@@ -11,6 +11,7 @@ import (
 type mockGeminiSession struct {
 	realtimeInputs []genai.LiveRealtimeInput
 	toolResponses  []genai.LiveToolResponseInput
+	contextUpdates []genai.LiveClientContextUpdate
 	receiveMessage *genai.LiveServerMessage
 	receiveErr     error
 	closeCount     int
@@ -23,6 +24,11 @@ func (m *mockGeminiSession) SendRealtimeInput(input genai.LiveRealtimeInput) err
 
 func (m *mockGeminiSession) SendToolResponse(input genai.LiveToolResponseInput) error {
 	m.toolResponses = append(m.toolResponses, input)
+	return nil
+}
+
+func (m *mockGeminiSession) SendContextUpdate(input genai.LiveClientContextUpdate) error {
+	m.contextUpdates = append(m.contextUpdates, input)
 	return nil
 }
 
@@ -265,5 +271,127 @@ func TestShouldTryFallback(t *testing.T) {
 					tt.primary, tt.fallback, got, tt.want)
 			}
 		})
+	}
+}
+
+func TestGeminiLiveUpdateInstructionsSendsContextUpdate(t *testing.T) {
+	mockSession := &mockGeminiSession{}
+	provider := &Provider{
+		session: mockSession,
+		lastConfig: &live.LiveConfig{
+			Model:           "gemini-4-live",
+			Locale:          "de-DE",
+			FrameworkPrompt: "Initial role.",
+			Policies: live.LivePolicies{
+				Thinking: live.ThinkingPolicy{
+					Enabled:       true,
+					ThinkingLevel: live.ThinkingLevelLow,
+				},
+			},
+		},
+	}
+
+	if err := provider.UpdateInstructions(context.Background(), live.LiveConfig{
+		FrameworkPrompt: "Updated specialist role.",
+		Tools:           []live.ToolDefinition{{Name: "check_status", Description: "Check status"}},
+	}); err != nil {
+		t.Fatalf("update instructions: %v", err)
+	}
+
+	if len(mockSession.contextUpdates) != 1 {
+		t.Fatalf("expected 1 context update, got %d", len(mockSession.contextUpdates))
+	}
+	if len(mockSession.realtimeInputs) != 0 {
+		t.Fatalf("expected no SendText fallback for gemini-4-live, got %d realtime inputs", len(mockSession.realtimeInputs))
+	}
+	update := mockSession.contextUpdates[0]
+	if got := joinContentText(update.SystemInstruction); got == "" || got == "Initial role." {
+		t.Fatalf("system instruction = %q, want updated specialist role", got)
+	}
+	if update.Tools == nil || len(update.Tools.Tools) != 1 || len(update.Tools.Tools[0].FunctionDeclarations) != 1 {
+		t.Fatalf("context update tools = %#v, want 1 tool declaration", update.Tools)
+	}
+	if got := update.Tools.Tools[0].FunctionDeclarations[0].Behavior; got != genai.BehaviorNonBlocking {
+		t.Fatalf("context update tool behavior = %q, want %q when thinking is enabled", got, genai.BehaviorNonBlocking)
+	}
+
+	// Updating instructions without specifying Tools omits Tools on the wire so
+	// existing tools stay intact.
+	if err := provider.UpdateInstructions(context.Background(), live.LiveConfig{
+		FrameworkPrompt: "Second role.",
+	}); err != nil {
+		t.Fatalf("second update instructions: %v", err)
+	}
+	if len(mockSession.contextUpdates) != 2 {
+		t.Fatalf("expected 2 context updates, got %d", len(mockSession.contextUpdates))
+	}
+	if mockSession.contextUpdates[1].Tools != nil {
+		t.Fatalf("expected nil Tools when cfg.Tools is omitted, got %#v", mockSession.contextUpdates[1].Tools)
+	}
+}
+
+func TestGeminiLiveUpdateInstructionsFallsBackToSendTextOnLegacy38(t *testing.T) {
+	mockSession := &mockGeminiSession{}
+	provider := &Provider{
+		session: mockSession,
+		lastConfig: &live.LiveConfig{
+			Model:           "gemini-3.8-live",
+			FrameworkPrompt: "Initial role.",
+		},
+	}
+
+	if err := provider.UpdateInstructions(context.Background(), live.LiveConfig{
+		FrameworkPrompt: "Updated specialist role.",
+	}); err != nil {
+		t.Fatalf("update instructions on legacy 3.8: %v", err)
+	}
+	if len(mockSession.contextUpdates) != 0 {
+		t.Fatalf("expected no contextUpdate on gemini-3.8-live, got %d", len(mockSession.contextUpdates))
+	}
+	if len(mockSession.realtimeInputs) != 1 || mockSession.realtimeInputs[0].Text == "" {
+		t.Fatalf("expected SendText fallback on gemini-3.8-live, got %#v", mockSession.realtimeInputs)
+	}
+}
+
+func TestGeminiLiveSendVideoUsesRealtimeInput(t *testing.T) {
+	mockSession := &mockGeminiSession{}
+	provider := &Provider{session: mockSession}
+
+	if err := provider.SendVideo("", []byte{0xff, 0xd8, 0xff}); err != nil {
+		t.Fatalf("send video: %v", err)
+	}
+	if len(mockSession.realtimeInputs) != 1 || mockSession.realtimeInputs[0].Video == nil {
+		t.Fatalf("expected video realtime input, got %#v", mockSession.realtimeInputs)
+	}
+	video := mockSession.realtimeInputs[0].Video
+	if video.MIMEType != "image/jpeg" || len(video.Data) != 3 {
+		t.Fatalf("video blob = %#v", video)
+	}
+	if err := provider.SendVideo("image/png", nil); err == nil {
+		t.Fatal("expected error for empty video data")
+	}
+}
+
+func TestGeminiLiveReceiveSurfacesInteractionStatusAndWaitingForInput(t *testing.T) {
+	mockSession := &mockGeminiSession{
+		receiveMessage: &genai.LiveServerMessage{
+			ServerContent: &genai.LiveServerContent{
+				TurnComplete:      true,
+				InteractionStatus: genai.InteractionStatusInProgress,
+				WaitingForInput:   true,
+			},
+		},
+	}
+	provider := &Provider{session: mockSession, resume: live.NewResumeHandle()}
+
+	msg, err := provider.Receive(context.Background())
+	if err != nil {
+		t.Fatalf("receive: %v", err)
+	}
+	if got := msg.ProviderMetadata["interaction_status"]; got != string(genai.InteractionStatusInProgress) {
+		t.Fatalf("interaction_status = %v, want %q", got, genai.InteractionStatusInProgress)
+	}
+	if got := msg.ProviderMetadata["waiting_for_input"]; got != true {
+		t.Fatalf("waiting_for_input = %v, want true", got)
 	}
 }

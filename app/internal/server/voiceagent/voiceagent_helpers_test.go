@@ -207,8 +207,9 @@ func startDelegatedAdapterEnv(
 					// An own endpoint is authorized by its own binding and
 					// signature over a delegated credential; a registered
 					// agent is authorized by its lease.
-					EndpointBinding:   endpointBinding,
-					EndpointSignature: endpointSignature,
+					EndpointBinding:     endpointBinding,
+					EndpointSignature:   endpointSignature,
+					CredentialExpiresAt: expiry,
 				},
 				DelegatedCredential: boundTestToken(expiry),
 				VoiceBudget: wssession.VoiceBudget{

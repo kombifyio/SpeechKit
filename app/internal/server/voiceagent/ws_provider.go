@@ -34,6 +34,10 @@ type LiveProviderAdapter interface {
 	Name() string
 }
 
+type LiveAgentMessageInjector interface {
+	InjectAgentMessage(text, behavior string) error
+}
+
 // LiveInstructionUpdater is implemented by providers that can update their
 // active host instructions without treating the update as a user turn.
 type LiveInstructionUpdater interface {
@@ -74,6 +78,13 @@ type LivePendingResponse interface {
 // test double doesn't need to depend on the kernel's concrete LiveConfig
 // (which may embed provider-specific types).
 type LiveConfigFrame struct {
+	KnowledgeBriefing string
+	KnowledgeKeyterms []string
+	WikiEndpoint      string
+	DefaultSpaceSlug  string
+	// ThinkMode is "" or "managed" (the vendor's own model) or "platform" (the owner's platform mode reasons
+	// through the Gateway; Deepgram and AssemblyAI only).
+	ThinkMode             string                              `json:"think_mode,omitempty"`
 	TurnReceiptStart      func(context.Context, string) error `json:"-"`
 	TurnReceiptDispatched func(string)                        `json:"-"`
 	TurnReceiptDone       func(string)                        `json:"-"`
@@ -127,7 +138,19 @@ type LiveConfigFrame struct {
 	SilenceDurationMs int32
 	ActivityHandling  string
 	TurnCoverage      string
-	Speaker           speaker.Options
+	// Thinking, affective dialog, context compression and proactivity
+	// settings resolved from [voice_agent], persona role and start.thinking.
+	EnableAffectiveDialog           bool
+	ProactiveAudio                  bool
+	ProactiveVideo                  bool
+	ThinkingEnabled                 bool
+	IncludeThoughts                 bool
+	ThinkingBudget                  int32
+	ThinkingLevel                   string
+	ContextCompressionEnabled       bool
+	ContextCompressionTriggerTokens int64
+	ContextCompressionTargetTokens  int64
+	Speaker                         speaker.Options
 	// Keyterms bias the provider's input transcription towards the
 	// session's vocabulary (see VocabularyResolver); providers without a
 	// keyterm field ignore them.
@@ -192,23 +215,24 @@ type LiveConfigFrame struct {
 // adapter relays to the client. Matching field names keep the translation
 // trivial.
 type LiveMessage struct {
-	EventType              string
-	EventTypes             []string
-	ProviderMetadata       map[string]any
-	Audio                  []byte
-	Done                   bool
-	OutputTranscript       string
-	OutputTranscriptDone   bool
-	InputTranscript        string
-	InputTranscriptDone    bool
-	InputSpeakerLabel      string
-	InputPersonID          string
-	InputDisplayName       string
-	InputSpeakerConfidence float64
-	ToolCalls              []ToolCall
-	Interrupted            bool
-	GoAway                 bool
-	SessionResumable       bool
+	EventType               string
+	EventTypes              []string
+	ProviderMetadata        map[string]any
+	Audio                   []byte
+	Done                    bool
+	OutputTranscript        string
+	OutputTranscriptDone    bool
+	InputTranscript         string
+	InputTranscriptDone     bool
+	InputSpeakerLabel       string
+	InputPersonID           string
+	InputDisplayName        string
+	InputSpeakerConfidence  float64
+	ToolCalls               []ToolCall
+	ToolCallCancellationIDs []string
+	Interrupted             bool
+	GoAway                  bool
+	SessionResumable        bool
 	// ErrorCode reports a failed turn (cascaded pipeline); the adapter sends
 	// it as an error frame with ErrorMessage, never as transcript text.
 	ErrorCode    string

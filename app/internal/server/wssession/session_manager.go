@@ -102,6 +102,10 @@ type VoicePrefs struct {
 // session mint to the ticket-authenticated WebSocket. Lease and endpoint are
 // memory-only and are never included in tickets, API responses, or logs.
 type VoiceAgentBinding struct {
+	KnowledgeBriefing            string
+	KnowledgeKeyterms            []string
+	WikiEndpoint                 string
+	DefaultSpaceSlug             string
 	TargetAgentID                string
 	Endpoint                     string
 	Lease                        string
@@ -135,6 +139,11 @@ type VoiceBudget struct {
 	ReservationID string
 	ExpiresAt     int64
 	ReceiptToken  string `json:"-"`
+	// Deferred marks a prepared admission that holds no minutes: ExpiresAt is
+	// the end of the window in which the conversation may start. The session
+	// adapter activates the reservation at conversation start and runs on the
+	// activated, shorter grant only.
+	Deferred bool
 }
 
 // Options configures a SessionManager.
@@ -369,6 +378,10 @@ func (m *SessionManager) SetVoiceBudgetRenewer(id string, renew func(VoiceBudget
 // first, so a replayed grant fails with ErrVoiceBudgetUnavailable before any
 // other check; every other error leaves the claimed reservation unadopted.
 func (m *SessionManager) RenewVoiceBudget(id string, owner Identity, budget VoiceBudget) error {
+	// A prepared admission only starts a conversation; it never extends one.
+	if budget.Deferred {
+		return ErrVoiceBudgetUnavailable
+	}
 	m.mu.Lock()
 	if err := m.claimVoiceBudgetLocked(budget); err != nil {
 		m.mu.Unlock()
@@ -1010,6 +1023,10 @@ func (m *SessionManager) admissionReady() error {
 // ReserveExternal shares ordinary prepared/device/account caps and reservation
 // replay protection. The caller installs the durable deadline with SetExternalExpiry.
 func (m *SessionManager) ReserveExternal(id string, owner Identity, budget VoiceBudget, stop func()) error {
+	// External (remote) media has no conversation-start activation.
+	if budget.Deferred {
+		return ErrVoiceBudgetUnavailable
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if _, exists := m.sessions[id]; exists {
@@ -1040,6 +1057,9 @@ func (m *SessionManager) StartExternal(id string) error {
 // ClaimExternalBudget shares the ordinary renewal claim guard. A durable
 // journal reservation key additionally prevents replay across process restart.
 func (m *SessionManager) ClaimExternalBudget(budget VoiceBudget) error {
+	if budget.Deferred {
+		return ErrVoiceBudgetUnavailable
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return m.claimVoiceBudgetLocked(budget)

@@ -443,6 +443,10 @@ func (h *Handler) renewSession(w http.ResponseWriter, r *http.Request, sessionID
 		httpx.WriteError(w, http.StatusForbidden, "voice_budget_required", "Reserve Voice quota through the edge before renewing a voice session.")
 		return
 	}
+	if budget.Deferred {
+		httpx.WriteError(w, http.StatusConflict, "voice_budget_not_renewable", "Deferred voice reservations cannot renew an active session.")
+		return
+	}
 	binding := middleware.VoiceAgentBindingFromContext(r.Context())
 	refuse := func() {
 		//nolint:contextcheck // Settlement must outlive the request; the reporter uses a bounded service context.

@@ -85,6 +85,12 @@ type Adapter struct {
 	// OnStart claims active conversation capacity before provider admission.
 	// A pre-dialed socket waiting for start remains a prepared session.
 	OnStart func() error
+	// ActivateVoiceBudget activates a prepared (deferred) Voice reservation
+	// when the conversation actually starts: after the start frame, active
+	// admission and wake verification, immediately before provider media. A
+	// prepared session that never starts holds no minutes. Nil refuses every
+	// deferred reservation.
+	ActivateVoiceBudget func(context.Context, wssession.Identity, wssession.VoiceBudget) (VoiceBudgetGrant, error)
 	// OnUsage receives the provider-connected duration exactly once. It is
 	// registered only after Connect succeeds, so pending tickets and failed
 	// provider handshakes are never billed.
@@ -155,6 +161,38 @@ func (a *Adapter) voiceSegmentUsage(segment voiceBudgetSegment) VoiceUsage {
 	return VoiceUsage{SessionID: a.Session.ID, AISessionID: a.Session.AISessionID, Provider: segment.provider,
 		Duration: segment.duration, OwnerUserID: a.Session.Owner.UserID, OwnerOrgID: a.Session.Owner.OrgID,
 		ReservationID: segment.budget.ReservationID, ReceiptToken: segment.budget.ReceiptToken, Segment: segment.segment}
+}
+
+// activateVoiceBudget holds the minutes of a prepared reservation from now and
+// moves the live deadline onto the validated grant. It returns the fatal error
+// to send, or "" once the conversation may use media. Every failure leaves the
+// session without media; the final receipt settles the hold at zero.
+func (a *Adapter) activateVoiceBudget(ctx context.Context, lease *voiceBudgetLease) (code, message string) {
+	const unavailable, exhausted = "voice_budget_unavailable", "voice_budget_exhausted"
+	failed := func(err error) (string, string) {
+		if errors.Is(err, ErrVoiceActivationExhausted) {
+			return exhausted, "Your voice minutes are used up. Nothing was started."
+		}
+		return unavailable, "Voice minutes could not be activated."
+	}
+	if a.ActivateVoiceBudget == nil || lease == nil {
+		return failed(ErrVoiceActivationUnavailable)
+	}
+	activateCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	grant, err := a.ActivateVoiceBudget(activateCtx, a.Session.Owner, a.Session.VoiceBudget)
+	if err != nil {
+		return failed(err)
+	}
+	now := a.now()
+	activated, err := activatedVoiceBudget(a.Session.VoiceBudget, grant, now)
+	if err != nil {
+		return failed(err)
+	}
+	if err := lease.activate(activated, now); err != nil {
+		return failed(err)
+	}
+	return "", ""
 }
 
 // Run blocks until the session ends. The first frame from the client MUST be
@@ -313,11 +351,25 @@ func (a *Adapter) Run(parent context.Context) {
 	if a.Provider == nil {
 		requested := start.Provider
 		mediaProvider := normalizeProviderName(start.MediaProvider)
-		if mediaProvider == "openai" {
-			// OpenAI native media is GPT-Live with client delegation; the
-			// Realtime model would reason on its own.
-			mediaProvider = "gpt-live"
-			start.Model = gptLiveModel(start.Model)
+		if mediaProvider == "" && a.native != nil && a.Session != nil && a.Session.VoiceAgentBinding.TargetAgentID != "" && a.Session.VoiceAgentBinding.DirectEndpoint == nil && a.Session.VoiceBudget.ReservationID != "" && a.Session.VoiceAgentBinding.ConsentVerified && a.Session.VoiceAgentBinding.CloudProcessing {
+			candidate := normalizeProviderName(requested)
+			if candidate == "kombify-agent" {
+				candidate = voiceAgentProviderForModel(a.Session.VoicePrefs.VAModel)
+				if candidate != "cascaded" {
+					if _, ok := a.Providers[candidate]; !ok || !delegatedNativeProvider(candidate) {
+						candidate = normalizeProviderName(a.DefaultProvider)
+					}
+				}
+			}
+			if candidate == "cascaded" {
+				requested = "kombify-agent"
+			}
+			if candidate == "assemblyai" && (!a.Session.VoiceAgentBinding.VoiceAgentRecording || !validRecordingStamp(a.Session.VoiceAgentBinding.VoiceAgentRecordingUpdatedAt)) {
+				candidate = ""
+			}
+			if factory, ok := a.Providers[candidate]; ok && factory != nil && delegatedNativeProvider(candidate) {
+				mediaProvider = candidate
+			}
 		}
 		if mediaProvider != "" {
 			if a.Session == nil || (a.Session.VoiceAgentBinding.TargetAgentID == "" && a.Session.VoiceAgentBinding.DirectEndpoint == nil) || a.Session.VoiceBudget.ReservationID == "" || (mediaProvider != "assemblyai" && mediaProvider != "deepgram" && !delegatedNativeProvider(mediaProvider)) || a.native == nil {
@@ -330,9 +382,6 @@ func (a *Adapter) Run(parent context.Context) {
 			a.sendFatalError(ctx, "native_voice_binding_required", "Own endpoint Voice requires the selected native speech provider.")
 			return
 		}
-		// A session with no registered agent and no own endpoint reasons in its owner's default model mode
-		// (mode_chat.go): whichever media provider it runs on, the provider carries speech and turn
-		// detection and never a model of its own. Providers that cannot delegate their thinking are refused.
 		var modeBinding wssession.VoiceAgentBinding
 		if a.Session != nil {
 			modeBinding = a.Session.VoiceAgentBinding
@@ -344,13 +393,9 @@ func (a *Adapter) Run(parent context.Context) {
 			if effective == "" {
 				effective = normalizeProviderName(a.DefaultProvider)
 			}
-			if effective == "openai" {
-				effective = "gpt-live" // The Realtime model would reason on its own.
-				start.Model = gptLiveModel(start.Model)
-			}
 			switch {
 			case effective == "cascaded":
-			case (effective == "deepgram" || effective == "assemblyai" || delegatedNativeProvider(effective)) && a.native != nil:
+			case delegatedNativeProvider(effective):
 				modeMedia, requested = effective, effective
 			default:
 				a.sendFatalError(ctx, "provider_unavailable", "The selected voice provider cannot reason in your model mode.")
@@ -363,13 +408,13 @@ func (a *Adapter) Run(parent context.Context) {
 			return
 		}
 		a.Provider = provider
-		if modeMedia != "" {
-			a.Provider = &registeredNativeProvider{LiveProviderAdapter: provider, sessions: a.native, provider: modeMedia, mode: true}
-		} else if cascadedMode, ok := provider.(*CascadedProvider); ok && modeOnly && cascadedMode.slot != nil {
-			a.modeSlot = cascadedMode.slot
-		} else if modeOnly {
-			a.sendFatalError(ctx, "provider_unavailable", "The selected voice provider cannot reason in your model mode.")
-			return
+		if modeOnly && modeMedia == "" {
+			if cascadedMode, ok := provider.(*CascadedProvider); ok && cascadedMode.slot != nil {
+				a.modeSlot = cascadedMode.slot
+			} else {
+				a.sendFatalError(ctx, "provider_unavailable", "The selected voice provider cannot reason in your model mode.")
+				return
+			}
 		}
 		if mediaProvider != "" {
 			a.Provider = &registeredNativeProvider{LiveProviderAdapter: provider, sessions: a.native, provider: mediaProvider}
@@ -381,6 +426,11 @@ func (a *Adapter) Run(parent context.Context) {
 	defer a.closeProvider()
 	if mode := live.TranscriptionMode(start.TranscriptionMode); !mode.Valid() || (mode != "" && normalizeProviderName(start.Provider) != "assemblyai") {
 		a.sendFatalError(ctx, "transcription_mode_unsupported", "The selected speech recognition profile requires AssemblyAI native Voice.")
+		return
+	}
+	thinkMode, thinkCode, thinkMessage := normalizeThinkMode(start.ThinkMode, normalizeProviderName(start.Provider), start.TurnReceipts)
+	if thinkCode != "" {
+		a.sendFatalError(ctx, thinkCode, thinkMessage)
 		return
 	}
 	transport, err := normalizeMediaTransport(start.MediaTransport)
@@ -405,10 +455,13 @@ func (a *Adapter) Run(parent context.Context) {
 		return
 	}
 	cfg.TranscriptionMode = start.TranscriptionMode
+	cfg.ThinkMode = thinkMode
 	a.locale = cfg.Locale
 	if a.Session != nil {
 		binding := a.Session.VoiceAgentBinding
 		credential := a.Session.DelegatedCredential
+		cfg.KnowledgeBriefing, cfg.KnowledgeKeyterms = binding.KnowledgeBriefing, binding.KnowledgeKeyterms
+		cfg.WikiEndpoint, cfg.DefaultSpaceSlug = binding.WikiEndpoint, binding.DefaultSpaceSlug
 		if agentAuthority := a.Session.AgentAuthority; agentAuthority != nil && binding.TargetAgentID != "" {
 			// The conversation starts on the session's current delegation, which a renewal may already have replaced.
 			current := agentAuthority.Current()
@@ -442,6 +495,20 @@ func (a *Adapter) Run(parent context.Context) {
 			cfg.VocabularyPrompt = vocab.Prompt
 			cfg.VocabularyHint = vocab.Hint
 			cfg.NormalizeTranscript = vocab.Normalize
+		}
+		if cfg.DirectEndpoint == nil {
+			if cfg.KnowledgeBriefing != "" {
+				cfg.SystemPrompt = strings.TrimSpace(cfg.SystemPrompt + "\n\n" + cfg.KnowledgeBriefing)
+			}
+			seen := make(map[string]bool)
+			terms := make([]string, 0, 40)
+			for _, term := range append(cfg.Keyterms, cfg.KnowledgeKeyterms...) {
+				if !seen[term] && len(terms) < 40 {
+					seen[term] = true
+					terms = append(terms, term)
+				}
+			}
+			cfg.Keyterms = terms
 		}
 	}
 	if start.TurnReceipts {
@@ -533,6 +600,12 @@ func (a *Adapter) Run(parent context.Context) {
 				return
 			}
 			a.modeSlot.Bind(agent)
+		}
+	}
+	if a.Session != nil && a.Session.VoiceBudget.Deferred {
+		if code, message := a.activateVoiceBudget(ctx, budget); code != "" {
+			a.sendFatalError(ctx, code, message)
+			return
 		}
 	}
 	connectTimeout := a.ConnectTimeout
@@ -760,14 +833,4 @@ func (a *Adapter) guardPump(name string, done chan<- struct{}) {
 	case done <- struct{}{}:
 	default:
 	}
-}
-
-// gptLiveModel drops a Realtime model id when an OpenAI session runs on
-// GPT-Live: GPT-Live refuses Realtime models, so the session falls back to
-// the GPT-Live default model.
-func gptLiveModel(model string) string {
-	if strings.HasPrefix(strings.ToLower(strings.TrimSpace(model)), "gpt-realtime") {
-		return ""
-	}
-	return model
 }

@@ -58,17 +58,21 @@ const (
 	modelGroqGPTOSS20B  = "openai/gpt-oss-20b"
 	modelGroqGPTOSS120B = "openai/gpt-oss-120b"
 	modelGroqQwen38     = "qwen/qwen3.8-27b"
-	// modelGemini38Live is the GA Gemini Live model (2026-09); it rejects a
-	// thinking config. modelGemini38LiveExtendedThinking adds background
-	// reasoning and requires non-blocking tools.
+	// modelGemini4Live is the unified GA Gemini 4 Live model (2026-12-02):
+	// fast dialogue when thinking_level is omitted and configurable background
+	// reasoning (low/medium/high) on the same endpoint. modelGemini4LiveTranslate
+	// is the GA Gemini 4 Live speech-to-speech translation model.
+	modelGemini4Live          = "gemini-4-live"
+	modelGemini4LiveTranslate = "gemini-4-live-translate"
+	// modelGemini38Live, modelGemini38LiveExtendedThinking and
+	// modelGemini35LiveTranslatePreview are superseded by the Gemini 4 Live
+	// family (2026-12-02). Retired: configs carrying them migrate on load.
 	modelGemini38Live                 = "gemini-3.8-live"
 	modelGemini38LiveExtendedThinking = "gemini-3.8-live-extended-thinking"
-	// modelGemini35LiveTranslatePreview is the Gemini Live speech translation
-	// preview.
 	modelGemini35LiveTranslatePreview = "gemini-3.5-live-translate-preview"
 	// modelGemini31FlashLivePreview and modelGemini25FlashNativeAudioPreview
-	// are the Gemini Live previews gemini-3.8-live replaced. Retired: configs
-	// carrying them migrate to modelGemini38Live.
+	// are earlier Gemini Live previews; retirement chains migrate them to
+	// modelGemini4Live.
 	modelGemini31FlashLivePreview        = "gemini-3.1-flash-live-preview"
 	modelGemini25FlashNativeAudioPreview = "gemini-2.5-flash-native-audio-preview-12-2025"
 	// modelGemini38Flash and modelGemini35FlashLite are the Gemini API text
@@ -213,6 +217,12 @@ const foundryRegistryVerifiedAt = "2026-10-15"
 // grok-4.3 are both listed and not deprecated.
 const xaiRegistryVerifiedAt = "2026-10-16"
 
+// geminiLiveRegistryVerifiedAt is the day the Gemini 4 Live rows were checked
+// against Google's Gemini Live API release (2026-12-02): gemini-4-live unifies
+// fast dialogue and optional thinking_level reasoning on one endpoint, and
+// gemini-4-live-translate graduates live speech-to-speech translation to GA.
+const geminiLiveRegistryVerifiedAt = "2026-12-02"
+
 // MissingFreshnessReports lists default/recommended registry rows that still
 // lack LastVerifiedAt.
 func MissingFreshnessReports(rows []ProviderModelDescriptor) []string {
@@ -352,41 +362,29 @@ func DefaultModelRegistry() []ProviderModelDescriptor {
 		},
 		{
 			Provider:             "google",
-			ModelID:              modelGemini35LiveTranslatePreview,
+			ModelID:              modelGemini4LiveTranslate,
 			ProfileID:            "realtime.google.gemini-live-translate",
 			Mode:                 speechkit.ModeVoiceAgent,
-			Name:                 "Gemini 3.5 Live Translate Preview",
-			Lifecycle:            speechkit.ModelLifecyclePreview,
+			Name:                 "Gemini 4 Live Translate",
+			Lifecycle:            speechkit.ModelLifecycleGA,
 			Recommended:          true,
-			SourceURL:            "https://ai.google.dev/gemini-api/docs/models/gemini-3.5-live-translate-preview",
-			ReleasedAt:           "2026-06-09",
-			LastVerifiedAt:       modelRegistryVerifiedAt,
+			SourceURL:            "https://ai.google.dev/gemini-api/docs/models/gemini-4-live-translate",
+			ReleasedAt:           "2026-12-02",
+			LastVerifiedAt:       geminiLiveRegistryVerifiedAt,
 			MultilanguageCapable: true,
 		},
 		{
 			Provider:             "google",
-			ModelID:              modelGemini38Live,
+			ModelID:              modelGemini4Live,
 			ProfileID:            "realtime.google.gemini-native-audio",
 			Mode:                 speechkit.ModeVoiceAgent,
-			Name:                 "Gemini 3.8 Live",
+			Name:                 "Gemini 4 Live",
 			Lifecycle:            speechkit.ModelLifecycleGA,
 			Default:              true,
 			Recommended:          true,
-			SourceURL:            "https://ai.google.dev/gemini-api/docs/models/gemini-3.8-live",
-			ReleasedAt:           "2026-09-15",
-			LastVerifiedAt:       modelRegistryVerifiedAt,
-			MultilanguageCapable: true,
-		},
-		{
-			Provider:             "google",
-			ModelID:              modelGemini38LiveExtendedThinking,
-			ProfileID:            "realtime.google.gemini-native-audio",
-			Mode:                 speechkit.ModeVoiceAgent,
-			Name:                 "Gemini 3.8 Live Extended Thinking",
-			Lifecycle:            speechkit.ModelLifecycleGA,
-			SourceURL:            "https://ai.google.dev/gemini-api/docs/models/gemini-3.8-live-extended-thinking",
-			ReleasedAt:           "2026-09-15",
-			LastVerifiedAt:       modelRegistryVerifiedAt,
+			SourceURL:            "https://ai.google.dev/gemini-api/docs/models/gemini-4-live",
+			ReleasedAt:           "2026-12-02",
+			LastVerifiedAt:       geminiLiveRegistryVerifiedAt,
 			MultilanguageCapable: true,
 		},
 		{

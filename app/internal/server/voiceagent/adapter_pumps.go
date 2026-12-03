@@ -205,16 +205,18 @@ func (a *Adapter) writePump(ctx context.Context, done chan<- struct{}, results <
 		a.writeMu.Lock()
 		muted := a.mutedThrough
 		a.writeMu.Unlock()
-		if len(pending.items) > 0 && pending.items[0].epoch <= muted && len(pending.items[0].msg.Audio) > 0 {
+		if (len(pending.items) > 0 && pending.items[0].epoch <= muted && len(pending.items[0].msg.Audio) > 0) ||
+			(pending.waiting != nil && pending.waiting.epoch <= muted && len(pending.waiting.msg.Audio) > 0) {
 			pending.muteThrough(muted)
 		}
+		pending.admitWaiting()
 		// Pace the provider instead of the queue: once the playhead has all the
 		// audio it needs, no further provider event is read, so a provider that
 		// synthesizes a long answer faster than a device plays it is held at
 		// the playhead. Its blocking Receive is the only backpressure its
 		// contract offers, and a held reader is still woken for control as soon
 		// as playback needs the next fragment.
-		ahead := pending.unplayedBytes() >= maxPendingOutputAheadBytes
+		ahead := pending.waiting != nil || pending.unplayedBytes() >= maxPendingOutputAheadBytes
 		if !ahead {
 			// Prioritize an already-received control over another PCM fragment.
 			select {
@@ -228,8 +230,10 @@ func (a *Adapter) writePump(ctx context.Context, done chan<- struct{}, results <
 		}
 		var tick <-chan time.Time
 		var timer *time.Timer
-		// A held reader keeps the capacity-one handoff blocked, which holds the
-		// provider leg itself; only playback progress reopens it.
+		// A held admission keeps the capacity-one handoff blocked. Continue
+		// draining output with the normal pacing and bounded transport writes;
+		// cancellation mutes both queued and waiting audio on the next wake.
+		// No extra goroutine or growing overflow buffer is needed.
 		var incoming <-chan providerReceiveResult
 		if !ahead {
 			incoming = results
@@ -371,12 +375,10 @@ func (a *Adapter) admitProviderOutput(ctx context.Context, result providerReceiv
 		a.sendFatalError(ctx, "audio_downstream_failed", "The voice provider returned invalid audio.")
 		return false
 	}
-	if !pending.append(msg, epoch) {
-		// The pump already paces the provider at the playhead, so these caps are
-		// reached only by a provider that hands over more than the pull allowed
-		// (one oversized batch, or a flood of tiny messages). Fail rather than
-		// silently discard PCM; the existing terminal fence seals queued output.
-		a.sendFatalError(ctx, "audio_downstream_failed", "The voice provider exceeded the output buffer limit.")
+	if !pending.enqueue(msg, epoch) {
+		// Only an individually invalid or oversized message is fatal. Queue
+		// pressure holds admission while the write pump makes room.
+		a.sendFatalError(ctx, "audio_downstream_failed", "The voice provider returned invalid or oversized output.")
 		return false
 	}
 	return true

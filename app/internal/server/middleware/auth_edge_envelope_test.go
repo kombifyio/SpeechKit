@@ -105,6 +105,77 @@ func TestEdgeEnvelopeAcceptedWithVoiceBudgetOverlay(t *testing.T) {
 	}
 }
 
+// A prepared (deferred) admission is signed under its own version: the edge
+// cannot be made to hold minutes it never reserved, and an immediate admission
+// cannot be replayed as a prepared one (or the reverse).
+func TestEdgeEnvelopeDeferredVoiceBudgetActivation(t *testing.T) {
+	receipt := base64.RawURLEncoding.EncodeToString(make([]byte, 32))
+	expiry := strconv.FormatInt(time.Now().Add(time.Minute).Unix(), 10)
+	sign := func(version string, id Identity, extra ...string) string {
+		mac := hmac.New(sha256.New, []byte(envelopeTestSecret))
+		_, _ = mac.Write([]byte(strings.Join(append([]string{version, id.UserID, id.OrgID, "reservation-1", expiry}, extra...), "\n")))
+		return hex.EncodeToString(mac.Sum(nil))
+	}
+	for _, tc := range []struct {
+		name   string
+		mutate func(*http.Request, Identity)
+		want   int
+		isDef  bool
+	}{
+		{name: "v3 accepted", want: http.StatusOK, isDef: true},
+		{name: "immediate v2 admission replayed as prepared", mutate: func(r *http.Request, id Identity) {
+			r.Header.Set(VoiceBudgetHMACHeader, sign("speechkit.voice_budget.v2", id, receipt))
+		}},
+		{name: "activation marker stripped", mutate: func(r *http.Request, _ Identity) { r.Header.Del(VoiceBudgetActivationHeader) }},
+		{name: "unknown activation mode", mutate: func(r *http.Request, id Identity) {
+			r.Header.Set(VoiceBudgetActivationHeader, "immediate")
+			r.Header.Set(VoiceBudgetHMACHeader, sign("speechkit.voice_budget.v3", id, receipt, "immediate"))
+		}},
+		{name: "duplicate activation marker", mutate: func(r *http.Request, _ Identity) { r.Header.Add(VoiceBudgetActivationHeader, "deferred") }},
+		{name: "prepared admission without receipt", mutate: func(r *http.Request, id Identity) {
+			r.Header.Del(VoiceBudgetReceiptHeader)
+			r.Header.Set(VoiceBudgetHMACHeader, sign("speechkit.voice_budget.v3", id, "deferred"))
+		}},
+		{name: "marker alone is not an admission", mutate: func(r *http.Request, _ Identity) {
+			r.Header.Del(VoiceBudgetReservationHeader)
+			r.Header.Del(VoiceBudgetExpiresAtHeader)
+			r.Header.Del(VoiceBudgetReceiptHeader)
+			r.Header.Del(VoiceBudgetHMACHeader)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			id := Identity{UserID: "auth0:actor", OrgID: "default", Plan: "pro", Role: "admin"}
+			r := httptest.NewRequest(http.MethodPost, "/api/v1/voiceagent/sessions", nil)
+			r.Header.Set(VoiceBudgetReservationHeader, "reservation-1")
+			r.Header.Set(VoiceBudgetExpiresAtHeader, expiry)
+			r.Header.Set(VoiceBudgetReceiptHeader, receipt)
+			r.Header.Set(VoiceBudgetActivationHeader, "deferred")
+			r.Header.Set(VoiceBudgetHMACHeader, sign("speechkit.voice_budget.v3", id, receipt, "deferred"))
+			if tc.mutate != nil {
+				tc.mutate(r, id)
+			}
+			if err := SignEdgeEnvelope(r, EdgeKey{ID: "primary", Secret: envelopeTestSecret}, id, time.Now()); err != nil {
+				t.Fatal(err)
+			}
+			var budget VoiceBudget
+			h := envelopeAuth(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				budget = VoiceBudgetFromContext(r.Context())
+				w.WriteHeader(http.StatusOK)
+			}))
+			want := tc.want
+			if want == 0 {
+				want = http.StatusUnauthorized
+			}
+			if got := serve(h, r); got != want {
+				t.Fatalf("status = %d, want %d", got, want)
+			}
+			if tc.isDef && (!budget.Deferred || budget.ReceiptToken != receipt || budget.ReservationID != "reservation-1") {
+				t.Fatalf("prepared admission was not retained as deferred: %+v", budget)
+			}
+		})
+	}
+}
+
 func TestEdgeEnvelopeVoiceBudgetReceiptBinding(t *testing.T) {
 	receipt := base64.RawURLEncoding.EncodeToString(make([]byte, 32))
 	expiry := strconv.FormatInt(time.Now().Add(time.Minute).Unix(), 10)

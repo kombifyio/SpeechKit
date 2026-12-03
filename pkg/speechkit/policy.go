@@ -17,6 +17,10 @@ func ProfileAllowedForBoot(profile ProviderProfile) (bool, string) {
 	}
 	allowed := false
 	switch NormalizeMode(profile.Mode) {
+	case ModeNone:
+		// An empty or unknown mode names no speech engine, so no profile is
+		// admitted under the full-local ceiling.
+		allowed = false
 	case ModeDictation:
 		allowed = profile.ID == "stt.local.whispercpp" && profile.ModelID == "whisper.cpp"
 	case ModeTTS:

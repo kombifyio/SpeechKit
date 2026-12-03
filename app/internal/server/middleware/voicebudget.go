@@ -20,12 +20,20 @@ const (
 	VoiceBudgetExpiresAtHeader   = "X-Edge-Voice-Budget-Expires-At"
 	VoiceBudgetHMACHeader        = "X-Edge-Voice-Budget-Hmac"
 	VoiceBudgetReceiptHeader     = "X-Edge-Voice-Budget-Receipt"
+	// VoiceBudgetActivationHeader marks a prepared admission that holds no
+	// minutes yet: SpeechKit activates it when the conversation starts. Its
+	// only value is "deferred", and it is covered by the budget HMAC (v3).
+	VoiceBudgetActivationHeader = "X-Edge-Voice-Budget-Activation"
 )
 
 type VoiceBudget struct {
 	ReservationID string
 	ExpiresAt     int64
 	ReceiptToken  string `json:"-"`
+	// Deferred is a prepared admission: ExpiresAt bounds the window in which
+	// the conversation may start, and no minutes are held until Cloud activates
+	// the reservation (voiceagent budget activation).
+	Deferred bool
 }
 
 type voiceBudgetCtxKey struct{}
@@ -40,7 +48,8 @@ func verifiedVoiceBudgetFromRequest(r *http.Request, id Identity, secret string)
 	expiry := strings.TrimSpace(r.Header.Get(VoiceBudgetExpiresAtHeader))
 	presented := strings.TrimSpace(r.Header.Get(VoiceBudgetHMACHeader))
 	receipt := r.Header.Get(VoiceBudgetReceiptHeader)
-	if reservation == "" && expiry == "" && presented == "" && len(r.Header.Values(VoiceBudgetReceiptHeader)) == 0 {
+	activation := r.Header.Get(VoiceBudgetActivationHeader)
+	if reservation == "" && expiry == "" && presented == "" && len(r.Header.Values(VoiceBudgetReceiptHeader)) == 0 && len(r.Header.Values(VoiceBudgetActivationHeader)) == 0 {
 		return VoiceBudget{}, false, nil
 	}
 	if reservation == "" || len(reservation) > 128 || strings.ContainsAny(reservation, "\r\n") || presented == "" || secret == "" {
@@ -65,10 +74,21 @@ func verifiedVoiceBudgetFromRequest(r *http.Request, id Identity, secret string)
 		parts[0] = "speechkit.voice_budget.v2"
 		parts = append(parts, receipt)
 	}
+	// A deferred admission is signed under its own version, so a Gateway
+	// cannot be tricked into holding minutes the edge never reserved, and a
+	// prepared admission cannot be replayed as an immediate one.
+	deferred := len(r.Header.Values(VoiceBudgetActivationHeader)) > 0
+	if deferred {
+		if len(r.Header.Values(VoiceBudgetActivationHeader)) != 1 || activation != "deferred" || len(r.Header.Values(VoiceBudgetReceiptHeader)) != 1 {
+			return VoiceBudget{}, true, errors.New("invalid voice budget activation")
+		}
+		parts[0] = "speechkit.voice_budget.v3"
+		parts = append(parts, activation)
+	}
 	mac := hmac.New(sha256.New, []byte(secret))
 	_, _ = mac.Write([]byte(strings.Join(parts, "\n")))
 	if !hmacEqual([]byte(presented), []byte(hex.EncodeToString(mac.Sum(nil)))) {
 		return VoiceBudget{}, true, errors.New("invalid voice budget signature")
 	}
-	return VoiceBudget{ReservationID: reservation, ExpiresAt: expiresAt, ReceiptToken: receipt}, true, nil
+	return VoiceBudget{ReservationID: reservation, ExpiresAt: expiresAt, ReceiptToken: receipt, Deferred: deferred}, true, nil
 }

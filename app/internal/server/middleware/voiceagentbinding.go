@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/kombifyio/SpeechKit/pkg/speechkit/x/voiceagent/responses"
 )
@@ -39,6 +40,10 @@ var voiceAgentChatPattern = regexp.MustCompile(`^[A-Za-z0-9_-]{1,128}$`)
 // registered-agent session. Lease is secret and must never be logged or
 // serialized to a client.
 type VoiceAgentBinding struct {
+	KnowledgeBriefing            string
+	KnowledgeKeyterms            []string
+	WikiEndpoint                 string
+	DefaultSpaceSlug             string
 	TargetAgentID                string
 	Endpoint                     string
 	Lease                        string
@@ -101,9 +106,15 @@ func verifiedVoiceAgentBindingFromRequest(r *http.Request, id Identity, secret s
 	if err != nil {
 		return VoiceAgentBinding{}, true, err
 	}
+	knowledge, err := verifiedVoiceKnowledge(r, id, secret)
+	if err != nil {
+		return VoiceAgentBinding{}, true, err
+	}
+	binding.KnowledgeBriefing, binding.KnowledgeKeyterms = knowledge.Briefing, knowledge.Keyterms
+	binding.WikiEndpoint, binding.DefaultSpaceSlug = knowledge.WikiEndpoint, knowledge.DefaultSpaceSlug
 	encoded, signature := r.Header.Get(ModeVoiceBindingHeader), r.Header.Get(ModeVoiceHMACHeader)
 	if encoded == "" && signature == "" {
-		return binding, present, nil
+		return binding, present || r.Header.Get("X-Edge-Voice-Knowledge-Context") != "", nil
 	}
 	mode, err := verifiedModeVoiceBinding(encoded, signature, id, secret)
 	if err != nil || binding.DirectEndpoint != nil {
@@ -124,6 +135,53 @@ func verifiedVoiceAgentBindingFromRequest(r *http.Request, id Identity, secret s
 		binding.CredentialExpiresAt = mode.ExpiresAt
 	}
 	return binding, true, nil
+}
+
+type voiceKnowledgeProof struct {
+	Version          int      `json:"version"`
+	Kind             string   `json:"kind"`
+	Subject          string   `json:"subject"`
+	OrgID            string   `json:"orgId"`
+	ExpiresAt        int64    `json:"expiresAt"`
+	Briefing         string   `json:"briefing"`
+	Keyterms         []string `json:"keyterms"`
+	WikiEndpoint     string   `json:"wikiEndpoint"`
+	DefaultSpaceSlug string   `json:"defaultSpaceSlug"`
+}
+
+func verifiedVoiceKnowledge(r *http.Request, id Identity, secret string) (voiceKnowledgeProof, error) {
+	var proof voiceKnowledgeProof
+	encoded := r.Header.Get("X-Edge-Voice-Knowledge-Context")
+	signature := r.Header.Get("X-Edge-Voice-Knowledge-Hmac")
+	if encoded == "" && signature == "" {
+		return proof, nil
+	}
+	deny := errors.New("invalid voice knowledge binding")
+	if encoded == "" || len(encoded) > 16384 || secret == "" || len(signature) != sha256.Size*2 || signature != strings.ToLower(signature) {
+		return proof, deny
+	}
+	mac := hmac.New(sha256.New, []byte(secret))
+	_, _ = mac.Write([]byte("speechkit-voice-knowledge-v1\n" + encoded))
+	sig, err := hex.DecodeString(signature)
+	if err != nil || !hmac.Equal(sig, mac.Sum(nil)) {
+		return proof, deny
+	}
+	raw, err := base64.StdEncoding.Strict().DecodeString(encoded)
+	if err != nil || !utf8.Valid(raw) || json.Unmarshal(raw, &proof) != nil || proof.Version != 1 || proof.Kind != "voice-knowledge" || proof.Subject != id.UserID || proof.OrgID != id.OrgID || proof.ExpiresAt <= time.Now().Unix() || len(proof.Briefing) > 10240 || len(proof.Keyterms) > 40 {
+		return voiceKnowledgeProof{}, deny
+	}
+	for _, term := range proof.Keyterms {
+		if len(term) > 48 {
+			return voiceKnowledgeProof{}, deny
+		}
+	}
+	if proof.WikiEndpoint != "" {
+		endpoint, err := url.Parse(proof.WikiEndpoint)
+		if err != nil || endpoint.Scheme != "https" || endpoint.Host == "" || endpoint.User != nil || endpoint.RawQuery != "" || endpoint.ForceQuery || endpoint.Fragment != "" {
+			return voiceKnowledgeProof{}, deny
+		}
+	}
+	return proof, nil
 }
 
 // isVoiceSessionRenewal reports whether the request renews a live voice session

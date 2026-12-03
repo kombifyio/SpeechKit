@@ -366,8 +366,10 @@ func (p *Provider) parseEvent(data []byte) (*live.LiveMessage, bool, error) {
 		p.sessionID = strings.TrimSpace(ev.SessionID)
 		p.mu.Unlock()
 		return nil, true, nil
-	case "session.updated", "input.speech.started", "input.speech.stopped", "reply.started":
+	case "session.updated", "input.speech.stopped", "reply.started":
 		return nil, true, nil
+	case "input.speech.started":
+		return live.NormalizeMessageEvents(&live.LiveMessage{EventType: live.LiveEventInterrupted, Interrupted: true}, env.Type), false, nil
 	case "session.ended":
 		return live.NormalizeMessageEvents(&live.LiveMessage{EventType: live.LiveEventSessionEnd, Done: true, GoAway: true}, env.Type), false, nil
 	case "transcript.user.delta":

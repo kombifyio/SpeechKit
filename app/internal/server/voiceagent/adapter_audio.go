@@ -19,8 +19,7 @@ const (
 	// faster than a device plays and their contract carries no flow-control
 	// event, only a blocking Receive, so the pull sets the pace: a long answer
 	// streams at the playhead instead of waiting whole in this process. The
-	// caps below stay as the contract guard for a provider that hands over
-	// more than one admitted message can hold.
+	// caps below bound the queue and each individual provider message.
 	maxPendingOutputAhead      = 2 * time.Second
 	maxPendingOutputAheadBytes = int(maxPendingOutputAhead/time.Second) * outputPCMBytesPerSecond
 	maxPendingOutputBytes      = 4 << 20
@@ -41,10 +40,12 @@ type queuedProviderOutput struct {
 
 // Only writePump owns this queue. It retains native batches while the pump
 // paces them to the playhead, pulling another provider event only while the
-// queue is under maxPendingOutputAheadBytes, and bounds both retained bytes
-// and small-message count as a contract guard.
+// queue is under maxPendingOutputAheadBytes. A message that fits individually
+// but cannot fit beside the queued output waits in one bounded admission slot;
+// writePump stops receiving until playback or cancellation makes room for it.
 type providerOutputQueue struct {
 	items               []*queuedProviderOutput
+	waiting             *queuedProviderOutput
 	bytes               int
 	controls            int
 	head                time.Time
@@ -63,7 +64,8 @@ func (q *providerOutputQueue) unplayedBytes() int {
 	return unplayed
 }
 
-func (q *providerOutputQueue) append(msg *LiveMessage, epoch uint64) bool {
+// enqueue is called only when no earlier message is waiting for capacity.
+func (q *providerOutputQueue) enqueue(msg *LiveMessage, epoch uint64) bool {
 	retained := len(msg.InputTranscript) + len(msg.OutputTranscript) +
 		len(msg.InputSpeakerLabel) + len(msg.InputPersonID) + len(msg.InputDisplayName) +
 		len(msg.ErrorCode) + len(msg.ErrorMessage) + len(msg.EventType)
@@ -79,21 +81,31 @@ func (q *providerOutputQueue) append(msg *LiveMessage, epoch uint64) bool {
 		return false
 	}
 	retained += len(metadata) + len(calls)
-	if len(q.items) >= maxPendingOutputItems || len(msg.Audio) > maxPendingOutputBytes-q.bytes || retained > maxPendingControlBytes-q.controls {
+	if len(msg.Audio) > maxPendingOutputBytes || retained > maxPendingControlBytes {
 		return false
 	}
 	owned := *msg
 	// Cascaded chunks can be slices of a whole synthesized answer. Own only
-	// the admitted bytes, rather than retaining that larger backing array.
+	// this bounded message, including while it waits for queue capacity.
 	owned.Audio = append([]byte(nil), msg.Audio...)
 	owned.EventTypes = inferServerEventTypes(msg)
-	q.items = append(q.items, &queuedProviderOutput{
+	q.waiting = &queuedProviderOutput{
 		msg: &owned, epoch: epoch, bytes: len(msg.Audio), controls: retained,
 		hadAudio: len(msg.Audio) > 0, standalone: standaloneEventType(msg),
-	})
-	q.bytes += len(msg.Audio)
-	q.controls += retained
+	}
+	q.admitWaiting()
 	return true
+}
+
+func (q *providerOutputQueue) admitWaiting() {
+	item := q.waiting
+	if item == nil || len(q.items) >= maxPendingOutputItems || item.bytes > maxPendingOutputBytes-q.bytes || item.controls > maxPendingControlBytes-q.controls {
+		return
+	}
+	q.items = append(q.items, item)
+	q.bytes += item.bytes
+	q.controls += item.controls
+	q.waiting = nil
 }
 
 func (q *providerOutputQueue) pop() {
@@ -104,6 +116,10 @@ func (q *providerOutputQueue) pop() {
 }
 
 func (q *providerOutputQueue) muteThrough(epoch uint64) {
+	if q.waiting != nil && q.waiting.epoch <= epoch {
+		q.waiting.msg.Audio = nil
+		q.waiting.bytes = 0
+	}
 	for _, item := range q.items {
 		if item.epoch > epoch {
 			continue
@@ -118,6 +134,9 @@ func (q *providerOutputQueue) muteThrough(epoch uint64) {
 }
 
 func (q *providerOutputQueue) discardThrough(epoch uint64) {
+	if q.waiting != nil && q.waiting.epoch <= epoch {
+		q.waiting = nil
+	}
 	for len(q.items) > 0 && q.items[0].epoch <= epoch {
 		q.pop()
 	}

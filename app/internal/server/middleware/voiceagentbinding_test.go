@@ -16,6 +16,29 @@ import (
 	"time"
 )
 
+func TestVoiceKnowledgeSignature(t *testing.T) {
+	id := Identity{UserID: "owner", OrgID: "org"}
+	proof := voiceKnowledgeProof{Version: 1, Kind: "voice-knowledge", Subject: id.UserID, OrgID: id.OrgID, ExpiresAt: time.Now().Unix() + 60, Briefing: "brief", Keyterms: []string{"term"}, WikiEndpoint: "https://example.com/wiki"}
+	raw, err := json.Marshal(proof)
+	if err != nil {
+		t.Fatal(err)
+	}
+	encoded := base64.StdEncoding.EncodeToString(raw)
+	mac := hmac.New(sha256.New, []byte("secret"))
+	_, _ = mac.Write([]byte("speechkit-voice-knowledge-v1\n" + encoded))
+	request := httptest.NewRequest(http.MethodPost, "/", nil)
+	request.Header.Set("X-Edge-Voice-Knowledge-Context", encoded)
+	request.Header.Set("X-Edge-Voice-Knowledge-Hmac", hex.EncodeToString(mac.Sum(nil)))
+	binding, present, err := verifiedVoiceAgentBindingFromRequest(request, id, "secret")
+	if err != nil || !present || binding.KnowledgeBriefing != proof.Briefing {
+		t.Fatalf("valid proof rejected: %v", err)
+	}
+	request.Header.Set("X-Edge-Voice-Knowledge-Context", encoded+"A")
+	if _, _, err := verifiedVoiceAgentBindingFromRequest(request, id, "secret"); err == nil {
+		t.Fatal("tampered proof accepted")
+	}
+}
+
 func TestVerifiedVoiceAgentBindingCanonicalCompanionPair(t *testing.T) {
 	id := Identity{UserID: "auth0|owner", OrgID: "org_test"}
 	for _, change := range []string{"current", "target", "endpoint", "foreign", "query", "unsigned", "chat"} {

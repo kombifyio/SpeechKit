@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/rand"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"net/url"
@@ -52,9 +53,6 @@ func (s *nativeVoiceSessions) serveCallback(w http.ResponseWriter, r *http.Reque
 	handler.ServeHTTP(w, r)
 }
 
-// registeredNativeProvider uses vendor media/turn detection while its callback
-// dispatches every reasoning turn to the existing signed registered agent.
-// Provider tools never replace the agent's tools/approvals or durable history.
 type registeredNativeProvider struct {
 	LiveProviderAdapter
 	sessions *nativeVoiceSessions
@@ -82,18 +80,22 @@ type registeredNativeProvider struct {
 	// heardAt is the last transcript fragment, heardDone a transcript-done
 	// event since then, heardTaken a delegation that consumed the transcript
 	// before the vendor's turn ended.
-	heardAt    time.Time
-	heardDone  bool
-	heardTaken bool
-	// speakOpen admits vendor speech for the response to a delegation
-	// result; speakSeen notes that the response has started.
-	speakOpen bool
-	speakSeen bool
-	// awaitAnswer marks a delegation whose agent answer has not been handed
-	// to the vendor yet. A vendor turn end in between is held back: an
-	// extended-thinking model ends its turn right after a background tool
-	// call, and the client would leave the turn before the answer is spoken.
-	awaitAnswer bool
+	heardAt     time.Time
+	heardDone   bool
+	heardTaken  bool
+	callsMu     sync.Mutex
+	activeCalls map[string]context.CancelFunc
+	// bgMu guards the background-task state (native_delegated.go): running tasks, finished results waiting for
+	// an idle boundary, and who is talking, as delegateTurns observes it.
+	bgMu           sync.Mutex
+	activeBgTasks  map[string]context.CancelFunc
+	pendingBg      []string
+	vendorSpeaking bool
+	userSpeaking   bool
+	bgStopped      bool
+	// wikiClient is the bounded client of direct wiki reads, built on first use.
+	wikiOnce   sync.Once
+	wikiClient *http.Client
 	// clock measures each answered turn from the caller's final transcript
 	// (native_timing.go); timer is the bound agent's own phase report.
 	clock nativeTurnClock
@@ -115,6 +117,28 @@ func (p *registeredNativeProvider) Connect(ctx context.Context, cfg LiveConfigFr
 	if mode := live.TranscriptionMode(cfg.TranscriptionMode); !mode.Valid() || (mode != "" && p.provider != "assemblyai") {
 		return errors.New("voiceagent: unsupported native transcription mode")
 	}
+	if cfg.DirectEndpoint != nil && p.provider != "deepgram" && p.provider != "assemblyai" {
+		return errors.New("voiceagent: own endpoints require a native provider with custom LLM support")
+	}
+	// platformThink moves reasoning from the vendor's managed model to the owner's platform mode (Gateway quota).
+	platformThink := false
+	switch cfg.ThinkMode {
+	case "", "managed":
+	case "platform":
+		switch {
+		case p.provider != "deepgram" && p.provider != "assemblyai":
+			return errors.New("voiceagent: platform think mode requires a provider with custom LLM support")
+		case cfg.DirectEndpoint != nil:
+			return errors.New("voiceagent: platform think mode cannot be combined with an own endpoint")
+		case !cfg.hasMode():
+			return errors.New("voiceagent: platform think mode requires a signed mode binding")
+		case cfg.TurnReceiptStart != nil:
+			return errors.New("voiceagent: platform think mode does not support turn receipts")
+		}
+		platformThink = true
+	default:
+		return errors.New("voiceagent: unknown think mode")
+	}
 	secret := ""
 	if p.sessions.signingSecret != nil {
 		secret = strings.TrimSpace(p.sessions.signingSecret())
@@ -128,7 +152,7 @@ func (p *registeredNativeProvider) Connect(ctx context.Context, cfg LiveConfigFr
 	} else if (cfg.DirectEndpoint == nil && (cfg.AgentTargetID == "" || cfg.CapabilityLease == "")) || cfg.AgentEndpoint == "" || cfg.OboSubjectToken == "" || secret == "" || cfg.VoiceSessionID == "" {
 		return errors.New("voiceagent: complete registered native binding is required")
 	}
-	delegated := delegatedNativeProvider(p.provider)
+	delegated := cfg.DirectEndpoint == nil && delegatedNativeProvider(p.provider) && !platformThink
 	if !delegated {
 		parsed, err := url.Parse(p.sessions.publicURL)
 		if err != nil || parsed.Scheme != "https" || parsed.Host == "" || parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" {
@@ -173,10 +197,14 @@ func (p *registeredNativeProvider) Connect(ctx context.Context, cfg LiveConfigFr
 	p.binding = cfg
 	p.mu.Unlock()
 	var agent a2a.TurnStreamer
+	var platformCompanion *a2a.Agent
 	switch {
 	case mode:
 		// The session's own server tools stay with this reasoner: the vendor never owns a model or a tool.
 		agent, err = newModeChatAgent(cfg, cfg.Tools, cfg.ServerToolRunner)
+	case platformThink:
+		// The platform model thinks; the registered Companion and the wiki are tools it calls.
+		agent, platformCompanion, err = p.newPlatformThinkAgent(cfg, secret)
 	case cfg.DirectEndpoint != nil:
 		headers, headerErr := endpointTurnHeaders(cfg, secret)
 		if headerErr != nil {
@@ -213,6 +241,9 @@ func (p *registeredNativeProvider) Connect(ctx context.Context, cfg LiveConfigFr
 	}
 	if cfg.Conversation != nil {
 		p.conversationAgent, _ = agent.(*a2a.Agent)
+		if platformCompanion != nil {
+			p.conversationAgent = platformCompanion
+		}
 	}
 	p.timer, _ = agent.(nativeTurnTimer)
 	p.mu.Unlock()
@@ -220,7 +251,7 @@ func (p *registeredNativeProvider) Connect(ctx context.Context, cfg LiveConfigFr
 	if registeredAgent != nil {
 		registeredAgent.OnDispatchAcknowledged = cfg.TurnReceiptDispatched
 	}
-	if cfg.DirectEndpoint == nil && !mode && cfg.TurnReceiptStart == nil {
+	if cfg.DirectEndpoint == nil && !mode && !platformThink && cfg.TurnReceiptStart == nil {
 		// A Companion turn the Companion cannot serve is answered by the session's mode reasoner
 		// after a spoken notice (nil keeps the typed error when no mode binding was signed).
 		var fallback publiccascaded.Agent
@@ -232,7 +263,7 @@ func (p *registeredNativeProvider) Connect(ctx context.Context, cfg LiveConfigFr
 			}
 			fallback = modeAgent
 		}
-		agent = newNativeCompanionAgent(agent, fallback, !delegated)
+		agent = newNativeCompanionAgent(agent, fallback)
 	}
 	callbackToken := rand.Text() + rand.Text()
 	callback, err := a2a.NewOpenAIHandler(ctx, agent, callbackToken, expiresAt, cfg.Locale)
@@ -243,7 +274,7 @@ func (p *registeredNativeProvider) Connect(ctx context.Context, cfg LiveConfigFr
 	if cfg.DirectEndpoint != nil {
 		callback.Model = cfg.DirectEndpoint.Connection.Model
 	}
-	if mode {
+	if mode || platformThink {
 		callback.Model = modeThinkModelLabel
 	}
 	p.mu.Lock()
@@ -277,10 +308,6 @@ func (p *registeredNativeProvider) Connect(ctx context.Context, cfg LiveConfigFr
 		return nil
 	}
 	p.callback = callback
-	callback.FirstResponsePrefix = "Notice: You are speaking with an AI assistant. "
-	if strings.HasPrefix(strings.ToLower(cfg.Locale), "de") {
-		callback.FirstResponsePrefix = "Hinweis: Du sprichst mit einem KI-Assistenten. "
-	}
 	p.sessionID = cfg.VoiceSessionID
 	p.ctx = ctx
 	if !delegated {
@@ -294,6 +321,9 @@ func (p *registeredNativeProvider) Connect(ctx context.Context, cfg LiveConfigFr
 	context.AfterFunc(ctx, func() { _ = p.closeFor(ctx) })
 	go p.watchConsent(ctx, cfg, cancel)
 	if delegated {
+		if !cfg.wikiToolsAvailable() {
+			cfg.WikiEndpoint = "" // Only a registered agent's delegation can sign direct wiki reads.
+		}
 		applyNativeDelegation(&cfg, p.provider)
 	} else {
 		callbackURL := wssession.WebSocketURL("", "", p.sessions.publicURL, true, "/voiceagent/sessions/"+url.PathEscape(p.sessionID)+"/llm")
@@ -304,12 +334,12 @@ func (p *registeredNativeProvider) Connect(ctx context.Context, cfg LiveConfigFr
 		if cfg.DirectEndpoint != nil {
 			cfg.NativeLLMModel = cfg.DirectEndpoint.Connection.Model
 		}
-		if mode {
+		if mode || platformThink {
 			cfg.NativeLLMModel = modeThinkModelLabel
 		}
 		cfg.Tools = nil
 	}
-	if p.provider == "assemblyai" {
+	if p.provider == "assemblyai" && !delegated {
 		if p.sessions.journal == nil {
 			_ = p.closeFor(ctx)
 			return errors.New("voiceagent: native AssemblyAI requires durable cleanup journal")
@@ -347,15 +377,16 @@ func (p *registeredNativeProvider) Connect(ctx context.Context, cfg LiveConfigFr
 	return nil
 }
 
-var errNativeConsentDenied = errors.New("voiceagent: current native voice consent is required")
+var (
+	errNativeConsentDenied    = errors.New("voiceagent: current native voice consent is required")
+	errNativeConsentTransient = errors.New("voiceagent: transient consent authority read failure")
+)
 
 func (p *registeredNativeProvider) validateConsent(ctx context.Context, cfg LiveConfigFrame) error {
 	if ctx.Err() != nil {
 		return errNativeConsentDenied
 	}
 	if cfg.modeOnly() {
-		// A signed-in session with no agent has never required the stored cloud-processing consent; the
-		// Gateway re-checks the owner, the owner's access and the live session on every turn instead.
 		return nil
 	}
 	// A renewed delegation is checked and presented, never the one captured when the conversation started.
@@ -369,16 +400,21 @@ func (p *registeredNativeProvider) validateConsent(ctx context.Context, cfg Live
 	}
 	startedAt := time.Now()
 	current, err := p.sessions.consentReader(ctx, cfg)
-	if ctx.Err() != nil || err != nil || !allowed(current) || (p.provider == "assemblyai" && current.RecordingUpdatedAt != cfg.NativeConsent.RecordingUpdatedAt) {
-		// Says why a native session ended on its authority check (a slow or refusing authority read, a withdrawn
-		// grant, a context that ended); the reason names no identity and no credential.
+	if ctx.Err() != nil {
+		return errNativeConsentDenied
+	}
+	if err != nil {
+		slog.Warn("speechkit native consent check failed", "provider", p.provider, "session_id", cfg.VoiceSessionID,
+			"reason", err.Error(), "read_ms", time.Since(startedAt).Milliseconds())
+		// Distinguish an explicit authority refusal from a transient transport error.
+		if errors.Is(err, errNativeConsentDenied) {
+			return errNativeConsentDenied
+		}
+		return fmt.Errorf("%w: %v", errNativeConsentTransient, err)
+	}
+	if !allowed(current) || (p.provider == "assemblyai" && current.RecordingUpdatedAt != cfg.NativeConsent.RecordingUpdatedAt) {
 		reason := "not_allowed"
-		switch {
-		case ctx.Err() != nil:
-			reason = "context_ended"
-		case err != nil:
-			reason = err.Error()
-		case !current.CloudProcessing:
+		if !current.CloudProcessing {
 			reason = "cloud_processing_withdrawn"
 		}
 		slog.Warn("speechkit native consent check failed", "provider", p.provider, "session_id", cfg.VoiceSessionID,
@@ -390,19 +426,31 @@ func (p *registeredNativeProvider) validateConsent(ctx context.Context, cfg Live
 
 // One poll per admitted session fences idle media as well as authenticated
 // callbacks. It is joined by the existing canceled provider lifetime.
+// Explicit denials revoke immediately; transient authority transport blips
+// tolerate up to 3 consecutive failures before revoking.
 func (p *registeredNativeProvider) watchConsent(ctx context.Context, cfg LiveConfigFrame, revoke context.CancelFunc) {
 	ticker := time.NewTicker(5 * time.Second)
 	defer ticker.Stop()
+	transientFailures := 0
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			if p.validateConsent(ctx, cfg) != nil {
-				revoke() // Stops held initialization before bounded cleanup takes its lock.
-				_ = p.closeFor(ctx)
-				return
+			err := p.validateConsent(ctx, cfg)
+			if err == nil {
+				transientFailures = 0
+				continue
 			}
+			if errors.Is(err, errNativeConsentTransient) {
+				transientFailures++
+				if transientFailures < 3 {
+					continue
+				}
+			}
+			revoke() // Stops held initialization before bounded cleanup takes its lock.
+			_ = p.closeFor(ctx)
+			return
 		}
 	}
 }
@@ -457,7 +505,8 @@ func (p *registeredNativeProvider) provision(ctx context.Context, resource store
 }
 
 // Native turns are admitted only from final audio transcripts. Text injection
-// and host reminders must not manufacture a privileged callback turn.
+// and host reminders must not manufacture a privileged callback turn or inject
+// system instructions on providers like GPT-Live and AssemblyAI.
 func (p *registeredNativeProvider) SendText(string) error {
 	return errors.New("voiceagent: native registered sessions require audio input")
 }
@@ -488,6 +537,7 @@ func (p *registeredNativeProvider) closeFor(ctx context.Context) error {
 }
 
 func (p *registeredNativeProvider) close(parent context.Context) error {
+	p.cancelBackgroundTasks(true)
 	// Revoke the callback before provider cleanup, including unacknowledged
 	// creates and failed WS readiness. Vendor outage never preserves authority.
 	p.mu.Lock()
@@ -551,7 +601,7 @@ func (p *registeredNativeProvider) receive(ctx context.Context) (*LiveMessage, e
 		if message != nil && message.Interrupted {
 			_ = p.CancelResponse()
 		}
-		if message == nil || err != nil || !delegatedNativeProvider(p.provider) {
+		if message == nil || err != nil || p.binding.DirectEndpoint != nil || !delegatedNativeProvider(p.provider) {
 			break
 		}
 		// Delegated vendors bind turns at their delegation event instead of
@@ -559,7 +609,6 @@ func (p *registeredNativeProvider) receive(ctx context.Context) (*LiveMessage, e
 		if !p.delegateTurns(message) {
 			return message, nil
 		}
-		// The message carried only a delegation or gated speech.
 		message, err = p.LiveProviderAdapter.Receive(ctx)
 	}
 	if message != nil && message.InputTranscriptDone && p.turns != nil {
@@ -570,13 +619,18 @@ func (p *registeredNativeProvider) receive(ctx context.Context) (*LiveMessage, e
 }
 
 // CancelResponse implements the existing tap-to-interrupt port. Vendor native
-// barge-in and explicit client cancellation both stop canonical agent effects.
+// barge-in and explicit client cancellation both stop canonical agent effects
+// and forward cancellation to the underlying realtime provider when supported.
 func (p *registeredNativeProvider) CancelResponse() error {
+	p.cancelAllDelegations()
 	p.mu.Lock()
 	callback := p.callback
 	p.mu.Unlock()
-	if callback != nil {
+	if callback != nil && !p.hasBackgroundTasks() {
 		callback.CancelTurn()
+	}
+	if canceller, ok := p.LiveProviderAdapter.(LiveResponseCanceller); ok {
+		return canceller.CancelResponse()
 	}
 	return nil
 }

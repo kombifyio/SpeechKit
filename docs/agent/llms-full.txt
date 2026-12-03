@@ -143,8 +143,9 @@ Core server surfaces:
   same LiveProvider contract.
 - Gemini Live (opt-in BYOK only, never a default; needs the operator's own
   `GOOGLE_AI_API_KEY` and `[providers.google]`): profile
-  `realtime.google.gemini-native-audio` with `gemini-3.8-live` (GA) and the
-  `gemini-3.8-live-extended-thinking` preview.
+  `realtime.google.gemini-native-audio` with `gemini-4-live` (GA, unified fast
+  dialogue and optional `thinking_level` low/medium/high, mid-session context
+  updates, and proactive audio/video).
 - xAI Grok Voice (opt-in BYOK only, never a default; needs the operator's own
   `XAI_API_KEY` and `[providers.xai]`): profile `realtime.xai.grok-voice` with
   `grok-voice-3.0` over the Realtime-compatible
@@ -164,7 +165,7 @@ Core server surfaces:
 - Retired model ids (for example `whisper-1`, `gpt-4o-transcribe`,
   `gpt-realtime-2`, `gemini-2.5-*`, Groq Llama 3.x) are listed with their
   successors in `catalog.RetiredModels`; persisted configs migrate on load.
-- Gemini Live Translate (opt-in BYOK only): `gemini-3.5-live-translate-preview`
+- Gemini Live Translate (opt-in BYOK only): `gemini-4-live-translate` (GA)
   via profile `realtime.google.gemini-live-translate`; keep it separate from
   the general dialogue profile.
 - Google Cloud STT/TTS (opt-in BYOK only): `stt.google.latest-long`,

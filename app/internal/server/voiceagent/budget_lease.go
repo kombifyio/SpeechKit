@@ -72,7 +72,8 @@ func (l *voiceBudgetLease) markConnected(at time.Time, provider string) {
 func (l *voiceBudgetLease) renew(next wssession.VoiceBudget, now time.Time) (voiceBudgetSegment, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if l.stopped || l.expired || !now.Before(time.Unix(l.budget.ExpiresAt, 0)) ||
+	// A prepared hold has no minutes to extend: it is activated, never renewed.
+	if l.stopped || l.expired || l.budget.Deferred || next.Deferred || !now.Before(time.Unix(l.budget.ExpiresAt, 0)) ||
 		next.ExpiresAt <= l.budget.ExpiresAt || !l.timer.Stop() {
 		return voiceBudgetSegment{}, wssession.ErrVoiceBudgetNotRenewable
 	}
@@ -80,6 +81,21 @@ func (l *voiceBudgetLease) renew(next wssession.VoiceBudget, now time.Time) (voi
 	l.budget, l.segment, l.since = next, l.segment+1, now
 	l.timer = time.AfterFunc(time.Until(time.Unix(next.ExpiresAt, 0)), l.fire)
 	return previous, nil
+}
+
+// activate replaces a prepared hold with its activated grant: the same
+// reservation and receipt, a deadline inside the prepared window, and no
+// minutes held before this moment. The deadline only ever moves earlier.
+func (l *voiceBudgetLease) activate(next wssession.VoiceBudget, now time.Time) error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.stopped || l.expired || !l.budget.Deferred || next.Deferred || next.ReservationID != l.budget.ReservationID ||
+		next.ReceiptToken != l.budget.ReceiptToken || next.ExpiresAt > l.budget.ExpiresAt || !now.Before(time.Unix(next.ExpiresAt, 0)) || !l.timer.Stop() {
+		return wssession.ErrVoiceBudgetUnavailable
+	}
+	l.budget = next
+	l.timer = time.AfterFunc(time.Until(time.Unix(next.ExpiresAt, 0)), l.fire)
+	return nil
 }
 
 // finish stops the deadline and returns the current reservation's segment.

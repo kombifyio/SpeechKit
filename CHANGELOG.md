@@ -13,6 +13,15 @@ IDs, source paths, and other maintainer-only vocabulary.
 
 ### Changed
 
+- Opt-in Gemini Live voice sessions now default to **Gemini 4 Live**
+  (`gemini-4-live`) and live translation sessions to **Gemini 4 Live Translate**
+  (`gemini-4-live-translate`), with automatic migration for saved Gemini 3.8
+  Live and Gemini 3.5 Live Translate configurations. Gemini 4 Live unifies fast
+  dialogue and configurable reasoning (`thinking_level` low, medium, or high)
+  on one model, adds in-place instruction and tool updates without reconnecting,
+  supports proactive audio/video and video frame streaming, and exposes target
+  language echo control for live translation.
+
 - The Windows Companion follows this device's kombify sign-in and opens its
   settings in the kombify app that carries it. Its pill shares the Kubi drawing,
   moves with pointer drags, and keeps SpeechKit's shortcuts available while
@@ -24,6 +33,12 @@ IDs, source paths, and other maintainer-only vocabulary.
   decoration, startup visibility, and polling/animation suspension on hide.
 
 ### Fixed
+
+- Kubi can be switched on and set up from the connected apps again after
+  Windows gave the chosen USB microphone a new id. The Companion now shows
+  the chosen microphone by its current id (or the system default while it is
+  unplugged), so the apps no longer refuse its settings as unreadable and
+  report "Not saved".
 
 - The first dictation after the PC was idle or woke from sleep no longer stops
   after a second or two while the shortcut is still held. Windows sometimes
@@ -120,6 +135,43 @@ Developers can use the stable SDK independently of experimental integrations.
 Experimental integrations use a separate module. Voice agents now recognize
 their adapter names when resolving supported options. Command-line and MCP
 behavior is unchanged.
+
+## 0.82.10 (2026-12-03)
+
+### Features
+
+* **speechkit:** adopt Gemini 4 Live and Live Translate with single-source catalog
+* **speechkit:** show concrete server model names and IDs in Companion model picker
+* **speechkit:** support explicit ambient ADC opt-in for Google STT v2 workload identity
+
+### Bug Fixes
+
+* **cloudauth:** retry device family binding while Auth0 lists new credentials
+* **security:** patch 9 npm/pnpm OSV advisories across all workspace roots
+* **speechkit:** add EU AI Act Art. 50 disclosure to public anonymous Voice Agent sessions
+* **speechkit:** align kombify default wake phrase to hey_kubi per
+* **speechkit:** backpressure voice output queue admission
+* **speechkit:** cancel held chords on non-modifier keys and mask Windows Start menu
+* **speechkit:** clear all 46 public SDK golangci-lint findings and gofmt failures
+* **speechkit:** embed vendored schema classifier identity at build time and lift go-common hold
+* **speechkit:** keep window picker WH_MOUSE_LL hook to recording point and clicks only
+* **speechkit:** repair OSS export build and unify Android catalog retirements
+* **speechkit:** skip repo copy size guard in MetadataOnly installer mirror
+* **speechkit:** the classifier rule set stays a deliberate literal; module and workspace files trigger the schema check
+* **speechkit:** two internal markers out of the public export (changelog entry, test message)
+
+## 0.82.9 (2026-12-02)
+
+### Features
+
+* **speechkit:** activate deferred voice budget at conversation start
+* **voice:** direct native realtime conversation, echo guard, and removal of spoken disclosures (, )
+* **voice:** signed Wiki briefing & direct reads, non-blocking background tasks, and platform think_mode
+
+### Bug Fixes
+
+* **speechkit:** isolate per-device voice mint buckets with aggregate account cap
+* **voice:** remove post-onboarding spoken and written AI disclosures
 
 ## 0.82.8 (2026-12-01)
 

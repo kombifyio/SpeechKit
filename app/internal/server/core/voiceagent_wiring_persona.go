@@ -9,6 +9,7 @@ import (
 	"github.com/kombifyio/SpeechKit/app/internal/server/persona"
 	vsserver "github.com/kombifyio/SpeechKit/app/internal/server/voiceagent"
 	"github.com/kombifyio/SpeechKit/app/internal/voiceagentprofile"
+	"github.com/kombifyio/SpeechKit/pkg/speechkit/catalog"
 	"github.com/kombifyio/SpeechKit/pkg/speechkit/speaker"
 	"github.com/kombifyio/SpeechKit/pkg/speechkit/voiceagent/live"
 	"github.com/kombifyio/SpeechKit/pkg/speechkit/x/voiceagent/live/openai"
@@ -58,21 +59,31 @@ func (r *personaResolver) resolve(start vsserver.StartFrame, stepIndex int) (vss
 	}
 
 	frame := vsserver.LiveConfigFrame{
-		Model:             r.resolveModel(start.Model, provider),
-		FallbackModel:     va.FallbackModel,
-		APIKey:            resolveRealtimeAPIKey(r.cfg, provider),
-		Voice:             firstNonEmpty(start.Voice, va.Voice),
-		SystemPrompt:      firstNonEmpty(start.SystemPromptOverride, va.FrameworkPrompt),
-		RefinementPrompt:  va.RefinementPrompt,
-		Locale:            firstNonEmpty(start.Locale, r.cfg.General.Language, "en"),
-		Automatic:         va.AutomaticActivityDetection,
-		StartSensitivity:  va.VADStartSensitivity,
-		EndSensitivity:    va.VADEndSensitivity,
-		PrefixPaddingMs:   intToInt32Clamp(va.VADPrefixPaddingMs),
-		SilenceDurationMs: intToInt32Clamp(va.VADSilenceDurationMs),
-		ActivityHandling:  va.ActivityHandling,
-		TurnCoverage:      va.TurnCoverage,
-		Speaker:           normalizeStartSpeakerOptions(start.Speaker),
+		Model:                           r.resolveModel(start.Model, provider),
+		FallbackModel:                   va.FallbackModel,
+		APIKey:                          resolveRealtimeAPIKey(r.cfg, provider),
+		Voice:                           firstNonEmpty(start.Voice, va.Voice),
+		SystemPrompt:                    firstNonEmpty(start.SystemPromptOverride, va.FrameworkPrompt),
+		RefinementPrompt:                va.RefinementPrompt,
+		Locale:                          firstNonEmpty(start.Locale, r.cfg.General.Language, "en"),
+		Automatic:                       va.AutomaticActivityDetection,
+		StartSensitivity:                va.VADStartSensitivity,
+		EndSensitivity:                  va.VADEndSensitivity,
+		PrefixPaddingMs:                 intToInt32Clamp(va.VADPrefixPaddingMs),
+		SilenceDurationMs:               intToInt32Clamp(va.VADSilenceDurationMs),
+		ActivityHandling:                va.ActivityHandling,
+		TurnCoverage:                    va.TurnCoverage,
+		EnableAffectiveDialog:           va.EnableAffectiveDialog,
+		ProactiveAudio:                  va.ProactiveAudio,
+		ProactiveVideo:                  va.ProactiveVideo,
+		ThinkingEnabled:                 va.ThinkingEnabled,
+		IncludeThoughts:                 va.IncludeThoughts,
+		ThinkingBudget:                  intToInt32Clamp(va.ThinkingBudget),
+		ThinkingLevel:                   va.ThinkingLevel,
+		ContextCompressionEnabled:       va.ContextCompressionEnabled,
+		ContextCompressionTriggerTokens: va.ContextCompressionTriggerTokens,
+		ContextCompressionTargetTokens:  va.ContextCompressionTargetTokens,
+		Speaker:                         normalizeStartSpeakerOptions(start.Speaker),
 	}
 
 	// Layer (2): persona + role + sequence. Explicit start-frame personas win;
@@ -138,9 +149,27 @@ func (r *personaResolver) resolve(start vsserver.StartFrame, stepIndex int) (vss
 		if resolved.TurnCoverage != "" {
 			frame.TurnCoverage = resolved.TurnCoverage
 		}
+		if resolved.Thinking != "" {
+			applyThinkingOverride(&frame, resolved.Thinking)
+		}
 	}
 
-	// Layer (1): explicit client activity-detection override.
+	// Layer (1): explicit client thinking & activity-detection overrides.
+	// If an older client explicitly pinned the retired extended-thinking model
+	// ID without sending start.Thinking, preserve reasoning mode on gemini-4-live.
+	if strings.EqualFold(strings.TrimSpace(start.Model), "gemini-3.8-live-extended-thinking") &&
+		strings.TrimSpace(start.Thinking) == "" && !frame.ThinkingEnabled {
+		applyThinkingOverride(&frame, "low")
+	}
+	if strings.TrimSpace(start.Thinking) != "" {
+		applyThinkingOverride(&frame, start.Thinking)
+	}
+	if start.ProactiveAudio {
+		frame.ProactiveAudio = true
+	}
+	if start.ProactiveVideo {
+		frame.ProactiveVideo = true
+	}
 	if start.ActivityDetection != nil {
 		ad := start.ActivityDetection
 		frame.Automatic = ad.Automatic
@@ -166,6 +195,18 @@ func (r *personaResolver) resolve(start vsserver.StartFrame, stepIndex int) (vss
 	return frame, nil
 }
 
+func applyThinkingOverride(frame *vsserver.LiveConfigFrame, raw string) {
+	level := strings.ToLower(strings.TrimSpace(raw))
+	switch level {
+	case "off", "none", "minimal":
+		frame.ThinkingEnabled = false
+		frame.ThinkingLevel = string(live.ThinkingLevelOff)
+	case "low", "medium", "high":
+		frame.ThinkingEnabled = true
+		frame.ThinkingLevel = level
+	}
+}
+
 func intToInt32Clamp(value int) int32 {
 	const (
 		maxInt32 = 1<<31 - 1
@@ -182,10 +223,13 @@ func intToInt32Clamp(value int) int32 {
 }
 
 func (r *personaResolver) resolveModel(startModel, provider string) string {
+	provider = normalizeVoiceAgentProvider(provider)
 	if explicit := strings.TrimSpace(startModel); explicit != "" {
+		if target := retirementProviderTarget(provider); target != "" {
+			return catalog.CurrentModelID(target, explicit)
+		}
 		return explicit
 	}
-	provider = normalizeVoiceAgentProvider(provider)
 	if provider == ProviderOpenAI {
 		return firstNonEmpty(r.cfg.Providers.OpenAI.RealtimeModel, liveDefaultModel(provider), openai.DefaultRealtimeModel)
 	}
@@ -197,6 +241,23 @@ func (r *personaResolver) resolveModel(startModel, provider string) string {
 		return model
 	}
 	return ""
+}
+
+func retirementProviderTarget(provider string) string {
+	switch normalizeVoiceAgentProvider(provider) {
+	case ProviderGemini:
+		return "google"
+	case ProviderOpenAI, ProviderGPTLive:
+		return "openai"
+	case ProviderDeepgram:
+		return "deepgram"
+	case ProviderAssemblyAI:
+		return "assemblyai"
+	case ProviderXAI:
+		return "xai"
+	default:
+		return ""
+	}
 }
 
 func liveDefaultModel(provider string) string {

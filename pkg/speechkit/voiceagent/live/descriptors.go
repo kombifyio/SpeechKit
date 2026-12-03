@@ -337,7 +337,7 @@ func DefaultProviderDescriptors() []ProviderDescriptor {
 			},
 			AuthRequirement: "api_key",
 			Transport:       "websocket",
-			EvidenceURL:     "https://ai.google.dev/gemini-api/docs/models/gemini-3.5-live-translate-preview",
+			EvidenceURL:     "https://ai.google.dev/gemini-api/docs/models/gemini-4-live-translate",
 		},
 	}
 }

@@ -321,7 +321,7 @@ func DefaultProviderProfiles() []ProviderProfile {
 			Batch:               false,
 			IdentificationLevel: string(IdentificationNone),
 			Capabilities:        []Capability{},
-			RequiredEnvVars:     []string{"GOOGLE_APPLICATION_CREDENTIALS", "SPEECHKIT_GOOGLE_STT_CREDENTIALS_JSON"},
+			RequiredEnvVars:     []string{"GOOGLE_APPLICATION_CREDENTIALS", "SPEECHKIT_GOOGLE_STT_CREDENTIALS_JSON", "SPEECHKIT_GOOGLE_STT_CREDENTIALS"},
 			Status:              "implemented",
 		},
 		{

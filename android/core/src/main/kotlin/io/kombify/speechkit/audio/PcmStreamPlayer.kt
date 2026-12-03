@@ -121,7 +121,7 @@ private fun createAndroidTrack(sampleRateHz: Int): PcmPlaybackTrack {
     if (minBuffer <= 0) throw PcmPlaybackException("playback_device_failed")
     val floor = sampleRateHz * AudioFormat.BYTES_PER_SAMPLE * 400 / 1000
     val active = AudioTrack.Builder()
-        .setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_ASSISTANT)
+        .setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
             .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build())
         .setAudioFormat(AndroidAudioFormat.Builder().setEncoding(AndroidAudioFormat.ENCODING_PCM_16BIT)
             .setSampleRate(sampleRateHz).setChannelMask(AndroidAudioFormat.CHANNEL_OUT_MONO).build())

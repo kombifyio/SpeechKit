@@ -15,18 +15,20 @@ func (e turnError) Code() string  { return e.code }
 type ErrorClass string
 
 const (
-	// ClassLimit: a usage limit of the account or device is reached (credit
-	// budget, rate limit, conversations per device). Waiting or ending another
-	// conversation helps; the plan may raise it.
+	// ClassLimit marks a usage limit of the account or device being reached
+	// (credit budget, rate limit, conversations per device). Waiting or ending
+	// another conversation helps; the plan may raise it.
 	ClassLimit ErrorClass = "limit"
-	// ClassOutage: the service or a provider could not answer. Nothing on the
-	// user's side is wrong; trying again later helps.
+	// ClassOutage marks the service or a provider being unable to answer.
+	// Nothing on the user's side is wrong; trying again later helps.
 	ClassOutage ErrorClass = "outage"
-	// ClassRight: the account, plan or agent lacks the right for this turn.
+	// ClassRight marks the account, plan or agent lacking the right for this
+	// turn.
 	ClassRight ErrorClass = "right"
-	// ClassConsent: cloud voice or recording consent is missing.
+	// ClassConsent marks missing cloud voice or recording consent.
 	ClassConsent ErrorClass = "consent"
-	// ClassExpired: the session's authorization ran out; start a new session.
+	// ClassExpired marks the session's authorization having run out; start a
+	// new session.
 	ClassExpired ErrorClass = "expired"
 )
 

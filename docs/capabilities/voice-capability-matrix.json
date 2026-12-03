@@ -86,11 +86,11 @@
       "auth_method": "GOOGLE_AI_API_KEY websocket bearer token",
       "required_env_vars": ["GOOGLE_AI_API_KEY"],
       "profile_id": "realtime.google.gemini-live-translate",
-      "evidence_url": "https://ai.google.dev/gemini-api/docs/models/gemini-3.5-live-translate-preview",
-      "status": "experimental",
-      "implementation_status": "experimental",
-      "runtime_status": "provider_documented",
-      "runtime_detail": "gemini_3_5_live_translate_profile_added_live_gate_pending"
+      "evidence_url": "https://ai.google.dev/gemini-api/docs/models/gemini-4-live-translate",
+      "status": "implemented",
+      "implementation_status": "implemented",
+      "runtime_status": "adapter_wired",
+      "runtime_detail": "gemini_4_live_translate_adapter_wired_live_gate_pending"
     },
     {
       "mode": "dictation",
@@ -335,8 +335,8 @@
       "streaming_or_batch": "streaming",
       "identification_level": "none",
       "identity_method": "transcription_only_no_speaker_labels",
-      "auth_method": "GOOGLE_APPLICATION_CREDENTIALS or SPEECHKIT_GOOGLE_STT_CREDENTIALS_JSON",
-      "required_env_vars": ["GOOGLE_APPLICATION_CREDENTIALS", "SPEECHKIT_GOOGLE_STT_CREDENTIALS_JSON"],
+      "auth_method": "GOOGLE_APPLICATION_CREDENTIALS, SPEECHKIT_GOOGLE_STT_CREDENTIALS_JSON or SPEECHKIT_GOOGLE_STT_CREDENTIALS=ambient",
+      "required_env_vars": ["GOOGLE_APPLICATION_CREDENTIALS", "SPEECHKIT_GOOGLE_STT_CREDENTIALS_JSON", "SPEECHKIT_GOOGLE_STT_CREDENTIALS"],
       "profile_id": "speaker.google.v2-streaming-transcription",
       "evidence_url": "https://docs.cloud.google.com/speech-to-text/docs/models/chirp-3",
       "status": "not_supported",

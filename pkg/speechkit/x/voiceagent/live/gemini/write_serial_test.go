@@ -1,6 +1,7 @@
 package gemini
 
 import (
+	"context"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -26,27 +27,33 @@ func (s *overlapSession) write() error {
 	s.inFlight.Add(-1)
 	return nil
 }
-func (s *overlapSession) SendRealtimeInput(genai.LiveRealtimeInput) error    { return s.write() }
-func (s *overlapSession) SendToolResponse(genai.LiveToolResponseInput) error { return s.write() }
-func (s *overlapSession) Receive() (*genai.LiveServerMessage, error)         { select {} }
-func (s *overlapSession) Close() error                                       { return nil }
+func (s *overlapSession) SendRealtimeInput(genai.LiveRealtimeInput) error       { return s.write() }
+func (s *overlapSession) SendToolResponse(genai.LiveToolResponseInput) error    { return s.write() }
+func (s *overlapSession) SendContextUpdate(genai.LiveClientContextUpdate) error { return s.write() }
+func (s *overlapSession) Receive() (*genai.LiveServerMessage, error)            { select {} }
+func (s *overlapSession) Close() error                                          { return nil }
 
-// Regression: a tool response sent from its own goroutine (registered-agent
-// delegation, tool bridge) must not write concurrently with streamed audio.
+// Regression: tool responses, context updates and video frames sent from their
+// own goroutines must not write concurrently with streamed audio.
 func TestSessionWritesAreSerialised(t *testing.T) {
 	session := &overlapSession{}
-	p := &Provider{session: session}
+	p := &Provider{session: session, lastConfig: &live.LiveConfig{Model: "gemini-4-live"}}
 	var wg sync.WaitGroup
-	for i := range 8 {
+	for i := range 12 {
 		wg.Add(1)
-		go func() {
+		go func(idx int) {
 			defer wg.Done()
-			if i%2 == 0 {
+			switch idx % 4 {
+			case 0:
 				_ = p.SendAudio([]byte{0, 0})
-			} else {
+			case 1:
 				_ = p.SendToolResponse(live.ToolResponse{ID: "call", Name: "tool"})
+			case 2:
+				_ = p.UpdateInstructions(context.Background(), live.LiveConfig{FrameworkPrompt: "updated"})
+			case 3:
+				_ = p.SendVideo("image/jpeg", []byte{0xff, 0xd8})
 			}
-		}()
+		}(i)
 	}
 	wg.Wait()
 	if session.overlap.Load() {

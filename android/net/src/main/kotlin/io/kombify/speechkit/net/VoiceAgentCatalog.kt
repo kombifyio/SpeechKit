@@ -2,6 +2,7 @@ package io.kombify.speechkit.net
 
 import com.squareup.moshi.Json
 import com.squareup.moshi.JsonClass
+import io.kombify.speechkit.domain.ConnectionProfile
 import java.io.IOException
 
 /** A Voice Agent profile projected from the canonical SpeechKit catalog. */
@@ -65,10 +66,19 @@ data class VoiceAgentVariant(
     val recommended: Boolean = false,
 )
 
+/** A retired model ID and its canonical successor, generated from Go catalog.RetiredModels. */
+@JsonClass(generateAdapter = true)
+data class RetiredModel(
+    val provider: String = "",
+    val modelId: String = "",
+    val replacement: String = "",
+)
+
 /** The profile catalog uses the same `{profiles:[...]}` envelope as the REST API. */
 @JsonClass(generateAdapter = true)
 data class VoiceAgentProfileCatalog(
     val profiles: List<VoiceAgentProfile> = emptyList(),
+    val retiredModels: List<RetiredModel> = emptyList(),
 )
 
 /** Runtime readiness for one profile on the selected SpeechKit server. */
@@ -100,15 +110,49 @@ object VoiceAgentCatalog {
     private const val RESOURCE = "/speechkit-voice-profiles.json"
     private val adapter = DictationStreamCodec.defaultMoshi().adapter(VoiceAgentProfileCatalog::class.java)
 
-    fun bundled(): List<VoiceAgentProfile> {
+    private fun bundledCatalog(): VoiceAgentProfileCatalog {
         val stream = VoiceAgentCatalog::class.java.getResourceAsStream(RESOURCE)
             ?: throw IllegalStateException("Bundled SpeechKit Voice Agent catalog is missing")
         return stream.use { input ->
             val catalog = adapter.fromJson(input.readBytes().toString(Charsets.UTF_8))
                 ?: throw IOException("Bundled SpeechKit Voice Agent catalog is empty")
             require(catalog.profiles.isNotEmpty()) { "Bundled SpeechKit Voice Agent catalog has no profiles" }
-            catalog.profiles
+            catalog
         }
+    }
+
+    fun bundled(): List<VoiceAgentProfile> = bundledCatalog().profiles
+
+    /**
+     * Returns the canonical Gemini Live model ID from the bundled SpeechKit
+     * catalog projection (`speechkit-voice-profiles.json`), falling back to
+     * [ConnectionProfile.DEFAULT_GEMINI_LIVE_MODEL] only if the profile omits one.
+     */
+    fun defaultGeminiLiveModel(): String =
+        runCatching { bundled() }.getOrNull()
+            ?.firstOrNull { it.adapterKind == "gemini_live" }
+            ?.modelId
+            ?.takeIf { it.isNotBlank() }
+            ?: ConnectionProfile.DEFAULT_GEMINI_LIVE_MODEL
+
+    /**
+     * Resolves a saved Gemini Live model preference, migrating blank or retired
+     * Google model IDs using the catalog-generated `retiredModels` table while
+     * preserving any explicit non-retired override.
+     */
+    fun normalizeGeminiLiveModel(saved: String?): String {
+        val trimmed = saved?.trim().orEmpty()
+        if (trimmed.isEmpty()) {
+            return defaultGeminiLiveModel()
+        }
+        val replacement = runCatching { bundledCatalog().retiredModels }.getOrNull()
+            ?.firstOrNull {
+                it.provider.equals("google", ignoreCase = true) &&
+                    it.modelId.equals(trimmed, ignoreCase = true)
+            }
+            ?.replacement
+            ?.takeIf { it.isNotBlank() }
+        return replacement ?: trimmed
     }
 
     /**

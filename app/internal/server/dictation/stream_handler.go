@@ -252,6 +252,11 @@ func (h *StreamHandler) createSession(w http.ResponseWriter, r *http.Request) {
 	// session. An unmetered local caller carries no reservation and is
 	// admitted as before.
 	budget := wssession.VoiceBudget(middleware.VoiceBudgetFromContext(r.Context()))
+	if budget.Deferred {
+		// A recording has no conversation start to activate a prepared hold at.
+		httpx.WriteError(w, http.StatusForbidden, "voice_budget_activation_unsupported", "A recording needs an immediate Voice reservation.")
+		return
+	}
 	session, ticket, err := h.manager.CreateWithVoiceBudget(wssession.Identity{
 		UserID: id.UserID,
 		OrgID:  id.OrgID,

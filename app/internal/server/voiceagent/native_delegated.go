@@ -3,34 +3,41 @@
 package voiceagent
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
-	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 
+	"github.com/kombifyio/SpeechKit/pkg/speechkit/netsec"
 	"github.com/kombifyio/SpeechKit/pkg/speechkit/voiceagent/cascaded"
 	"github.com/kombifyio/SpeechKit/pkg/speechkit/voiceagent/live"
+	"github.com/kombifyio/SpeechKit/pkg/speechkit/x/voiceagent/a2a"
 	"github.com/kombifyio/SpeechKit/pkg/speechkit/x/voiceagent/live/openailive"
 )
 
-// Delegated native media: GPT-Live (client delegation), Gemini Live (one
-// blocking function) and xAI Grok Voice (one function tool) have no custom-LLM
-// callback, so the registered agent answers the vendor's own delegation event
-// in-process through the same a2a.OpenAIHandler authority (consent
-// revalidation, expiry, final-turn binding, replay protection and disclosure)
-// that serves the AssemblyAI and Deepgram HTTP callback. The vendor model only
-// listens and speaks: its instructions are replaced by nativeDelegationPrompt,
-// its only tool is nativeDelegateTool, and the persona or bridge tools never
-// reach it.
-
 const (
-	// nativeDelegateTool is the single function a Gemini or Grok session can
-	// call; GPT-Live raises session.delegation.created instead.
+	// nativeDelegateTool is the legacy single function name accepted alongside ask_companion.
 	nativeDelegateTool = "ask_registered_agent"
-	// nativeGeminiDelegateModel carries delegated Gemini speech when the
-	// selected Live model cannot delegate.
-	nativeGeminiDelegateModel = "gemini-3.8-live"
+	// nativeCompanionTool is the on-demand Companion tool offered to native realtime models.
+	nativeCompanionTool = "ask_companion"
+	// nativeWikiSearchTool and nativeWikiReadTool are the read-only knowledge tools the host answers directly
+	// against the session's signed wiki endpoint, without a Companion turn.
+	nativeWikiSearchTool = "wiki_search"
+	nativeWikiReadTool   = "wiki_read"
+	// nativeBackgroundTool starts Companion work without blocking the realtime model (non-Gemini providers;
+	// Gemini has native non-blocking function calls).
+	nativeBackgroundTool = "start_background_task"
+	// nativeWikiResponseLimit bounds one wiki answer returned to the vendor.
+	nativeWikiResponseLimit = 8 << 10
+	// nativeBackgroundQueueLimit bounds finished background results waiting for an idle boundary.
+	nativeBackgroundQueueLimit = 8
 	// nativeHeardWait bounds how long a delegation waits for the caller's
 	// transcript when the vendor's tool call overtakes it.
 	nativeHeardWait = 1500 * time.Millisecond
@@ -38,12 +45,6 @@ const (
 	// ends the caller's utterance when no transcript-done event arrives.
 	nativeHeardQuiet = 300 * time.Millisecond
 )
-
-const nativeDelegationPrompt = `You are only the voice of a registered agent. You never answer, decide or act on your own, and you use no knowledge or tools of your own.
-For every caller turn, %s and wait for the result. This holds for every caller turn without exception, including simple questions, general knowledge, greetings, thanks and small talk, even when you know the answer: the registered agent is the only source of answers. Delegate before saying anything and do not guess the result while waiting.
-Speak the result to the caller faithfully and completely in the caller's language, without adding, omitting or changing any fact, number, name or commitment.
-If the result reports an error, say only the sentence given in the result.
-If the result is exactly "` + nativeInterruptedResult + `", the caller has interrupted: say nothing and wait for the caller.`
 
 // nativeInterruptedResult settles a delegation whose agent turn a barge-in
 // canceled; the prompt tells the vendor to ignore it without speaking.
@@ -53,71 +54,92 @@ const nativeInterruptedResult = "[interrupted]"
 // in-process instead of through the vendor custom-LLM callback.
 func delegatedNativeProvider(provider string) bool {
 	switch provider {
-	case "gpt-live", "gemini", "xai":
+	case "gpt-live", "openai", "gemini", "xai", "deepgram", "assemblyai":
 		return true
 	default:
 		return false
 	}
 }
 
-// applyNativeDelegation replaces the vendor's instructions and tools so the
-// registered agent stays the only reasoner.
 func applyNativeDelegation(cfg *LiveConfigFrame, provider string) {
-	cfg.RefinementPrompt = ""
-	cfg.Tools = nil
-	if provider == "gpt-live" {
-		cfg.NativeClientDelegation = true
-		cfg.SystemPrompt = fmt.Sprintf(nativeDelegationPrompt, "delegate the caller's request to the client application")
-		return
+	cfg.NativeClientDelegation = false
+	prompt := "\n\nYou are the user's Companion. Speak naturally and concisely in the user's language. Answer ordinary conversation directly. Only call " + nativeCompanionTool + " when personal account data, memory, homelab/device state or actions are needed. If a tool returns \"" + nativeInterruptedResult + "\", the user interrupted: say nothing and listen."
+	// Gemini 4 Live (with thinking enabled) and legacy extended-thinking Live models reject blocking tools, and Gemini calls non-blocking natively.
+	behavior := "blocking"
+	if provider == "gemini" {
+		behavior = "non_blocking"
 	}
-	cfg.SystemPrompt = fmt.Sprintf(nativeDelegationPrompt, "call the function "+nativeDelegateTool+" exactly once")
-	tool := ToolDefinitionFrame{
-		Name:        nativeDelegateTool,
-		Description: "Hands the caller's latest request to the registered agent and returns the answer to speak.",
-		Behavior:    "blocking",
+	cfg.Tools = append(cfg.Tools, companionToolDefinition(behavior))
+	if provider != "gemini" {
+		cfg.Tools = append(cfg.Tools, ToolDefinitionFrame{
+			Name:                 nativeBackgroundTool,
+			Description:          "Start longer Companion work (research, multi-step actions) without pausing the conversation. Returns at once; the result arrives later as a message to relay briefly.",
+			ParametersJSONSchema: map[string]any{"type": "object", "properties": map[string]any{"request": map[string]any{"type": "string"}}, "required": []string{"request"}},
+			Behavior:             "blocking",
+		})
+		prompt += " For longer work call " + nativeBackgroundTool + ", then keep talking; when its result arrives as a message, relay it briefly."
 	}
-	// Gemini 3.8 Live Extended Thinking never hands a client function call
-	// over (it reports a system error ~20 s later instead), so it cannot
-	// delegate. The registered agent reasons here anyway: Gemini 3.8 Live
-	// carries the speech.
-	if strings.Contains(strings.ToLower(cfg.Model), "live-extended-thinking") {
-		cfg.Model = nativeGeminiDelegateModel
+	if cfg.WikiEndpoint != "" {
+		cfg.Tools = append(cfg.Tools, wikiToolDefinitions(behavior)...)
+		prompt += " Use " + nativeWikiSearchTool + " and " + nativeWikiReadTool + " for quick lookups in the user's knowledge wiki instead of " + nativeCompanionTool + "."
 	}
-	cfg.Tools = []ToolDefinitionFrame{tool}
+	cfg.SystemPrompt = strings.TrimSpace(cfg.SystemPrompt + prompt)
 }
 
-// delegateTurns records the caller's transcript and starts one agent turn per
-// vendor delegation. It strips the vendor's tool calls so they never reach
-// the client, and reports whether the message carried only tool calls or
-// gated vendor speech, so nothing is left to forward.
+func companionToolDefinition(behavior string) ToolDefinitionFrame {
+	return ToolDefinitionFrame{
+		Name:                 nativeCompanionTool,
+		Description:          "Call only for personal data, memory, homelab or device control, or actions. Answer normal conversation directly.",
+		ParametersJSONSchema: map[string]any{"type": "object", "properties": map[string]any{"request": map[string]any{"type": "string"}}, "required": []string{"request"}},
+		Behavior:             behavior,
+	}
+}
+
+// wikiToolDefinitions are the two fast read-only knowledge tools. They answer in well under a second, so
+// behavior stays whatever the provider accepts for ask_companion (never "blocking" on Gemini).
+func wikiToolDefinitions(behavior string) []ToolDefinitionFrame {
+	return []ToolDefinitionFrame{{
+		Name:        nativeWikiSearchTool,
+		Description: "Quickly search the user's knowledge wiki. Read-only.",
+		ParametersJSONSchema: map[string]any{"type": "object", "properties": map[string]any{
+			"query":   map[string]any{"type": "string"},
+			"project": map[string]any{"type": "string"},
+			"limit":   map[string]any{"type": "integer", "minimum": 1, "maximum": 10},
+		}, "required": []string{"query"}},
+		Behavior: behavior,
+	}, {
+		Name:        nativeWikiReadTool,
+		Description: "Read one page of the user's knowledge wiki by slug. Read-only.",
+		ParametersJSONSchema: map[string]any{"type": "object", "properties": map[string]any{
+			"pageSlug":  map[string]any{"type": "string"},
+			"spaceSlug": map[string]any{"type": "string"},
+			"project":   map[string]any{"type": "string"},
+			"anchor":    map[string]any{"type": "string"},
+		}, "required": []string{"pageSlug"}},
+		Behavior: behavior,
+	}}
+}
+
+// wikiToolsAvailable reports whether the session can sign direct wiki reads: only a registered agent's
+// delegation (lease, bearer and signed delegation headers) authorizes them.
+func (cfg LiveConfigFrame) wikiToolsAvailable() bool {
+	return cfg.WikiEndpoint != "" && cfg.DirectEndpoint == nil && cfg.AgentTargetID != "" && cfg.AgentEndpoint != ""
+}
+
 func (p *registeredNativeProvider) delegateTurns(message *LiveMessage) bool {
-	consumed := len(message.ToolCalls) > 0 || len(message.Audio) > 0 || message.OutputTranscript != "" || message.OutputTranscriptDone
+	consumed := len(message.ToolCalls) > 0 || len(message.ToolCallCancellationIDs) > 0
 	p.heardMu.Lock()
 	if message.Interrupted {
 		// Barge-in starts a new caller turn: leftovers must not prefix it.
-		p.heard, p.heardDone, p.heardTaken = "", false, false
-		p.awaitAnswer = false
-	}
-	for _, call := range message.ToolCalls {
-		if call.Name == nativeDelegateTool || call.Name == openailive.ClientDelegationTool {
-			p.awaitAnswer = true
-		}
-	}
-	if message.Done && p.awaitAnswer {
-		// The vendor ended its turn before the agent's answer arrived; the
-		// turn ends once the answer has been spoken.
-		message.Done = false
-		consumed = true
-	}
-	if p.heardTaken && (len(message.Audio) > 0 || message.OutputTranscript != "") {
-		// The vendor answers the delegation: fragments heard since it took
-		// the utterance belong to no turn (GPT-Live never reports Done).
 		p.heard, p.heardDone, p.heardTaken = "", false, false
 	}
 	if message.InputTranscript != "" {
 		if full, ok := message.ProviderMetadata["transcript"].(string); ok {
 			p.heard = full // Cumulative transcript that may correct earlier words.
 		} else {
+			if p.heard != "" && !strings.HasSuffix(p.heard, " ") && !strings.HasPrefix(message.InputTranscript, " ") {
+				p.heard += " "
+			}
 			p.heard += message.InputTranscript
 		}
 		p.heardAt = time.Now()
@@ -125,53 +147,92 @@ func (p *registeredNativeProvider) delegateTurns(message *LiveMessage) bool {
 	if message.InputTranscriptDone {
 		p.heardDone = true
 	}
-	if message.Done && p.heardTaken {
-		// The vendor turn that answered a delegation ended; fragments that
-		// arrived after the delegation took the utterance belong to no turn.
+	if (len(message.Audio) > 0 || message.OutputTranscript != "" || message.Done) && len(message.ToolCalls) == 0 {
+		// The vendor answered directly (or finished the turn) without delegating:
+		// clear heard fragments so p.heard never accumulates across turns or feeds
+		// a later synthetic tool call with stale caller speech.
 		p.heard, p.heardDone, p.heardTaken = "", false, false
 	}
-	p.gateSpeech(message)
 	p.heardMu.Unlock()
+	if flush := p.noteSpeaking(message); flush != "" {
+		// An idle boundary: the vendor finished its turn, so the oldest finished background result may speak.
+		go p.sendBackgroundText(flush)
+	}
+	if len(message.ToolCallCancellationIDs) > 0 {
+		p.cancelDelegations(message.ToolCallCancellationIDs)
+		message.ToolCallCancellationIDs = nil
+	}
+	remaining := message.ToolCalls[:0]
 	for _, call := range message.ToolCalls {
-		if call.Name == nativeDelegateTool || call.Name == openailive.ClientDelegationTool {
+		switch {
+		case call.Name == nativeCompanionTool || call.Name == nativeDelegateTool || call.Name == openailive.ClientDelegationTool:
 			go p.answerDelegation(call)
+		case call.Name == nativeBackgroundTool && p.provider != "gemini":
+			go p.startBackgroundTask(call)
+		case (call.Name == nativeWikiSearchTool || call.Name == nativeWikiReadTool) && p.binding.wikiToolsAvailable():
+			go p.answerWiki(call)
+		default:
+			remaining = append(remaining, call)
 		}
 	}
-	message.ToolCalls = nil
-	return consumed && len(message.Audio) == 0 && message.OutputTranscript == "" && !message.OutputTranscriptDone &&
+	message.ToolCalls = remaining
+	return consumed && len(message.ToolCalls) == 0 && len(message.Audio) == 0 && message.OutputTranscript == "" && !message.OutputTranscriptDone &&
 		message.InputTranscript == "" && !message.InputTranscriptDone && !message.Done && !message.Interrupted &&
 		!message.GoAway && !message.SessionResumable && message.ErrorCode == "" && message.ErrorMessage == ""
 }
 
-// gateSpeech drops vendor speech (audio and assistant transcript) outside the
-// window that opens when a delegation result is handed to the vendor and
-// closes when that response ends: the vendor must not answer from its own
-// knowledge. Gemini and Grok end the window at their turn end (or barge-in);
-// GPT-Live has no turn end, so its window closes, best effort, when the
-// caller speaks again after the answer started. Caller with heardMu held.
-func (p *registeredNativeProvider) gateSpeech(message *LiveMessage) {
-	if !p.speakOpen {
-		message.Audio, message.OutputTranscript, message.OutputTranscriptDone = nil, "", false
+func (p *registeredNativeProvider) registerDelegationCancel(id string, cancel context.CancelFunc) {
+	if id == "" || cancel == nil {
 		return
 	}
-	if len(message.Audio) > 0 || message.OutputTranscript != "" {
-		p.speakSeen = true
+	p.callsMu.Lock()
+	if p.activeCalls == nil {
+		p.activeCalls = make(map[string]context.CancelFunc)
 	}
-	callerAgain := p.provider == "gpt-live" && message.InputTranscript != "" && p.speakSeen
-	if message.Interrupted || callerAgain || (message.Done && p.speakSeen) {
-		p.speakOpen, p.speakSeen = false, false
+	p.activeCalls[id] = cancel
+	p.callsMu.Unlock()
+}
+
+func (p *registeredNativeProvider) unregisterDelegationCancel(id string) {
+	if id == "" {
+		return
+	}
+	p.callsMu.Lock()
+	delete(p.activeCalls, id)
+	p.callsMu.Unlock()
+}
+
+func (p *registeredNativeProvider) cancelDelegations(ids []string) {
+	p.callsMu.Lock()
+	cancels := make([]context.CancelFunc, 0, len(ids))
+	for _, id := range ids {
+		if cancel, ok := p.activeCalls[id]; ok {
+			cancels = append(cancels, cancel)
+			delete(p.activeCalls, id)
+		}
+	}
+	p.callsMu.Unlock()
+	for _, cancel := range cancels {
+		cancel()
 	}
 }
 
-// openSpeech admits the vendor's response to a delegation result.
-func (p *registeredNativeProvider) openSpeech() {
-	p.heardMu.Lock()
-	p.speakOpen, p.speakSeen, p.awaitAnswer = true, false, false
-	p.heardMu.Unlock()
+func (p *registeredNativeProvider) cancelAllDelegations() {
+	p.callsMu.Lock()
+	cancels := make([]context.CancelFunc, 0, len(p.activeCalls))
+	for id, cancel := range p.activeCalls {
+		cancels = append(cancels, cancel)
+		delete(p.activeCalls, id)
+	}
+	p.callsMu.Unlock()
+	for _, cancel := range cancels {
+		cancel()
+	}
 }
 
-// answerDelegation runs the registered agent on the caller's transcript and
-// returns its answer, or a safe failure code, to the vendor.
+// answerDelegation runs the registered agent strictly on the host-observed
+// caller utterance (never on model-invented arguments without caller speech)
+// and returns its answer, or a safe failure code, to the vendor.
 func (p *registeredNativeProvider) answerDelegation(call ToolCall) {
 	p.mu.Lock()
 	callback, turns, ctx, closed, locale := p.callback, p.turns, p.ctx, p.closed, p.binding.Locale
@@ -180,18 +241,20 @@ func (p *registeredNativeProvider) answerDelegation(call ToolCall) {
 	if closed || callback == nil || turns == nil || ctx == nil || !ok {
 		return
 	}
+	callCtx, cancelCall := context.WithCancel(ctx)
+	p.registerDelegationCancel(call.ID, cancelCall)
+	defer func() {
+		p.unregisterDelegationCancel(call.ID)
+		cancelCall()
+	}()
 	code := "caller_speech_not_captured"
-	if utterance := p.takeHeard(ctx); utterance != "" {
-		turns.Observe(utterance, call.ID)
-		answer, err := callback.Answer(ctx, utterance)
+	if observed := p.takeHeard(callCtx); observed != "" {
+		turns.Observe(observed, call.ID)
+		answer, err := callback.Answer(callCtx, observed)
 		switch {
 		case ctx.Err() != nil:
 			return // Teardown: the vendor session is closing.
-		case errors.Is(err, context.Canceled):
-			// Barge-in canceled the agent turn: settle the pending delegation
-			// without prompting vendor speech over the caller. The speech gate
-			// stays closed; Gemini has no silent result for blocking calls and
-			// relies on the prompt to ignore it.
+		case errors.Is(err, context.Canceled) || callCtx.Err() != nil:
 			frame := ToolResponseFrame{ID: call.ID, Name: call.Name, Response: map[string]any{"result": nativeInterruptedResult}}
 			if p.provider != "gemini" {
 				frame.Scheduling = string(live.ToolResponseSchedulingSilent)
@@ -207,18 +270,24 @@ func (p *registeredNativeProvider) answerDelegation(call ToolCall) {
 		case strings.TrimSpace(answer) == "":
 			code = "agent_turn_failed"
 		default:
-			p.openSpeech()
-			_ = responder.SendToolResponse(ToolResponseFrame{ID: call.ID, Name: call.Name, Response: map[string]any{"result": answer}})
+			frame := ToolResponseFrame{ID: call.ID, Name: call.Name, Response: map[string]any{"result": answer}}
+			if p.provider == "gemini" {
+				frame.Scheduling = string(live.ToolResponseSchedulingWhenIdle)
+			}
+			_ = responder.SendToolResponse(frame)
 			return
 		}
 	}
 	// A failed or empty turn never lets the vendor improvise: the result is
 	// a fixed host line, and the follow-up response may only say it.
 	line := nativeFailureLine(locale, code)
-	p.openSpeech()
-	_ = responder.SendToolResponse(ToolResponseFrame{ID: call.ID, Name: call.Name,
+	frame := ToolResponseFrame{ID: call.ID, Name: call.Name,
 		Response:             map[string]any{"error": code, "result": line},
-		FollowUpInstructions: "Say exactly this sentence and nothing else: " + line})
+		FollowUpInstructions: "Say exactly this sentence and nothing else: " + line}
+	if p.provider == "gemini" {
+		frame.Scheduling = string(live.ToolResponseSchedulingWhenIdle)
+	}
+	_ = responder.SendToolResponse(frame)
 }
 
 // nativeFailureLine is the host-authored sentence spoken for a delegation
@@ -260,4 +329,417 @@ func (p *registeredNativeProvider) takeHeard(ctx context.Context) string {
 		case <-time.After(25 * time.Millisecond):
 		}
 	}
+}
+
+// noteSpeaking tracks who is talking from the vendor's events, so a finished background result is spoken only at an
+// idle boundary. It returns the oldest pending result when this event is the vendor's turn end (Done) and nobody is
+// talking; the caller sends it.
+func (p *registeredNativeProvider) noteSpeaking(message *LiveMessage) string {
+	p.bgMu.Lock()
+	defer p.bgMu.Unlock()
+	if len(message.Audio) > 0 || message.OutputTranscript != "" {
+		p.vendorSpeaking = true
+	}
+	if message.InputTranscriptDone {
+		p.userSpeaking = false
+	}
+	if message.Done {
+		p.vendorSpeaking, p.userSpeaking = false, false
+	}
+	if message.Interrupted {
+		p.vendorSpeaking, p.userSpeaking = false, true
+	}
+	if message.Done && !message.Interrupted && !p.vendorSpeaking && !p.userSpeaking && len(p.pendingBg) > 0 {
+		next := p.pendingBg[0]
+		p.pendingBg = p.pendingBg[1:]
+		p.vendorSpeaking = true // The text below starts the vendor's next response.
+		return next
+	}
+	return ""
+}
+
+// formatBackgroundResult frames a finished background result as host-authored text the vendor relays once.
+func formatBackgroundResult(result string) string {
+	return "[Background task finished. Tell the user this result briefly, in their language, without calling tools: " + strings.TrimSpace(result) + "]"
+}
+
+// sendBackgroundText hands a background result to the vendor's own text input. It never goes through the public
+// SendText, which stays refused so external clients cannot inject instructions.
+func (p *registeredNativeProvider) sendBackgroundText(text string) {
+	if err := p.LiveProviderAdapter.SendText(formatBackgroundResult(text)); err != nil {
+		p.bgMu.Lock()
+		p.vendorSpeaking = false
+		p.bgMu.Unlock()
+		slog.Warn("voiceagent: background result could not be delivered", "provider", p.provider)
+	}
+}
+
+// deliverBackground speaks a finished background result without interrupting anyone: Deepgram queues it natively;
+// the other vendors get it as text when idle, else after their current turn ends (noteSpeaking).
+func (p *registeredNativeProvider) deliverBackground(text string) {
+	if strings.TrimSpace(text) == "" {
+		return
+	}
+	if injector, ok := p.LiveProviderAdapter.(LiveAgentMessageInjector); ok {
+		if err := injector.InjectAgentMessage(text, "queue"); err != nil {
+			slog.Warn("voiceagent: background result could not be queued", "provider", p.provider)
+		}
+		return
+	}
+	p.bgMu.Lock()
+	if p.vendorSpeaking || p.userSpeaking {
+		if len(p.pendingBg) >= nativeBackgroundQueueLimit {
+			p.pendingBg = p.pendingBg[1:]
+		}
+		p.pendingBg = append(p.pendingBg, text)
+		p.bgMu.Unlock()
+		return
+	}
+	p.vendorSpeaking = true // The text below starts the vendor's next response.
+	p.bgMu.Unlock()
+	p.sendBackgroundText(text)
+}
+
+// nativeBackgroundTaskLimit bounds concurrently running background tasks of one session.
+const nativeBackgroundTaskLimit = 4
+
+func (p *registeredNativeProvider) registerBackgroundTask(id string, cancel context.CancelFunc) bool {
+	p.bgMu.Lock()
+	defer p.bgMu.Unlock()
+	if p.bgStopped || len(p.activeBgTasks) >= nativeBackgroundTaskLimit {
+		return false
+	}
+	if p.activeBgTasks == nil {
+		p.activeBgTasks = make(map[string]context.CancelFunc)
+	}
+	p.activeBgTasks[id] = cancel
+	return true
+}
+
+func (p *registeredNativeProvider) unregisterBackgroundTask(id string) {
+	p.bgMu.Lock()
+	delete(p.activeBgTasks, id)
+	p.bgMu.Unlock()
+}
+
+func (p *registeredNativeProvider) hasBackgroundTasks() bool {
+	p.bgMu.Lock()
+	defer p.bgMu.Unlock()
+	return len(p.activeBgTasks) > 0
+}
+
+// cancelBackgroundTasks cancels every running background task; final also drops queued results and refuses new tasks.
+func (p *registeredNativeProvider) cancelBackgroundTasks(final bool) {
+	p.bgMu.Lock()
+	cancels := make([]context.CancelFunc, 0, len(p.activeBgTasks))
+	for id, cancel := range p.activeBgTasks {
+		cancels = append(cancels, cancel)
+		delete(p.activeBgTasks, id)
+	}
+	if final {
+		p.bgStopped = true
+		p.pendingBg = nil
+	}
+	p.bgMu.Unlock()
+	for _, cancel := range cancels {
+		cancel()
+	}
+}
+
+// startBackgroundTask runs Companion work off the vendor's tool call. Like ask_companion it runs strictly on the
+// host-observed caller utterance (never on model-authored arguments without caller speech). The vendor gets the
+// "running" acknowledgement at once and keeps talking; the answer is spoken later by deliverBackground.
+func (p *registeredNativeProvider) startBackgroundTask(call ToolCall) {
+	p.mu.Lock()
+	callback, turns, ctx, closed, locale := p.callback, p.turns, p.ctx, p.closed, p.binding.Locale
+	p.mu.Unlock()
+	responder, ok := p.LiveProviderAdapter.(LiveToolResponder)
+	if closed || callback == nil || turns == nil || ctx == nil || !ok {
+		return
+	}
+	refuse := func(code string) {
+		line := nativeFailureLine(locale, code)
+		_ = responder.SendToolResponse(ToolResponseFrame{ID: call.ID, Name: call.Name,
+			Response:             map[string]any{"error": code, "result": line},
+			FollowUpInstructions: "Say exactly this sentence and nothing else: " + line})
+	}
+	taskCtx, cancelTask := context.WithCancel(ctx)
+	defer cancelTask()
+	observed := p.takeHeard(taskCtx)
+	if observed == "" {
+		refuse("caller_speech_not_captured")
+		return
+	}
+	taskID := call.ID
+	if taskID == "" {
+		taskID = "bg-" + strconv.FormatInt(time.Now().UnixNano(), 36)
+	}
+	if !p.registerBackgroundTask(taskID, cancelTask) {
+		refuse("agent_turn_failed")
+		return
+	}
+	defer p.unregisterBackgroundTask(taskID)
+	turns.Observe(observed, taskID)
+	if err := responder.SendToolResponse(ToolResponseFrame{ID: call.ID, Name: call.Name,
+		Response: map[string]any{"status": "running", "task_id": taskID}}); err != nil {
+		return
+	}
+	answer, err := callback.Answer(taskCtx, observed)
+	if ctx.Err() != nil || taskCtx.Err() != nil || errors.Is(err, context.Canceled) {
+		return // Teardown or barge-in: the task is abandoned, nothing is spoken.
+	}
+	if err != nil || strings.TrimSpace(answer) == "" {
+		code := "agent_turn_failed"
+		var coded cascaded.CodedError
+		if errors.As(err, &coded) {
+			code = cascaded.SafeFailureCode(coded.Code())
+		}
+		answer = nativeFailureLine(locale, code)
+	}
+	p.deliverBackground(answer)
+}
+
+// wikiHTTPClient is the bounded client for direct wiki reads; redirects are never followed with credentials.
+func (p *registeredNativeProvider) wikiHTTPClient() *http.Client {
+	p.wikiOnce.Do(func() {
+		client := netsec.NewClient(netsec.ClientOptions{Timeout: 4 * time.Second})
+		client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+		p.wikiClient = client
+	})
+	return p.wikiClient
+}
+
+// answerWiki executes one fast read-only wiki tool directly and returns its answer, or a safe failure code, to the
+// vendor. Reads need no Companion turn and no caller-speech binding.
+func (p *registeredNativeProvider) answerWiki(call ToolCall) {
+	p.mu.Lock()
+	ctx, closed, cfg := p.ctx, p.closed, p.binding
+	p.mu.Unlock()
+	responder, ok := p.LiveProviderAdapter.(LiveToolResponder)
+	if closed || ctx == nil || !ok {
+		return
+	}
+	frame := ToolResponseFrame{ID: call.ID, Name: call.Name, Response: p.runWikiTool(ctx, cfg, call)}
+	if ctx.Err() != nil {
+		return
+	}
+	if p.provider == "gemini" {
+		frame.Scheduling = string(live.ToolResponseSchedulingWhenIdle)
+	}
+	_ = responder.SendToolResponse(frame)
+}
+
+// wikiRequestBody validates the model's arguments and builds the endpoint's JSON request.
+func wikiRequestBody(cfg LiveConfigFrame, call ToolCall) ([]byte, bool) {
+	text := func(key string, max int) (string, bool) {
+		value, present := call.Args[key]
+		if !present || value == nil {
+			return "", true
+		}
+		str, ok := value.(string)
+		str = strings.TrimSpace(str)
+		return str, ok && len(str) <= max
+	}
+	body := map[string]any{"op": call.Name}
+	project, ok := text("project", 128)
+	if !ok {
+		return nil, false
+	}
+	if project != "" {
+		body["project"] = project
+	}
+	switch call.Name {
+	case nativeWikiSearchTool:
+		query, ok := text("query", 512)
+		if !ok || query == "" {
+			return nil, false
+		}
+		body["query"] = query
+		if raw, present := call.Args["limit"]; present && raw != nil {
+			var limit int
+			switch n := raw.(type) {
+			case float64:
+				limit = int(n)
+			case int:
+				limit = n
+			default:
+				return nil, false
+			}
+			body["limit"] = min(max(limit, 1), 10)
+		}
+	case nativeWikiReadTool:
+		page, ok := text("pageSlug", 256)
+		if !ok || page == "" {
+			return nil, false
+		}
+		space, ok := text("spaceSlug", 128)
+		if !ok {
+			return nil, false
+		}
+		anchor, ok := text("anchor", 256)
+		if !ok {
+			return nil, false
+		}
+		body["pageSlug"] = page
+		space = firstNonBlank(space, cfg.DefaultSpaceSlug)
+		if space == "" {
+			return nil, false
+		}
+		body["spaceSlug"] = space
+		if anchor != "" {
+			body["anchor"] = anchor
+		}
+	default:
+		return nil, false
+	}
+	encoded, err := json.Marshal(body)
+	return encoded, err == nil
+}
+
+// runWikiTool posts one wiki operation to the session's signed wiki endpoint with the registered agent's current
+// delegation (bearer, capability lease, signed delegation headers bound to this request). The response is bounded.
+func (p *registeredNativeProvider) runWikiTool(ctx context.Context, cfg LiveConfigFrame, call ToolCall) map[string]any {
+	failure := func(code string) map[string]any { return map[string]any{"error": code} }
+	secret := ""
+	if p.sessions != nil && p.sessions.signingSecret != nil {
+		secret = strings.TrimSpace(p.sessions.signingSecret())
+	}
+	if !cfg.wikiToolsAvailable() || secret == "" {
+		return failure("wiki_unavailable")
+	}
+	body, ok := wikiRequestBody(cfg, call)
+	if !ok {
+		return failure("wiki_arguments_invalid")
+	}
+	// The delegation's request binding covers the path it is sent to: sign for the wiki endpoint.
+	signed := cfg
+	signed.AgentEndpoint = cfg.WikiEndpoint
+	headers, err := registeredAgentHeaders(signed, secret)(ctx, a2a.RequestContext{
+		TargetAgentID: cfg.AgentTargetID, SessionID: firstNonBlank(cfg.AISessionID, cfg.VoiceSessionID), RequestBody: body})
+	if err != nil {
+		if errors.Is(err, errAuthorizationExpired) {
+			return failure("auth_expired")
+		}
+		return failure("wiki_unavailable")
+	}
+	request, err := http.NewRequestWithContext(ctx, http.MethodPost, cfg.WikiEndpoint, bytes.NewReader(body))
+	if err != nil {
+		return failure("wiki_unavailable")
+	}
+	request.Header = headers.Clone()
+	request.Header.Set("Content-Type", "application/json")
+	request.Header.Set("Accept", "application/json")
+	response, err := p.wikiHTTPClient().Do(request)
+	if err != nil {
+		if errors.Is(err, context.DeadlineExceeded) {
+			return failure("wiki_timeout")
+		}
+		return failure("wiki_unavailable")
+	}
+	defer func() { _ = response.Body.Close() }()
+	switch {
+	case response.StatusCode == http.StatusUnauthorized || response.StatusCode == http.StatusForbidden:
+		return failure("permission_denied")
+	case response.StatusCode == http.StatusNotFound:
+		return failure("wiki_not_found")
+	case response.StatusCode == http.StatusTooManyRequests:
+		return failure("rate_limited")
+	case response.StatusCode < 200 || response.StatusCode > 299:
+		return failure("wiki_unavailable")
+	}
+	data, err := io.ReadAll(io.LimitReader(response.Body, nativeWikiResponseLimit+1))
+	if err != nil {
+		return failure("wiki_unavailable")
+	}
+	if len(data) <= nativeWikiResponseLimit {
+		var decoded any
+		if json.Unmarshal(data, &decoded) == nil {
+			if object, ok := decoded.(map[string]any); ok {
+				return object
+			}
+			return map[string]any{"result": decoded}
+		}
+	}
+	truncated := len(data) > nativeWikiResponseLimit
+	if truncated {
+		data = data[:nativeWikiResponseLimit]
+	}
+	return map[string]any{"result": strings.ToValidUTF8(string(data), ""), "truncated": truncated}
+}
+
+// modeTurnState rides the context of one mode reasoner turn: the host-observed utterance the turn answers and
+// whether its Companion hand-over already ran.
+type modeTurnState struct {
+	utterance    string
+	mu           sync.Mutex
+	companionRan bool
+}
+
+type modeTurnStateKey struct{}
+
+func modeTurnFrom(ctx context.Context) *modeTurnState {
+	state, _ := ctx.Value(modeTurnStateKey{}).(*modeTurnState)
+	return state
+}
+
+// newPlatformThinkAgent builds the reasoner of a Deepgram or AssemblyAI session in platform think mode: the owner's
+// default model mode through the Gateway thinks, and offers the Companion hand-over and the wiki reads as server
+// tools it executes in-process. The hand-over runs the registered agent on the turn's host-observed utterance.
+func (p *registeredNativeProvider) newPlatformThinkAgent(cfg LiveConfigFrame, secret string) (*modeChatAgent, *a2a.Agent, error) {
+	client := agentHTTPClient()
+	companion, err := a2a.New(a2a.Config{Endpoint: cfg.AgentEndpoint, TargetAgentID: cfg.AgentTargetID, SessionID: firstNonBlank(cfg.AISessionID, cfg.VoiceSessionID),
+		HTTPClient: client, Headers: registeredAgentHeaders(cfg, secret), Conversation: cfg.Conversation})
+	if err != nil {
+		return nil, nil, err
+	}
+	tools := []ToolDefinitionFrame{companionToolDefinition("blocking")}
+	if cfg.wikiToolsAvailable() {
+		tools = append(tools, wikiToolDefinitions("blocking")...)
+	}
+	run := func(ctx context.Context, call ToolCall) (map[string]any, bool) {
+		switch call.Name {
+		case nativeWikiSearchTool, nativeWikiReadTool:
+			return p.runWikiTool(ctx, cfg, call), true
+		case nativeCompanionTool:
+			return runCompanionHandover(ctx, companion, cfg.Locale, call), true
+		default:
+			return nil, false
+		}
+	}
+	agent, err := newModeChatAgent(cfg, tools, run)
+	if err != nil {
+		return nil, nil, err
+	}
+	p.warm = gatewayPolicyWarmer(cfg.AgentEndpoint, client)
+	return agent, companion, nil
+}
+
+// runCompanionHandover asks the registered agent once per turn, and only on the turn's host-observed utterance:
+// never on the model-authored arguments.
+func runCompanionHandover(ctx context.Context, companion a2a.TurnStreamer, locale string, call ToolCall) map[string]any {
+	state := modeTurnFrom(ctx)
+	if state == nil || strings.TrimSpace(state.utterance) == "" {
+		return map[string]any{"error": "caller_speech_not_captured"}
+	}
+	state.mu.Lock()
+	already := state.companionRan
+	state.companionRan = true
+	state.mu.Unlock()
+	if already {
+		return map[string]any{"error": "companion_already_asked"}
+	}
+	out, err := companion.StreamTurn(ctx, cascaded.AgentInput{Utterance: state.utterance, Locale: locale},
+		"speechkit-companion-"+strconv.FormatInt(time.Now().UnixNano(), 36), nil)
+	if err != nil {
+		code := "agent_turn_failed"
+		var coded cascaded.CodedError
+		if errors.As(err, &coded) {
+			code = cascaded.SafeFailureCode(coded.Code())
+		}
+		return map[string]any{"error": code}
+	}
+	if strings.TrimSpace(out.Text) == "" {
+		return map[string]any{"error": "agent_turn_failed"}
+	}
+	return map[string]any{"result": out.Text}
 }

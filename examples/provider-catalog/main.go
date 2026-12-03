@@ -77,10 +77,45 @@ func profilesForMode(mode speechkit.Mode) []speechkit.ProviderProfile {
 	return catalog.ProfilesForMode(mode)
 }
 
+type retiredModelEntry struct {
+	Provider    string `json:"provider"`
+	ModelID     string `json:"modelId"`
+	Replacement string `json:"replacement"`
+}
+
+func retiredModelsForProfiles(profiles []speechkit.ProviderProfile) []retiredModelEntry {
+	providers := make(map[string]bool, len(profiles))
+	for _, p := range profiles {
+		if id := catalog.NormalizeProviderID(p.Provider); id != "" {
+			providers[id] = true
+		}
+		if raw := strings.ToLower(strings.TrimSpace(p.Provider)); raw != "" {
+			providers[raw] = true
+		}
+	}
+	rows := catalog.RetiredModels()
+	out := make([]retiredModelEntry, 0, len(rows))
+	for _, row := range rows {
+		if len(providers) > 0 && !providers[row.Provider] && !providers[catalog.NormalizeProviderID(row.Provider)] {
+			continue
+		}
+		out = append(out, retiredModelEntry{
+			Provider:    row.Provider,
+			ModelID:     row.ModelID,
+			Replacement: catalog.CurrentModelID(row.Provider, row.ModelID),
+		})
+	}
+	return out
+}
+
 func emitJSON(dst io.Writer, profiles []speechkit.ProviderProfile) error {
 	return json.NewEncoder(dst).Encode(struct {
-		Profiles []speechkit.ProviderProfile `json:"profiles"`
-	}{Profiles: profiles})
+		Profiles      []speechkit.ProviderProfile `json:"profiles"`
+		RetiredModels []retiredModelEntry         `json:"retiredModels,omitempty"`
+	}{
+		Profiles:      profiles,
+		RetiredModels: retiredModelsForProfiles(profiles),
+	})
 }
 
 func checkJSONOutput(path string, profiles []speechkit.ProviderProfile) error {

@@ -21,6 +21,12 @@ import (
 	"github.com/kombifyio/SpeechKit/pkg/speechkit/speaker"
 )
 
+// LiveAgentMessageInjector lets a host inject an agent message into a live
+// session.
+type LiveAgentMessageInjector interface {
+	InjectAgentMessage(text, behavior string) error
+}
+
 // State represents the current state of a Voice Agent session.
 type State string
 
@@ -141,6 +147,23 @@ type ActivityDetectionPolicy struct {
 	TurnCoverage      TurnCoverage
 }
 
+// ProactivityPolicy configures proactive model responses in a live session.
+// ProactiveVideo requires ProactiveAudio to be enabled.
+type ProactivityPolicy struct {
+	ProactiveAudio bool
+	ProactiveVideo bool
+}
+
+// TranslationPolicy configures live speech-to-speech translation sessions.
+type TranslationPolicy struct {
+	// TargetLanguage is the BCP-47 target language code (e.g. "de", "es").
+	// When empty, providers derive the target from LiveConfig.Locale.
+	TargetLanguage string
+	// EchoTargetLanguage controls whether speech already in the target language
+	// is echoed back; nil keeps the provider default (native echo suppression).
+	EchoTargetLanguage *bool
+}
+
 // LivePolicies configures Google Live API features that shape Voice Agent behavior.
 type LivePolicies struct {
 	EnableInputAudioTranscription  bool
@@ -149,6 +172,8 @@ type LivePolicies struct {
 	Thinking                       ThinkingPolicy
 	ContextCompression             ContextCompressionPolicy
 	ActivityDetection              ActivityDetectionPolicy
+	Proactivity                    ProactivityPolicy
+	Translation                    TranslationPolicy
 }
 
 // ToolBehavior controls whether the model waits for a tool result.
@@ -257,6 +282,13 @@ type LiveProvider interface {
 // refresh active host instructions without treating the update as a user turn.
 type LiveInstructionUpdater interface {
 	UpdateInstructions(ctx context.Context, cfg LiveConfig) error
+}
+
+// LiveVideoInput is optionally implemented by multimodal realtime providers
+// that accept live video or image frames (for example JPEG frames for visual
+// grounding and proactive video).
+type LiveVideoInput interface {
+	SendVideo(mimeType string, data []byte) error
 }
 
 // LiveReconnector is an optional interface for providers that support session reconnection.

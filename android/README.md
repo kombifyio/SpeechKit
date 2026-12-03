@@ -193,7 +193,7 @@ modes never fall back to the other destination. Missing local capability remains
 an explicit failure. Local voice captures in the IME and passes completed text to
 the existing foreground local agent after release, without starting another mic.
 
-The direct adapter defaults to `gemini-3.8-live` with the `Kore` voice and uses
+The direct adapter defaults to `gemini-4-live` (resolved from the bundled SpeechKit catalog) with the `Kore` voice and uses
 16 kHz PCM input, 24 kHz PCM output and manual activity signals for interruption.
 Its connection test performs a real setup handshake without microphone capture.
 It does not expose managed sequences or tools. Provider eligibility, quota,

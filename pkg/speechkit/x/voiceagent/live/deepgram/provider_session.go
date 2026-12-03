@@ -110,6 +110,22 @@ func (p *Provider) SendText(text string) error {
 	return p.sendJSON(conn, map[string]any{"type": "InjectUserMessage", "content": text})
 }
 
+func (p *Provider) InjectAgentMessage(content, behavior string) error {
+	if behavior == "" {
+		behavior = "queue"
+	}
+	switch behavior {
+	case "default", "queue", "interrupt":
+	default:
+		return fmt.Errorf("deepgram agent: invalid injection behavior")
+	}
+	conn := p.snapshotConn()
+	if conn == nil {
+		return fmt.Errorf("deepgram agent: %w", live.ErrNotConnected)
+	}
+	return p.sendJSON(conn, map[string]any{"type": "InjectAgentMessage", "content": content, "behavior": behavior})
+}
+
 // SendToolResponse returns a host-side function result to the agent.
 func (p *Provider) SendToolResponse(response live.ToolResponse) error {
 	conn := p.snapshotConn()

@@ -16,16 +16,9 @@ func buildGeminiLiveConnectConfig(cfg live.LiveConfig) *genai.LiveConnectConfig 
 // primary and the fallback of a session may need different setups.
 func buildGeminiLiveConnectConfigForModel(cfg live.LiveConfig, model string) *genai.LiveConnectConfig {
 	resolved := live.ResolveLiveOptions("google", "realtime.google.gemini-native-audio", cfg, nil, nil)
-	policies := normalizeLivePolicies(cfg.Policies)
-	if resolved.HasTurnDetectionOverride() && !resolved.TurnDetection {
-		policies.ActivityDetection.Automatic = false
-	}
-	if !policies.Thinking.Enabled {
-		if level := thinkingLevelFromReasoningEffort(resolved.ReasoningEffort); level != "" {
-			policies.Thinking.Enabled = true
-			policies.Thinking.ThinkingLevel = level
-		}
-	}
+	policies := resolveEffectiveLivePolicies(cfg, resolved, model)
+	caps := geminiLiveCapabilities(model)
+	thinkingActive := geminiLiveThinkingActive(caps, policies)
 	voiceName := resolved.Voice
 	if voiceName == "" {
 		voiceName = "Kore"
@@ -53,7 +46,7 @@ func buildGeminiLiveConnectConfigForModel(cfg live.LiveConfig, model string) *ge
 			ActivityHandling: mapActivityHandling(policies.ActivityDetection.ActivityHandling),
 			TurnCoverage:     mapTurnCoverage(policies.ActivityDetection.TurnCoverage),
 		},
-		Tools: toolDefinitionsToGenAI(cfg.Tools, model),
+		Tools: toolDefinitionsToGenAI(cfg.Tools, caps, thinkingActive),
 	}
 
 	if policies.EnableInputAudioTranscription {
@@ -66,23 +59,30 @@ func buildGeminiLiveConnectConfigForModel(cfg live.LiveConfig, model string) *ge
 		enable := true
 		connectCfg.EnableAffectiveDialog = &enable
 	}
-	// Gemini 3.8 Live reasons on its own and rejects a thinking config. The
-	// Extended Thinking variant is the opposite: it refuses a setup that does
-	// not name a thinking level (close 1007 "Thinking level must be specified
-	// for this model"), so it always carries one.
-	if isGeminiLiveExtendedThinkingModel(model) && !policies.Thinking.Enabled {
-		policies.Thinking.Enabled = true
-		policies.Thinking.ThinkingLevel = live.ThinkingLevelLow
-	}
-	if policies.Thinking.Enabled && geminiLiveAcceptsThinkingConfig(model) {
+	if thinkingActive {
 		connectCfg.ThinkingConfig = &genai.ThinkingConfig{
 			IncludeThoughts: policies.Thinking.IncludeThoughts,
 			ThinkingLevel:   mapThinkingLevel(policies.Thinking.ThinkingLevel),
 		}
-		if policies.Thinking.ThinkingBudget > 0 {
+		// Gemini 3+ and Gemini 4 Live reject setups that carry both
+		// thinkingLevel and thinkingBudget; keep thinkingBudget only on
+		// legacy 2.5 models that accept both fields.
+		if caps.allowsThinkingBudgetWithLevel && policies.Thinking.ThinkingBudget > 0 {
 			budget := policies.Thinking.ThinkingBudget
 			connectCfg.ThinkingConfig.ThinkingBudget = &budget
 		}
+	}
+	if caps.supportsProactivity && (policies.Proactivity.ProactiveAudio || policies.Proactivity.ProactiveVideo) {
+		proactive := &genai.ProactivityConfig{}
+		if policies.Proactivity.ProactiveAudio {
+			enable := true
+			proactive.ProactiveAudio = &enable
+		}
+		if policies.Proactivity.ProactiveVideo {
+			enable := true
+			proactive.ProactiveVideo = &enable
+		}
+		connectCfg.Proactivity = proactive
 	}
 	if policies.ContextCompression.Enabled {
 		trigger := policies.ContextCompression.TriggerTokens
@@ -106,10 +106,32 @@ func buildGeminiLiveConnectConfigForModel(cfg live.LiveConfig, model string) *ge
 		}
 	}
 
-	if isGeminiLiveTranslateModel(model) {
-		applyGeminiLiveTranslateSetup(connectCfg, cfg)
+	if caps.isTranslate {
+		applyGeminiLiveTranslateSetup(connectCfg, cfg, policies)
 	}
 	return connectCfg
+}
+
+func resolveEffectiveLivePolicies(cfg live.LiveConfig, resolved live.ResolvedLiveOptions, model string) live.LivePolicies {
+	policies := normalizeLivePolicies(cfg.Policies)
+	if resolved.HasTurnDetectionOverride() && !resolved.TurnDetection {
+		policies.ActivityDetection.Automatic = false
+	}
+	if !policies.Thinking.Enabled {
+		if level := thinkingLevelFromReasoningEffort(resolved.ReasoningEffort); level != "" && level != live.ThinkingLevelOff {
+			policies.Thinking.Enabled = true
+			policies.Thinking.ThinkingLevel = level
+		}
+	}
+	caps := geminiLiveCapabilities(model)
+	// Legacy gemini-3.8-live-extended-thinking requires a thinking level on
+	// every setup (close 1007 otherwise). Gemini 4 Live unifies fast and
+	// thinking modes: omitting thinkingConfig keeps ultra-low-latency fast mode.
+	if caps.requiresThinkingConfig && (!policies.Thinking.Enabled || policies.Thinking.ThinkingLevel == live.ThinkingLevelOff) {
+		policies.Thinking.Enabled = true
+		policies.Thinking.ThinkingLevel = live.ThinkingLevelLow
+	}
+	return policies
 }
 
 func buildGeminiLiveSessionResumptionConfig(handle string) *genai.SessionResumptionConfig {
@@ -176,13 +198,21 @@ func preferredLocaleInstruction(locale string) string {
 }
 
 func normalizeLivePolicies(policies live.LivePolicies) live.LivePolicies {
+	// Treat the base session fields (transcription, affective dialog, context
+	// compression, activity detection) as the default-detection trigger so
+	// callers that only opt into Thinking, Proactivity, or Translation do not
+	// accidentally disable audio transcription or automatic VAD.
 	if !policies.EnableInputAudioTranscription && !policies.EnableOutputAudioTranscription &&
-		!policies.EnableAffectiveDialog && !policies.Thinking.Enabled &&
+		!policies.EnableAffectiveDialog &&
 		!policies.ContextCompression.Enabled && !policies.ActivityDetection.Automatic &&
 		policies.ActivityDetection.StartSensitivity == "" && policies.ActivityDetection.EndSensitivity == "" &&
 		policies.ActivityDetection.PrefixPaddingMs == 0 && policies.ActivityDetection.SilenceDurationMs == 0 &&
 		policies.ActivityDetection.ActivityHandling == "" && policies.ActivityDetection.TurnCoverage == "" {
-		return defaultLivePolicies()
+		base := defaultLivePolicies()
+		base.Thinking = policies.Thinking
+		base.Proactivity = policies.Proactivity
+		base.Translation = policies.Translation
+		return base
 	}
 
 	if policies.ActivityDetection.StartSensitivity == "" {
@@ -236,13 +266,16 @@ func defaultLivePolicies() live.LivePolicies {
 	}
 }
 
-// toolDefinitionsToGenAI declares defs for model. Extended-thinking
-// Live models run tools in the background and reject blocking declarations,
-// so tools without an explicit behavior are declared non-blocking there.
-func toolDefinitionsToGenAI(defs []live.ToolDefinition, model string) []*genai.Tool {
+// toolDefinitionsToGenAI declares defs for a model capability profile. When
+// background thinking is active on Gemini 4 Live (or legacy extended-thinking
+// models), tools run asynchronously in the background and blocking
+// declarations are rejected, so unspecified tool behaviors default to
+// NON_BLOCKING.
+func toolDefinitionsToGenAI(defs []live.ToolDefinition, caps geminiLiveModelCaps, thinkingActive bool) []*genai.Tool {
 	if len(defs) == 0 {
 		return nil
 	}
+	nonBlockingRequired := caps.requiresNonBlockingTools(thinkingActive)
 	functions := make([]*genai.FunctionDeclaration, 0, len(defs))
 	for _, def := range defs {
 		if strings.TrimSpace(def.Name) == "" {
@@ -251,7 +284,7 @@ func toolDefinitionsToGenAI(defs []live.ToolDefinition, model string) []*genai.T
 		declaration := &genai.FunctionDeclaration{
 			Name:        def.Name,
 			Description: def.Description,
-			Behavior:    mapToolBehaviorForModel(def.Behavior, model),
+			Behavior:    mapToolBehaviorForSession(def.Behavior, nonBlockingRequired),
 		}
 		// A nil map stored in the SDK's any-typed schema fields would marshal as
 		// JSON null, which Gemini Live closes with 1007 ("schema at top-level
@@ -275,7 +308,7 @@ func resolvedGeminiLiveModel(cfg live.LiveConfig) string {
 	if model != "" {
 		return model
 	}
-	return defaultGeminiLiveModel
+	return defaultGeminiLiveModel()
 }
 
 func buildGeminiLiveHTTPOptions(cfg live.LiveConfig) genai.HTTPOptions {
@@ -285,6 +318,9 @@ func buildGeminiLiveHTTPOptions(cfg live.LiveConfig) genai.HTTPOptions {
 	return genai.HTTPOptions{APIVersion: "v1beta"}
 }
 
+// requiresGeminiLiveV1Alpha selects the v1alpha Live API endpoint only when
+// ephemeral tokens or affective dialog require it. Gemini 4 Live serves
+// proactivity, thinkingConfig, and contextUpdate on v1beta.
 func requiresGeminiLiveV1Alpha(cfg live.LiveConfig) bool {
 	if strings.HasPrefix(strings.TrimSpace(cfg.APIKey), "auth_tokens/") {
 		return true
@@ -293,48 +329,111 @@ func requiresGeminiLiveV1Alpha(cfg live.LiveConfig) bool {
 }
 
 func validateGeminiLiveConfig(cfg live.LiveConfig) error {
-	model := strings.ToLower(resolvedGeminiLiveModel(cfg))
-	policies := normalizeLivePolicies(cfg.Policies)
+	model := resolvedGeminiLiveModel(cfg)
+	resolved := live.ResolveLiveOptions("google", "realtime.google.gemini-native-audio", cfg, nil, nil)
+	policies := resolveEffectiveLivePolicies(cfg, resolved, model)
+	caps := geminiLiveCapabilities(model)
+	thinkingActive := geminiLiveThinkingActive(caps, policies)
 
-	if policies.EnableAffectiveDialog && isGemini31FlashLiveModel(model) {
-		return fmt.Errorf("gemini live: affective dialog is not supported by %s", resolvedGeminiLiveModel(cfg))
+	if policies.EnableAffectiveDialog && !caps.supportsAffectiveDialog {
+		return fmt.Errorf("gemini live: affective dialog is not supported by %s", model)
 	}
-	if isGeminiLiveExtendedThinkingModel(model) {
+	if policies.Proactivity.ProactiveVideo && !policies.Proactivity.ProactiveAudio {
+		return fmt.Errorf("gemini live: proactive video requires proactive audio")
+	}
+	if (policies.Proactivity.ProactiveAudio || policies.Proactivity.ProactiveVideo) && !caps.supportsProactivity {
+		return fmt.Errorf("gemini live: proactivity is not supported by %s", model)
+	}
+	if caps.requiresNonBlockingTools(thinkingActive) {
 		for _, tool := range cfg.Tools {
 			if tool.Behavior == live.ToolBehaviorBlocking {
-				return fmt.Errorf("gemini live: blocking tool behavior is not supported by %s", resolvedGeminiLiveModel(cfg))
+				return fmt.Errorf("gemini live: blocking tool behavior is not supported by %s when thinking is enabled", model)
 			}
 		}
 	}
-	if isGemini31FlashLiveModel(model) {
+	if caps.rejectsNonBlockingTools {
 		for _, tool := range cfg.Tools {
 			if tool.Behavior == live.ToolBehaviorNonBlocking {
-				return fmt.Errorf("gemini live: non-blocking tool behavior is not supported by %s", resolvedGeminiLiveModel(cfg))
+				return fmt.Errorf("gemini live: non-blocking tool behavior is not supported by %s", model)
 			}
 		}
 	}
 	return nil
 }
 
-func isGemini31FlashLiveModel(model string) bool {
-	return strings.Contains(model, "3.1-flash-live")
+// geminiLiveModelCaps describes the wire capability profile for a Gemini Live
+// model so setup, validation and context updates consult one typed table
+// instead of scattered string checks. Future unified Gemini Live generations
+// (gemini-4-live and newer) inherit the default unified profile automatically.
+type geminiLiveModelCaps struct {
+	isTranslate                   bool
+	acceptsThinkingConfig         bool
+	requiresThinkingConfig        bool
+	requiresNonBlockingThinking   bool
+	allowsThinkingBudgetWithLevel bool
+	rejectsNonBlockingTools       bool
+	supportsAffectiveDialog       bool
+	supportsProactivity           bool
+	supportsContextUpdate         bool
 }
 
-// isGemini38LiveModel matches gemini-3.8-live and its extended-thinking
-// variant.
-func isGemini38LiveModel(model string) bool {
-	return strings.Contains(strings.ToLower(model), "3.8-live")
+func (c geminiLiveModelCaps) requiresNonBlockingTools(thinkingActive bool) bool {
+	return c.requiresThinkingConfig || (c.requiresNonBlockingThinking && thinkingActive)
 }
 
-func isGeminiLiveExtendedThinkingModel(model string) bool {
-	return strings.Contains(strings.ToLower(model), "live-extended-thinking")
+func geminiLiveCapabilities(model string) geminiLiveModelCaps {
+	lower := strings.ToLower(strings.TrimSpace(model))
+	switch {
+	case strings.Contains(lower, "live-translate"):
+		return geminiLiveModelCaps{
+			isTranslate: true,
+		}
+	case strings.Contains(lower, "3.1-flash-live"):
+		return geminiLiveModelCaps{
+			acceptsThinkingConfig:   true,
+			rejectsNonBlockingTools: true,
+		}
+	case strings.Contains(lower, "live-extended-thinking"):
+		return geminiLiveModelCaps{
+			acceptsThinkingConfig:       true,
+			requiresThinkingConfig:      true,
+			requiresNonBlockingThinking: true,
+			supportsAffectiveDialog:     true,
+			supportsProactivity:         true,
+		}
+	case strings.Contains(lower, "3.8-live"):
+		return geminiLiveModelCaps{
+			acceptsThinkingConfig:   false,
+			supportsAffectiveDialog: true,
+			supportsProactivity:     true,
+		}
+	case strings.Contains(lower, "2.5-flash"):
+		return geminiLiveModelCaps{
+			acceptsThinkingConfig:         true,
+			allowsThinkingBudgetWithLevel: true,
+			supportsAffectiveDialog:       true,
+			supportsProactivity:           true,
+		}
+	default:
+		// Unified Gemini 4 Live (gemini-4-live) and newer generations:
+		// fast dialogue when thinkingConfig is omitted, configurable
+		// thinking_level (low/medium/high) with non-blocking tools when
+		// thinking is active, mid-session context updates and proactivity.
+		return geminiLiveModelCaps{
+			acceptsThinkingConfig:       true,
+			requiresNonBlockingThinking: true,
+			supportsAffectiveDialog:     true,
+			supportsProactivity:         true,
+			supportsContextUpdate:       true,
+		}
+	}
 }
 
-// geminiLiveAcceptsThinkingConfig reports whether a setup for model may
-// carry a thinking config; gemini-3.8-live rejects one, while its
-// extended-thinking variant requires one.
-func geminiLiveAcceptsThinkingConfig(model string) bool {
-	return !isGemini38LiveModel(model) || isGeminiLiveExtendedThinkingModel(model)
+func geminiLiveThinkingActive(caps geminiLiveModelCaps, policies live.LivePolicies) bool {
+	if !caps.acceptsThinkingConfig || !policies.Thinking.Enabled {
+		return false
+	}
+	return policies.Thinking.ThinkingLevel != live.ThinkingLevelOff
 }
 
 func mapThinkingLevel(level live.ThinkingLevel) genai.ThinkingLevel {
@@ -346,7 +445,9 @@ func mapThinkingLevel(level live.ThinkingLevel) genai.ThinkingLevel {
 	case live.ThinkingLevelHigh:
 		return genai.ThinkingLevelHigh
 	default:
-		return genai.ThinkingLevelMinimal
+		// Gemini Live API rejects MINIMAL; when thinking is active without an
+		// explicit tier, default to LOW.
+		return genai.ThinkingLevelLow
 	}
 }
 
@@ -365,8 +466,8 @@ func thinkingLevelFromReasoningEffort(effort string) live.ThinkingLevel {
 	}
 }
 
-func mapToolBehaviorForModel(behavior live.ToolBehavior, model string) genai.Behavior {
-	if behavior == live.ToolBehaviorUnspecified && isGeminiLiveExtendedThinkingModel(model) {
+func mapToolBehaviorForSession(behavior live.ToolBehavior, nonBlockingRequired bool) genai.Behavior {
+	if behavior == live.ToolBehaviorUnspecified && nonBlockingRequired {
 		return genai.BehaviorNonBlocking
 	}
 	return mapToolBehavior(behavior)
@@ -436,37 +537,95 @@ func mapTurnCoverage(mode live.TurnCoverage) genai.TurnCoverage {
 	}
 }
 
-// isGeminiLiveTranslateModel matches the Live translation models. They are a
-// speech-to-speech translator, not a dialogue model: they take audio only,
-// reject tools and thinking, and stay silent unless the setup names the
-// target language.
-func isGeminiLiveTranslateModel(model string) bool {
-	return strings.Contains(strings.ToLower(model), "live-translate")
-}
-
-// geminiTranslateTargetLanguage derives the BCP-47 target code from the
-// session locale; "multi", wildcards and empty fall back to English.
 func geminiTranslateTargetLanguage(locale string) string {
-	locale = strings.TrimSpace(locale)
-	switch strings.ToLower(locale) {
+	switch strings.ToLower(strings.TrimSpace(locale)) {
 	case "", "multi", "*", "auto":
 		return "en"
+	default:
+		return strings.TrimSpace(locale)
 	}
-	return locale
 }
 
 // applyGeminiLiveTranslateSetup narrows a dialogue setup to what the
-// translation model accepts.
-func applyGeminiLiveTranslateSetup(connectCfg *genai.LiveConnectConfig, cfg live.LiveConfig) {
-	target := geminiTranslateTargetLanguage(cfg.Locale)
-	connectCfg.TranslationConfig = &genai.TranslationConfig{TargetLanguageCode: target}
+// translation model accepts (gemini-4-live-translate and legacy previews).
+func applyGeminiLiveTranslateSetup(connectCfg *genai.LiveConnectConfig, cfg live.LiveConfig, policies live.LivePolicies) {
+	target := strings.TrimSpace(policies.Translation.TargetLanguage)
+	if target == "" {
+		target = geminiTranslateTargetLanguage(cfg.Locale)
+	}
+	connectCfg.TranslationConfig = &genai.TranslationConfig{
+		TargetLanguageCode: target,
+		EchoTargetLanguage: policies.Translation.EchoTargetLanguage,
+	}
 	connectCfg.SystemInstruction = &genai.Content{
 		Parts: []*genai.Part{genai.NewPartFromText("Translate everything the user says into the language with BCP-47 code " + target + ". Output only the translation.")},
 	}
 	connectCfg.Tools = nil
 	connectCfg.ThinkingConfig = nil
 	connectCfg.EnableAffectiveDialog = nil
+	connectCfg.Proactivity = nil
 	connectCfg.ContextWindowCompression = nil
 	connectCfg.RealtimeInputConfig = nil
 	connectCfg.SessionResumption = nil
+}
+
+// buildGeminiLiveContextUpdate merges a mid-session instruction/tool refresh
+// onto the active session config and shapes a LiveClientContextUpdate payload
+// for models that support mid-session context updates (Gemini 4 Live and newer).
+func buildGeminiLiveContextUpdate(base *live.LiveConfig, update live.LiveConfig) (live.LiveConfig, genai.LiveClientContextUpdate, geminiLiveModelCaps, error) {
+	var merged live.LiveConfig
+	if base != nil {
+		merged = *base
+	}
+	if strings.TrimSpace(update.Model) != "" {
+		merged.Model = update.Model
+	}
+	if strings.TrimSpace(update.Locale) != "" {
+		merged.Locale = update.Locale
+	}
+	if strings.TrimSpace(update.FrameworkPrompt) != "" {
+		merged.FrameworkPrompt = update.FrameworkPrompt
+	}
+	if update.RefinementPrompt != "" || strings.TrimSpace(update.FrameworkPrompt) != "" {
+		merged.RefinementPrompt = update.RefinementPrompt
+	}
+	if strings.TrimSpace(update.VocabularyHint) != "" {
+		merged.VocabularyHint = update.VocabularyHint
+	}
+	if len(update.Options) > 0 {
+		merged.Options = update.Options
+	}
+	if update.Tools != nil {
+		merged.Tools = update.Tools
+	}
+
+	model := resolvedGeminiLiveModel(merged)
+	caps := geminiLiveCapabilities(model)
+	if caps.isTranslate || !caps.supportsContextUpdate {
+		return merged, genai.LiveClientContextUpdate{}, caps, nil
+	}
+
+	resolved := live.ResolveLiveOptions("google", "realtime.google.gemini-native-audio", merged, nil, nil)
+	policies := resolveEffectiveLivePolicies(merged, resolved, model)
+	thinkingActive := geminiLiveThinkingActive(caps, policies)
+
+	if update.Tools != nil && caps.requiresNonBlockingTools(thinkingActive) {
+		for _, tool := range merged.Tools {
+			if tool.Behavior == live.ToolBehaviorBlocking {
+				return merged, genai.LiveClientContextUpdate{}, caps, fmt.Errorf("gemini live: blocking tool behavior is not supported by %s when thinking is enabled", model)
+			}
+		}
+	}
+
+	payload := genai.LiveClientContextUpdate{
+		SystemInstruction: &genai.Content{
+			Parts: []*genai.Part{genai.NewPartFromText(live.AppendContextPrompt(buildInstructionText(merged), resolved.ContextPrompt))},
+		},
+	}
+	if update.Tools != nil {
+		payload.Tools = &genai.LiveClientContextUpdateTools{
+			Tools: toolDefinitionsToGenAI(merged.Tools, caps, thinkingActive),
+		}
+	}
+	return merged, payload, caps, nil
 }

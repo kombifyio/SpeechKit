@@ -42,12 +42,11 @@ var nativePerimeterTimingKey = regexp.MustCompile(`^perimeter_[a-z][a-z0-9_]{0,2
 // audio and to the vendor's end of the answer. Only the provider's single
 // read pump touches it, so it has no lock of its own.
 type nativeTurnClock struct {
-	heardAt         time.Time
-	turnID          string
-	disclosedBefore bool
-	audioSeen       bool
-	firstAudioAt    time.Time
-	audioBytes      int
+	heardAt      time.Time
+	turnID       string
+	audioSeen    bool
+	firstAudioAt time.Time
+	audioBytes   int
 	// playsUntil estimates when the latest answer stops playing; an
 	// interruption before it is a barge-in, latched into the turn the
 	// caller's next final starts.
@@ -83,7 +82,6 @@ func (p *registeredNativeProvider) observeTurnTiming(message *LiveMessage) {
 		if turns != nil {
 			c.turnID = turns.Current()
 		}
-		c.disclosedBefore = callback != nil && callback.Disclosed()
 	}
 	if c.heardAt.IsZero() {
 		return
@@ -111,14 +109,7 @@ func (p *registeredNativeProvider) observeTurnTiming(message *LiveMessage) {
 		"turn_ms":    now.Sub(heardAt).Milliseconds(),
 	}
 	firstAudioMs := c.firstAudioAt.Sub(heardAt).Milliseconds()
-	if !c.disclosedBefore && callback != nil && callback.Disclosed() {
-		// The disclosure is spoken before the agent's first delta: its first
-		// audio is not the agent's and stays out of first_audio_ms.
-		timing["includes_disclosure"] = int64(1)
-		timing["disclosure_first_audio_ms"] = firstAudioMs
-	} else {
-		timing["first_audio_ms"] = firstAudioMs
-	}
+	timing["first_audio_ms"] = firstAudioMs
 	if bargeIn {
 		timing["barge_in"] = int64(1)
 	}

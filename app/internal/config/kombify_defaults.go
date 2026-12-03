@@ -99,10 +99,10 @@ func ApplyKombifyDeploymentDefaults(cfg *Config) []string {
 	}
 
 	switch strings.ToLower(strings.TrimSpace(cfg.HandsFree.ActivationPhraseID)) {
-	case "", "hey_quby", "hey_kubi":
-		cfg.HandsFree.ActivationPhraseID = "kombify"
-		cfg.Wakeword.PhraseID = "kombify"
-		notes = append(notes, "kombify defaults: wake phrase = kombify")
+	case "", "hey_quby":
+		cfg.HandsFree.ActivationPhraseID = "hey_kubi"
+		cfg.Wakeword.PhraseID = "hey_kubi"
+		notes = append(notes, "kombify defaults: wake phrase = hey_kubi")
 	}
 
 	return notes

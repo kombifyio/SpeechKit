@@ -13,7 +13,6 @@ import (
 	"reflect"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/kombifyio/SpeechKit/pkg/speechkit/voiceagent/cascaded"
@@ -45,10 +44,6 @@ type OpenAIHandler struct {
 	// Failure refuses the turn. AfterTurn is called only after a successful return.
 	BeforeTurn func(context.Context, string) error
 	AfterTurn  func(string)
-	// FirstResponsePrefix is trusted host disclosure, spoken once before the
-	// first successful answer starts. It is never supplied by the vendor.
-	FirstResponsePrefix string
-	disclosed           atomic.Bool
 	// admit serializes turns without allowing an unbounded callback queue.
 	admit chan struct{}
 	// seen holds every consumed turn identity; seenMu guards it.
@@ -107,10 +102,6 @@ func (h *OpenAIHandler) CancelTurn() {
 		cancel()
 	}
 }
-
-// Disclosed reports whether the trusted disclosure has been handed to the
-// provider to speak.
-func (h *OpenAIHandler) Disclosed() bool { return h.disclosed.Load() }
 
 // ResponsePending includes admission/correlation before the first answer delta.
 func (h *OpenAIHandler) ResponsePending() bool {
@@ -247,24 +238,15 @@ func (h *OpenAIHandler) consume(turnID string) bool {
 	return true
 }
 
-// stream runs the bound agent and emits the trusted disclosure once before
-// the first answer delta.
+// stream runs the bound agent for the admitted turn.
 func (h *OpenAIHandler) stream(ctx context.Context, utterance, turnID string, emit func(string) error) (cascaded.AgentOutput, error) {
-	// The disclosure is host-trusted text and needs nothing from the agent, so it
-	// is spoken now, while the agent works, instead of after its first delta.
-	if !h.disclosed.Load() && h.FirstResponsePrefix != "" {
-		if err := emit(h.FirstResponsePrefix); err != nil {
-			return cascaded.AgentOutput{}, err
-		}
-		h.disclosed.Store(true)
-	}
 	return h.Agent.StreamTurn(ctx, cascaded.AgentInput{Utterance: utterance, Locale: h.Locale}, turnID, emit)
 }
 
 // Answer runs one turn in-process for native providers whose tool call or
 // delegation event (instead of an HTTP chat-completions callback) asks the
 // bound agent. It applies the same admission, revalidation, final-turn
-// binding, replay protection and disclosure as ServeHTTP and returns the
+// binding and replay protection as ServeHTTP and returns the
 // agent's complete answer. A failed agent turn is returned as an error and
 // never as speakable text.
 func (h *OpenAIHandler) Answer(ctx context.Context, utterance string) (string, error) {
@@ -281,8 +263,6 @@ func (h *OpenAIHandler) Answer(ctx context.Context, utterance string) (string, e
 		return "", fmt.Errorf("%w: status %d", ErrTurnRejected, status)
 	}
 	defer release()
-	// Nothing reaches the vendor until the turn succeeds, so the disclosure
-	// is prepended (and marked spoken) only to an answer that is delivered.
 	var answer strings.Builder
 	if _, err := h.Agent.StreamTurn(turnCtx, cascaded.AgentInput{Utterance: utterance, Locale: h.Locale}, turnID, func(delta string) error {
 		answer.WriteString(delta)
@@ -293,10 +273,6 @@ func (h *OpenAIHandler) Answer(ctx context.Context, utterance string) (string, e
 	text := answer.String()
 	if h.AfterTurn != nil {
 		h.AfterTurn(turnID)
-	}
-	if !h.disclosed.Load() && h.FirstResponsePrefix != "" {
-		text = h.FirstResponsePrefix + text
-		h.disclosed.Store(true)
 	}
 	return text, nil
 }
@@ -383,14 +359,11 @@ func (h *OpenAIHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return controller.Flush()
 	}
 	firstChunkMs, firstAnswerMs := int64(-1), int64(-1)
-	disclosure := !h.disclosed.Load() && h.FirstResponsePrefix != ""
-	chunks := 0
 	_, err := h.stream(ctx, utterance, turnID, func(delta string) error {
-		chunks++
 		if firstChunkMs < 0 {
 			firstChunkMs = time.Since(arrived).Milliseconds()
 		}
-		if firstAnswerMs < 0 && !(disclosure && chunks == 1) {
+		if firstAnswerMs < 0 {
 			firstAnswerMs = time.Since(arrived).Milliseconds()
 			h.recordCallbackTiming(turnID, CallbackTiming{Arrived: arrived, AdmitMs: admittedMs, FirstAnswerMs: firstAnswerMs})
 		}
@@ -398,8 +371,8 @@ func (h *OpenAIHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	})
 	defer func() {
 		// Where a native turn spends its time inside this callback: admission (including the
-		// consent revalidation), the first spoken chunk (the disclosure on the first turn) and
-		// the agent's first answer text, from the moment the provider's request arrived.
+		// consent revalidation), the first spoken chunk and the agent's first answer text,
+		// from the moment the provider's request arrived.
 		slog.Info("speechkit native callback timing", "result", map[bool]string{true: "failed", false: "ok"}[err != nil],
 			"bind_ms", boundMs, "admit_ms", admittedMs, "first_chunk_ms", firstChunkMs, "first_answer_ms", firstAnswerMs, "total_ms", time.Since(arrived).Milliseconds())
 	}()

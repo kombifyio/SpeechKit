@@ -118,7 +118,7 @@ func (s *SherpaPiper) Health(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/health", nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/health", http.NoBody)
 	if err != nil {
 		return err
 	}
@@ -126,7 +126,7 @@ func (s *SherpaPiper) Health(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("sherpa tts: health: %w", err)
 	}
-	defer resp.Body.Close()
+	defer resp.Body.Close() //nolint:errcheck // response body close error is not actionable
 	if resp.StatusCode != http.StatusOK {
 		return fmt.Errorf("sherpa tts: health status %d", resp.StatusCode)
 	}
@@ -168,7 +168,7 @@ func (s *SherpaPiper) Synthesize(ctx context.Context, text string, opts Synthesi
 	if err != nil {
 		return nil, fmt.Errorf("sherpa tts: synthesize: %w", err)
 	}
-	defer resp.Body.Close()
+	defer resp.Body.Close() //nolint:errcheck // response body close error is not actionable
 	audio, err := io.ReadAll(io.LimitReader(resp.Body, 32<<20))
 	if err != nil {
 		return nil, fmt.Errorf("sherpa tts: read audio: %w", err)
@@ -278,14 +278,14 @@ func sherpaWaitReady(ctx context.Context, client *http.Client, base string) erro
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/health", nil)
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/health", http.NoBody)
 		if err != nil {
 			return err
 		}
 		resp, err := client.Do(req)
 		if err == nil {
 			_, _ = io.Copy(io.Discard, resp.Body)
-			resp.Body.Close()
+			_ = resp.Body.Close() //nolint:errcheck // response body close error is not actionable
 			if resp.StatusCode == http.StatusOK {
 				return nil
 			}
@@ -322,7 +322,7 @@ func findSherpaTTSBinary() (string, error) {
 	}
 	for _, dir := range dirs {
 		path := filepath.Join(dir, name)
-		if info, err := os.Stat(path); err == nil && info.Mode().IsRegular() {
+		if info, err := os.Stat(path); err == nil && info.Mode().IsRegular() { //nolint:gosec // dir is an operator-configured install root, not untrusted input.
 			return path, nil
 		}
 	}
@@ -359,7 +359,7 @@ func sherpaVoicesPresent(dir string) error {
 		filepath.Join("vits-piper-en_US-ljspeech-medium", "en_US-ljspeech-medium.onnx"),
 		"espeak-ng-data",
 	} {
-		if _, err := os.Stat(filepath.Join(dir, name)); err != nil {
+		if _, err := os.Stat(filepath.Join(dir, name)); err != nil { //nolint:gosec // dir is an operator-configured voices root, not untrusted input.
 			return fmt.Errorf("sherpa tts: voices in %s are incomplete (%s missing)", dir, name)
 		}
 	}

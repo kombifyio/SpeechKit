@@ -54,7 +54,9 @@ if ($RequireInstaller -and $null -eq $installer) {
     throw "SpeechKit-Setup.exe is required but was not found in $sourceRoot"
 }
 
-if ($null -ne $installer -and $installer.Length -gt $MaxInstallerBytes) {
+# MetadataOnly records size and hash from the release asset and does not copy
+# installer binaries into the repository, so the commit-size guard does not apply.
+if (-not $MetadataOnly -and $null -ne $installer -and $installer.Length -gt $MaxInstallerBytes) {
     throw "SpeechKit-Setup.exe is $($installer.Length) bytes, above the repository mirror limit of $MaxInstallerBytes bytes. Keep it as a release asset only or raise the limit deliberately."
 }
 
@@ -77,7 +79,7 @@ foreach ($assetName in $assetNames) {
     $source = Join-Path $sourceRoot $assetName
     if (Test-Path -LiteralPath $source) {
         $sourceItem = Get-Item -LiteralPath $source
-        if (($sourceItem.Extension -in @('.exe', '.msi')) -and $sourceItem.Length -gt $MaxInstallerBytes) {
+        if (-not $MetadataOnly -and ($sourceItem.Extension -in @('.exe', '.msi')) -and $sourceItem.Length -gt $MaxInstallerBytes) {
             throw "$assetName is $($sourceItem.Length) bytes, above the repository mirror limit of $MaxInstallerBytes bytes. Keep it as a release asset only or raise the limit deliberately."
         }
         $copyInMetadataOnly = $assetName -in @('SpeechKit.sbom.json', 'UNSIGNED-WINDOWS-RELEASE.txt')

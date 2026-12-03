@@ -10,6 +10,7 @@ import (
 	"slices"
 )
 
+// MaxDocumentBytes caps the home graph document this package reads.
 const MaxDocumentBytes = 2 << 20
 
 var idPattern = regexp.MustCompile(`^(spc|hdv|rom)_[a-f0-9]{24}$`)
@@ -31,6 +32,7 @@ type Document struct {
 	} `json:"assignments"`
 }
 
+// Device is one home graph device projection.
 type Device struct {
 	ID       string   `json:"id"`
 	Class    string   `json:"class"`
@@ -56,6 +58,7 @@ type Route struct {
 	Announce   bool
 }
 
+// Read parses and validates the home graph document for the given space.
 func Read(r io.Reader, spaceID string) (*Document, error) {
 	raw, err := io.ReadAll(io.LimitReader(r, MaxDocumentBytes+1))
 	if err != nil || len(raw) > MaxDocumentBytes {

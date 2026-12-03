@@ -39,11 +39,24 @@ func MigrateRetiredModels(cfg *Config) {
 			migrateRetiredModelField(provider, field)
 		}
 	}
+	priorVoiceAgentModel := strings.TrimSpace(cfg.VoiceAgent.Model)
 	for _, field := range []*string{&cfg.VoiceAgent.Model, &cfg.VoiceAgent.FallbackModel} {
 		for _, provider := range retiredVoiceAgentModelProviders(cfg) {
 			if migrateRetiredModelField(provider, field) {
 				break
 			}
+		}
+	}
+	// Preserve reasoning behavior when an install migrates from the retired
+	// gemini-3.8-live-extended-thinking model to the unified gemini-4-live
+	// model, which defaults to fast mode unless thinking is enabled.
+	if strings.EqualFold(priorVoiceAgentModel, "gemini-3.8-live-extended-thinking") &&
+		strings.EqualFold(strings.TrimSpace(cfg.VoiceAgent.Model), "gemini-4-live") &&
+		!cfg.VoiceAgent.ThinkingEnabled {
+		cfg.VoiceAgent.ThinkingEnabled = true
+		level := strings.ToLower(strings.TrimSpace(cfg.VoiceAgent.ThinkingLevel))
+		if level == "" || level == "off" || level == "none" || level == "minimal" {
+			cfg.VoiceAgent.ThinkingLevel = "low"
 		}
 	}
 	for _, id := range []*string{&cfg.ModelSelection.TTS.PrimaryProfileID, &cfg.ModelSelection.TTS.FallbackProfileID} {

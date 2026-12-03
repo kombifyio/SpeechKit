@@ -84,7 +84,7 @@ speed = 1.0
 [voice_agent]
 enabled = true
 provider = "openai"                 # opt-in BYOK alternative: "gemini" (needs [providers.google])
-model = "gpt-realtime-2.1"            # Gemini: "gemini-3.8-live"
+model = "gpt-realtime-2.1"            # Gemini: "gemini-4-live"
 fallback_model = ""
 voice = "marin"
 framework_prompt = """

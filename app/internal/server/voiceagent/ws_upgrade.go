@@ -129,6 +129,9 @@ func (h *Handler) upgradeWS(w http.ResponseWriter, r *http.Request, sessionID st
 		OnOutcome: h.outcome,
 		NoticeTTS: h.noticeTTS,
 	}
+	if activator, ok := h.usage.(VoiceBudgetActivator); ok {
+		adapter.ActivateVoiceBudget = activator.Activate
+	}
 	// Run the pumps; returns only when session ends or the client
 	// disconnects. We intentionally do not run this in a goroutine: the
 	// HTTP handler owns the connection for its lifetime, which keeps

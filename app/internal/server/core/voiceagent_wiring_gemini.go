@@ -7,6 +7,7 @@ import (
 	"errors"
 	"log/slog"
 	"strings"
+	"sync"
 
 	vsserver "github.com/kombifyio/SpeechKit/app/internal/server/voiceagent"
 	"github.com/kombifyio/SpeechKit/pkg/speechkit/voiceagent/live"
@@ -32,8 +33,10 @@ func (f *geminiProviderFactory) NewProvider() vsserver.LiveProviderAdapter {
 // live enum types are rebuilt from the string fields on
 // vsserver.LiveConfigFrame.
 type geminiLiveBridge struct {
-	inner  *gemini.Provider
-	region string
+	mu      sync.Mutex
+	inner   *gemini.Provider
+	region  string
+	lastCfg live.LiveConfig
 }
 
 func (b *geminiLiveBridge) Connect(ctx context.Context, cfg vsserver.LiveConfigFrame) error {
@@ -57,6 +60,22 @@ func (b *geminiLiveBridge) Connect(ctx context.Context, cfg vsserver.LiveConfigF
 		Policies: live.LivePolicies{
 			EnableInputAudioTranscription:  true,
 			EnableOutputAudioTranscription: true,
+			EnableAffectiveDialog:          cfg.EnableAffectiveDialog,
+			Proactivity: live.ProactivityPolicy{
+				ProactiveAudio: cfg.ProactiveAudio,
+				ProactiveVideo: cfg.ProactiveVideo,
+			},
+			Thinking: live.ThinkingPolicy{
+				Enabled:         cfg.ThinkingEnabled,
+				IncludeThoughts: cfg.IncludeThoughts,
+				ThinkingBudget:  cfg.ThinkingBudget,
+				ThinkingLevel:   live.ThinkingLevel(strings.ToLower(strings.TrimSpace(cfg.ThinkingLevel))),
+			},
+			ContextCompression: live.ContextCompressionPolicy{
+				Enabled:       cfg.ContextCompressionEnabled,
+				TriggerTokens: cfg.ContextCompressionTriggerTokens,
+				TargetTokens:  cfg.ContextCompressionTargetTokens,
+			},
 			ActivityDetection: live.ActivityDetectionPolicy{
 				Automatic:         cfg.Automatic,
 				StartSensitivity:  live.StartSensitivity(strings.ToLower(cfg.StartSensitivity)),
@@ -68,6 +87,9 @@ func (b *geminiLiveBridge) Connect(ctx context.Context, cfg vsserver.LiveConfigF
 			},
 		},
 	}
+	b.mu.Lock()
+	b.lastCfg = liveCfg
+	b.mu.Unlock()
 	if err := b.inner.Connect(ctx, liveCfg); err != nil {
 		slog.Warn("voiceagent: Gemini Live connect failed", "err", err)
 		return err
@@ -84,12 +106,34 @@ func (b *geminiLiveBridge) SupportsLiveKitTransport() bool {
 	return true
 }
 
-func (b *geminiLiveBridge) UpdateInstructions(_ context.Context, cfg vsserver.LiveConfigFrame) error {
-	text := vsserver.RenderHostInstructionUpdate(cfg)
-	if text == "" {
-		return nil
+func (b *geminiLiveBridge) UpdateInstructions(ctx context.Context, cfg vsserver.LiveConfigFrame) error {
+	b.mu.Lock()
+	liveCfg := b.lastCfg
+	if cfg.Model != "" {
+		liveCfg.Model = cfg.Model
 	}
-	return b.inner.SendText(text)
+	if cfg.Voice != "" {
+		liveCfg.Voice = cfg.Voice
+	}
+	liveCfg.FrameworkPrompt = cfg.SystemPrompt
+	liveCfg.RefinementPrompt = cfg.RefinementPrompt
+	if cfg.VocabularyHint != "" {
+		liveCfg.VocabularyHint = cfg.VocabularyHint
+	}
+	if cfg.Locale != "" {
+		liveCfg.Locale = cfg.Locale
+	}
+	updateCfg := liveCfg
+	if len(cfg.Tools) > 0 {
+		tools := kernelToolDefinitions(cfg.Tools)
+		liveCfg.Tools = tools
+		updateCfg.Tools = tools
+	} else {
+		updateCfg.Tools = nil
+	}
+	b.lastCfg = liveCfg
+	b.mu.Unlock()
+	return b.inner.UpdateInstructions(ctx, updateCfg)
 }
 
 func (b *geminiLiveBridge) SendToolResponse(frame vsserver.ToolResponseFrame) error {

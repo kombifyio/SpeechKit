@@ -95,6 +95,49 @@ export async function openBrowserSession(
 ): Promise<BrowserSession<BrowserSocket>> {
   throwIfAborted(options.signal);
   const captures = new Set<() => void>();
+  let downlinkEndsAt = 0;
+  let recentPlaybackRms = 0;
+  let bargeInFrames = 0;
+  let bargeInLatched = false;
+  const notePlayback = (chunk: ArrayBuffer) => {
+    const now = performance.now() / 1000;
+    if (downlinkEndsAt <= now) {
+      bargeInFrames = 0;
+      bargeInLatched = false;
+    }
+    downlinkEndsAt =
+      Math.max(now, downlinkEndsAt) + chunk.byteLength / (SERVER_SAMPLE_RATE * 2);
+    recentPlaybackRms = Math.max(pcm16Rms(chunk), recentPlaybackRms * 0.7);
+  };
+  const flushPlayback = () => {
+    downlinkEndsAt = 0;
+    recentPlaybackRms = 0;
+    bargeInFrames = 0;
+    bargeInLatched = false;
+    playback.flush();
+  };
+  const shouldSuppressEcho = (pcm16: Int16Array): boolean => {
+    const now = performance.now() / 1000;
+    if (downlinkEndsAt <= 0 || now >= downlinkEndsAt + 0.25) {
+      bargeInFrames = 0;
+      bargeInLatched = false;
+      recentPlaybackRms = 0;
+      return false;
+    }
+    if (bargeInLatched) return false;
+    const micRms = pcm16SamplesRms(pcm16);
+    const threshold = Math.max(0.06, recentPlaybackRms * 0.45);
+    if (micRms >= threshold) {
+      bargeInFrames += 1;
+      if (bargeInFrames >= 2) {
+        bargeInLatched = true;
+        return false;
+      }
+      return true;
+    }
+    bargeInFrames = 0;
+    return true;
+  };
   let session: VoiceAgentSession | undefined;
   const playback =
     options.playback ??
@@ -156,8 +199,15 @@ export async function openBrowserSession(
       ...(options.signal !== undefined ? { signal: options.signal } : {}),
       hooks: {
         ...options.hooks,
+        ...(options.hooks?.onAudio
+          ? {
+              onAudio: (chunk: ArrayBuffer) => {
+                options.hooks?.onAudio?.(chunk);
+              },
+            }
+          : {}),
         onInterrupted: (frame) => {
-          playback.flush();
+          flushPlayback();
           options.hooks?.onInterrupted?.(frame);
         },
         onClose: (reason) => {
@@ -181,7 +231,12 @@ export async function openBrowserSession(
         }
         let stopCapture: () => void;
         try {
-          stopCapture = attachMicrophone(activeSession, stream, options.createAudioContext);
+          stopCapture = attachMicrophone(
+            activeSession,
+            stream,
+            options.createAudioContext,
+            shouldSuppressEcho,
+          );
         } catch {
           stream.getTracks().forEach((track) => {
             try {
@@ -207,9 +262,13 @@ export async function openBrowserSession(
         return stop;
       },
       playChunk: (chunk) => {
-        if (activeSession.acceptsAudio) playback.play(chunk);
+        if (activeSession.acceptsAudio) {
+          if (playback.play(chunk) !== false) {
+            notePlayback(chunk);
+          }
+        }
       },
-      flushPlayback: () => playback.flush(),
+      flushPlayback,
       resumeAudio: () => playback.resume(),
       close: () => {
         cleanup();
@@ -251,6 +310,7 @@ function attachMicrophone(
   session: VoiceAgentSession,
   stream: MediaStream,
   createAudioContext?: () => AudioContext,
+  echoGuard?: (pcm16: Int16Array) => boolean,
 ): () => void {
   const audioContext = createAudioContext ? createAudioContext() : new AudioContext();
   let source: MediaStreamAudioSourceNode;
@@ -302,7 +362,7 @@ function attachMicrophone(
     const { pcm16, remaining } = downsampleToInt16(merged, sourceRate, CLIENT_SAMPLE_RATE);
     leftover = remaining;
     if (pcm16.length > 0) {
-      session.sendAudioChunk(pcm16);
+      session.sendAudioChunk(echoGuard?.(pcm16) ? new Uint8Array(pcm16.byteLength) : pcm16);
     }
   };
 
@@ -449,8 +509,24 @@ function clampInt16(value: number): number {
   return Math.round(value);
 }
 
+function pcm16SamplesRms(samples: Int16Array): number {
+  if (samples.length === 0) return 0;
+  let sum = 0;
+  for (let i = 0; i < samples.length; i += 1) {
+    const sample = (samples[i] ?? 0) / 0x8000;
+    sum += sample * sample;
+  }
+  return Math.sqrt(sum / samples.length);
+}
+
+function pcm16Rms(chunk: ArrayBuffer): number {
+  const count = Math.floor(chunk.byteLength / 2);
+  if (count === 0) return 0;
+  return pcm16SamplesRms(new Int16Array(chunk, 0, count));
+}
+
 export interface BrowserPlayback {
-  play(chunk: ArrayBuffer): void;
+  play(chunk: ArrayBuffer): boolean | void;
   flush(): void;
   dispose(): void;
   resume(): Promise<void>;
@@ -494,21 +570,22 @@ function createPlayback(
       }
     },
     play(chunk) {
-      if (disposed) return;
+      if (disposed) return false;
       if (
         !chunk.byteLength ||
         chunk.byteLength % 2 ||
         bufferedBytes + chunk.byteLength > MAX_PLAYBACK_BYTES ||
-        active.size >= 64
+        active.size >= 2048
       ) {
         onFailure("voice_buffer_overflow");
-        return;
+        return false;
       }
       try {
         const ctx = ensureContext();
         if (ctx.state !== "running") {
-          onFailure("audio_resume_required");
-          return;
+          nextStartTime = ctx.currentTime;
+          void ctx.resume().catch(() => {});
+          return false;
         }
         const samples = new Int16Array(chunk);
         const buffer = ctx.createBuffer(1, samples.length, SERVER_SAMPLE_RATE);
@@ -534,9 +611,11 @@ function createPlayback(
         const startAt = Math.max(ctx.currentTime, nextStartTime);
         source.start(startAt);
         nextStartTime = startAt + buffer.duration;
+        return true;
       } catch {
         this.flush();
         onFailure("audio_playback_failed");
+        return false;
       }
     },
     flush() {

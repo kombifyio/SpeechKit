@@ -4,12 +4,12 @@ packages:
 allowBuilds:
   esbuild: true
 # Vite+ (D-2026-10-30-06): one pinned version of the toolchain. `vite` is the
-# vite-plus-core build of Vite 8 (bundled Vite 8.3.5 at 1.4.0) and `vp dev`,
+# vite-plus-core build of Vite 8 (bundled Vite 8.3.5 at 1.6.0) and `vp dev`,
 # `vp build` and `vp test` need every package that imports `vite` to resolve to it.
 # Move both entries together with the other fleet repositories.
 catalog:
-  vite: npm:@voidzero-dev/vite-plus-core@1.4.0
-  vite-plus: 1.4.0
+  vite: npm:@voidzero-dev/vite-plus-core@1.6.0
+  vite-plus: 1.6.0
 # The vite-plus-core alias is version 1.x of the Vite 8 line, so peers that declare
 # `vite ^8` (@inlang/paraglide-js) would otherwise warn.
 peerDependencyRules:
@@ -20,5 +20,17 @@ overrides:
   # A transitive `vite` (paraglide-js) must be the instance the lab build uses.
   vite: "catalog:"
   vite-plus: "catalog:"
+  # --- OSV scan floors (2026-12-02, platform-ru39q7): advisories published 2026-12-01,
+  # after the 2026-11-30 security run, so that run could not have seen them. ---
+  # GHSA-37g9-w4hg-h9qr (ws unbounded pong responses exhaust memory), fixed in 8.23.0.
+  ws: ">=8.23.0 <9"
+  # GHSA-ghv9-86vm-4v8m (cross-spawn command injection on Windows), fixed in 7.1.0.
+  cross-spawn: ">=7.1.0 <8"
+  # GHSA-2rq8-3rm6-2w8f (unauthenticated DoS) and GHSA-qhgm-jj2j-75wj (prototype pollution),
+  # both fixed in react-router 7.18.5.
+  react-router: ">=7.18.5 <8"
+  # GHSA-c859-jr93-m5j4, GHSA-cf2h-pxjq-68xw and GHSA-hqmv-qgp3-jx75 (minimatch escape,
+  # quadratic compile time and cache growth), all fixed in 11.0.8.
+  minimatch: ">=11.0.9 <12"
 minimumReleaseAgeExclude:
   - '@inlang/paraglide-js@2.29.1'

@@ -61,7 +61,7 @@ sealed interface ConnectionProfile {
     /** Direct provider streaming with user-supplied keys. Lands in B-M6. */
     data class Byok(
         val apiKey: String,
-        val model: String = "gemini-3.8-live",
+        val model: String = DEFAULT_GEMINI_LIVE_MODEL,
         val voice: String = "Kore",
         val credentialId: String,
         val provider: DirectProvider = DirectProvider.GEMINI,
@@ -77,7 +77,7 @@ sealed interface ConnectionProfile {
         val projectId: String,
         val apiKey: String,
         val cloudModel: String = "gemini-3.5-flash-lite",
-        val liveModel: String = "gemini-3.8-live",
+        val liveModel: String = DEFAULT_GEMINI_LIVE_MODEL,
         val voice: String = "Kore",
         val debugAppCheck: Boolean = false,
         val selectionRevision: Long? = null,
@@ -91,6 +91,11 @@ sealed interface ConnectionProfile {
      * pushes PCM like for the server tiers.
      */
     data object Local : ConnectionProfile
+
+    companion object {
+        /** Fallback Gemini Live model ID when the bundled catalog is unavailable in `:domain`. */
+        const val DEFAULT_GEMINI_LIVE_MODEL: String = "gemini-4-live"
+    }
 }
 
 fun ConnectionProfile.serverDisplayUrl(): String =

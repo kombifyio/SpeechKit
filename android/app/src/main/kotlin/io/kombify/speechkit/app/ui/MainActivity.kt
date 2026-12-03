@@ -1058,7 +1058,7 @@ private fun ServerConnectionCard(
     }
     var token by remember { mutableStateOf("") }
     var apiKey by remember { mutableStateOf("") }
-    var model by remember { mutableStateOf(KeyboardAgentPreferences.model(context).ifBlank { "gemini-3.8-live" }) }
+    var model by remember { mutableStateOf(VoiceAgentCatalog.normalizeGeminiLiveModel(KeyboardAgentPreferences.model(context))) }
     var voice by remember { mutableStateOf("Kore") }
     var remoteKind by remember { mutableIntStateOf(-1) }
     val bundledProfiles = remember { VoiceAgentCatalog.bundled().filter { it.isNativeRealtimeEndpoint } }

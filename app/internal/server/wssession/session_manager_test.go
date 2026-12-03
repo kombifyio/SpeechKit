@@ -677,3 +677,28 @@ func TestAgentAuthorityWatchFollowsRenewal(t *testing.T) {
 		t.Fatalf("a renewal after expiry must be refused, got %v", err)
 	}
 }
+
+// A prepared (deferred) admission only starts a conversation: it is neither a
+// renewal of a live one nor external media, and a refused attempt never claims
+// the reservation, so its mint is still admitted.
+func TestSessionManager_DeferredBudgetOnlyStartsAConversation(t *testing.T) {
+	m := mustManager(t, Options{})
+	owner := Identity{UserID: "u1"}
+	deferred := VoiceBudget{ReservationID: "prepared-1", ExpiresAt: time.Now().Add(time.Minute).Unix(), ReceiptToken: "receipt", Deferred: true}
+	session, _, err := m.Create(owner)
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	if err := m.RenewVoiceBudget(session.ID, owner, deferred); !errors.Is(err, ErrVoiceBudgetUnavailable) {
+		t.Fatalf("prepared admission renewed a session: %v", err)
+	}
+	if err := m.ReserveExternal("external-1", owner, deferred, func() {}); !errors.Is(err, ErrVoiceBudgetUnavailable) {
+		t.Fatalf("prepared admission reserved external media: %v", err)
+	}
+	if err := m.ClaimExternalBudget(deferred); !errors.Is(err, ErrVoiceBudgetUnavailable) {
+		t.Fatalf("prepared admission claimed an external budget: %v", err)
+	}
+	if _, _, err := m.CreateWithVoiceBudget(owner, "", deferred, nil); err != nil {
+		t.Fatalf("a refused attempt claimed the prepared reservation: %v", err)
+	}
+}

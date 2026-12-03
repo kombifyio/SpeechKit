@@ -49,8 +49,10 @@ export ASSEMBLYAI_API_KEY="..."  # optional, enables AssemblyAI STT + diarizatio
 # Opt-in BYOK only (never a default; also enable [providers.google]):
 # export GOOGLE_AI_API_KEY="..."              # Gemini Live Voice Agent
 # export SPEECHKIT_GOOGLE_STT_API_KEY="..."   # Google STT batch/REST for Dictation
-# export GOOGLE_APPLICATION_CREDENTIALS="/run/secrets/google-stt-service-account.json"  # Google STT v2 streaming diarization
+# export GOOGLE_APPLICATION_CREDENTIALS="/run/secrets/google-stt-service-account.json"  # Google STT v2 streaming transcription
 # or set SPEECHKIT_GOOGLE_STT_CREDENTIALS_JSON through your secret manager
+# or opt into ADC discovery (the attached runtime account on Cloud Run):
+# export SPEECHKIT_GOOGLE_STT_CREDENTIALS="ambient"
 export SPEECHKIT_SERVER_TOKEN="replace-with-a-local-dev-token"
 
 # 2. Start from the published image.
@@ -94,8 +96,21 @@ run only when the operator enables `[providers.google]` with their own
 credentials. SpeechKit never selects Google by default. `GOOGLE_AI_API_KEY` is
 for Gemini Live and does not make Google STT a required provider. Google STT
 uses the dedicated `SPEECHKIT_GOOGLE_STT_API_KEY` for batch/REST; Google STT v2
-streaming diarization additionally requires service-account/ADC auth via
-`GOOGLE_APPLICATION_CREDENTIALS` or `SPEECHKIT_GOOGLE_STT_CREDENTIALS_JSON`.
+streaming transcription and Chirp 3 batch recognition require service-account/ADC
+auth via `GOOGLE_APPLICATION_CREDENTIALS`,
+`SPEECHKIT_GOOGLE_STT_CREDENTIALS_JSON`, or the explicit process setting
+`SPEECHKIT_GOOGLE_STT_CREDENTIALS=ambient`. Google v2 streaming does not diarize.
+
+Ambient mode enables Google's Application Default Credentials discovery. On
+Cloud Run, remove the inline JSON and credential-file settings to use the
+attached runtime service account through the metadata server. Grant that account
+`roles/speech.client` on the Speech-to-Text project. Inline JSON still takes
+precedence over file credentials, and ADC discovery follows Google's normal
+order (including local ADC files before metadata). Invalid explicit credentials
+fail instead of falling back to the runtime account. Unset, empty, or unknown
+mode values do not enable ambient discovery; a project ID or API key alone does
+not enable it. Credential readiness reports configuration, not successful IAM
+authorization. Verify transcription after deploying the runtime account change.
 
 `/readyz` reports mode readiness for load balancers and ignores non-blocking
 optional provider probes. `/readyz/strict` keeps the diagnostic all-components
@@ -111,6 +126,9 @@ runtime credentials without storing secret values in JSON.
 
 | Env var | Effect |
 |---|---|
+| `SPEECHKIT_GOOGLE_STT_CREDENTIALS` | Set exactly `ambient` to opt into ADC discovery for Google STT v2, including Cloud Run runtime credentials. Read from the process environment; disabled by default. Explicit JSON/file credentials keep precedence. |
+| `SPEECHKIT_GOOGLE_STT_CREDENTIALS_JSON` | Inline Google credential JSON for STT v2; takes precedence over ADC. Keep the value in your secret manager. |
+| `GOOGLE_APPLICATION_CREDENTIALS` | Path to a Google credential file for STT v2 ADC. Remove this and inline JSON when switching to the Cloud Run runtime account. |
 | `SPEECHKIT_SERVER_ANONYMOUS_AI_ORIGIN` | Gateway origin for bounded public guide reasoning; overrides `[server].anonymous_ai_origin`. Required for public conversations, with no default. Accepts HTTPS or explicit loopback HTTP for isolated development; paths, queries and fragments are rejected. SpeechKit appends `/v1/ai/anonymous/responses`. |
 | `SPEECHKIT_SERVER_TOKEN` | Canonical bearer token value for server auth. When set, it overrides a stale persisted `bearer_token_env` that points somewhere else. |
 | `SPEECHKIT_SERVER_BEARER_TOKEN_ENV` | Optional custom env var name for the bearer token, for example `DEPLOYMENT_SERVER_TOKEN`. |

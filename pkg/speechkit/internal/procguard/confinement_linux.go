@@ -6,7 +6,6 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"log/slog"
 	"net/netip"
 	"os"
 	"os/exec"
@@ -22,6 +21,7 @@ import (
 	"github.com/cilium/ebpf/asm"
 	"github.com/cilium/ebpf/link"
 	"github.com/kombifyio/SpeechKit/internal/dataprofilev1"
+	"github.com/kombifyio/SpeechKit/pkg/speechkit/internal/logutil"
 	"github.com/kombifyio/SpeechKit/pkg/speechkit/netsec"
 	"golang.org/x/sys/unix"
 )
@@ -32,22 +32,26 @@ import (
 // new privileges, inherited sockets or cgroup FDs.
 const nativeUID = 65534
 
+// cgroupRoot is the unified cgroup v2 mount this launcher confines native
+// processes under. It is a fixed kernel path, never operator input.
+const cgroupRoot = "/sys/fs/cgroup"
+
 func prepareChildRead(path string) error {
 	if err := confinementAvailable(); err != nil {
 		return err
 	}
-	f, err := os.OpenFile(path, os.O_RDONLY|unix.O_NOFOLLOW, 0)
+	f, err := os.OpenFile(path, os.O_RDONLY|unix.O_NOFOLLOW, 0) //nolint:gosec // the native identity path is resolved by the operator, not by untrusted input.
 	if err != nil {
 		return err
 	}
-	defer f.Close()
+	defer f.Close() //nolint:errcheck // a read-only handle close error is not actionable.
 	st, err := f.Stat()
 	if err != nil {
 		return err
 	}
-	mode := os.FileMode(0400)
+	mode := os.FileMode(0o400)
 	if st.IsDir() {
-		mode = 0500
+		mode = 0o500
 	} else if !st.Mode().IsRegular() {
 		return errors.New("native identity must be a regular file or directory")
 	}
@@ -130,7 +134,7 @@ func tightenNativePolicy(p netsec.Policy) {
 			// There can be no successful scope change with a surviving wider
 			// child. Kill the entire owned subtree, never detach its old filter.
 			if killErr := g.kill(); killErr != nil {
-				panic(fmt.Errorf("native scope tightening failed: %v; subtree kill: %w", err, killErr))
+				panic(fmt.Errorf("native scope tightening failed: %w; subtree kill: %w", err, killErr))
 			}
 		}
 	}
@@ -157,11 +161,11 @@ func startConfined(cmd *exec.Cmd) error {
 	return netsec.WithPolicy(func(p netsec.Policy) error {
 		g, err := newConfinedGroup()
 		if err != nil {
-			return fmt.Errorf("%w: %v", ErrNetworkConfinementRequired, err)
+			return fmt.Errorf("%w: %w", ErrNetworkConfinementRequired, err)
 		}
 		if err = g.arm(nativeLoopback(p)); err != nil {
 			g.remove()
-			return fmt.Errorf("%w: %v", ErrNetworkConfinementRequired, err)
+			return fmt.Errorf("%w: %w", ErrNetworkConfinementRequired, err)
 		}
 		result := make(chan error, 1)
 		go func() {
@@ -177,8 +181,8 @@ func startConfined(cmd *exec.Cmd) error {
 				result <- err
 				return
 			}
-			for cap := 0; ; cap++ {
-				err := unix.Prctl(unix.PR_CAPBSET_DROP, uintptr(cap), 0, 0, 0)
+			for capability := 0; ; capability++ {
+				err := unix.Prctl(unix.PR_CAPBSET_DROP, uintptr(capability), 0, 0, 0)
 				if errors.Is(err, unix.EINVAL) {
 					break
 				}
@@ -217,10 +221,10 @@ func startConfined(cmd *exec.Cmd) error {
 			groupsMu.Lock()
 			confinedGroups[g] = struct{}{}
 			groupsMu.Unlock()
-			slog.Info("native confinement armed", "cgroup", g.dir, "pid", cmd.Process.Pid, "uid", nativeUID, "loopback_only", g.loopback)
+			logutil.Resolve(nil).Info("native confinement armed", "cgroup", g.dir, "pid", cmd.Process.Pid, "uid", nativeUID, "loopback_only", g.loopback)
 			result <- nil
 			if pidfd >= 0 {
-				defer unix.Close(pidfd)
+				defer unix.Close(pidfd) //nolint:errcheck // the pidfd is released by the kernel on process exit; a close error is not actionable.
 				poll := []unix.PollFd{{Fd: int32(pidfd), Events: unix.POLLIN}}
 				for {
 					_, err := unix.Poll(poll, -1)
@@ -239,7 +243,7 @@ func startConfined(cmd *exec.Cmd) error {
 		}()
 		if err = <-result; err != nil {
 			g.remove()
-			return fmt.Errorf("%w: native spawn: %v", ErrNetworkConfinementRequired, err)
+			return fmt.Errorf("%w: native spawn: %w", ErrNetworkConfinementRequired, err)
 		}
 		return nil
 	})
@@ -254,7 +258,7 @@ func restrictDescriptorImport() error {
 	if runtime.GOARCH == "arm64" {
 		arch = unix.AUDIT_ARCH_AARCH64
 	}
-	deny := uint32(unix.SECCOMP_RET_ERRNO | uint32(unix.EPERM))
+	deny := uint32(unix.SECCOMP_RET_ERRNO | unix.EPERM)
 	filter := []unix.SockFilter{
 		{Code: unix.BPF_LD | unix.BPF_W | unix.BPF_ABS, K: 4},
 		{Code: unix.BPF_JMP | unix.BPF_JEQ | unix.BPF_K, K: arch, Jt: 1},
@@ -280,7 +284,7 @@ func restrictDescriptorImport() error {
 		unix.SockFilter{Code: unix.BPF_RET | unix.BPF_K, K: unix.SECCOMP_RET_ALLOW},
 	)
 	program := unix.SockFprog{Len: uint16(len(filter)), Filter: &filter[0]}
-	err := unix.Prctl(unix.PR_SET_SECCOMP, unix.SECCOMP_MODE_FILTER, uintptr(unsafe.Pointer(&program)), 0, 0)
+	err := unix.Prctl(unix.PR_SET_SECCOMP, unix.SECCOMP_MODE_FILTER, uintptr(unsafe.Pointer(&program)), 0, 0) //nolint:gosec // the seccomp filter is this package's own fixed BPF program.
 	runtime.KeepAlive(filter)
 	return err
 }
@@ -293,7 +297,7 @@ func newConfinedGroup() (*confinedGroup, error) {
 	var parent string
 	for _, line := range strings.Split(string(data), "\n") {
 		if strings.HasPrefix(line, "0::/") {
-			parent = filepath.Join("/sys/fs/cgroup", strings.TrimPrefix(line, "0::"))
+			parent = filepath.Clean(cgroupRoot + strings.TrimPrefix(line, "0::"))
 		}
 	}
 	if parent == "" {
@@ -308,14 +312,14 @@ func newConfinedGroup() (*confinedGroup, error) {
 			if err := unix.Lstat(path, &st); err != nil {
 				return nil, err
 			}
-			if st.Uid != 0 || st.Mode&0022 != 0 || st.Mode&unix.S_IFMT == unix.S_IFLNK {
+			if st.Uid != 0 || st.Mode&0o022 != 0 || st.Mode&unix.S_IFMT == unix.S_IFLNK {
 				return nil, fmt.Errorf("unsafe cgroup ancestor %s", path)
 			}
 		}
-		if dir == "/sys/fs/cgroup" {
+		if dir == cgroupRoot {
 			break
 		}
-		if !strings.HasPrefix(dir, "/sys/fs/cgroup/") {
+		if !strings.HasPrefix(dir, cgroupRoot+"/") {
 			return nil, errors.New("cgroup outside unified mount")
 		}
 	}
@@ -324,9 +328,9 @@ func newConfinedGroup() (*confinedGroup, error) {
 	if err != nil {
 		return nil, err
 	}
-	fd, err := os.Open(dir)
+	fd, err := os.Open(dir) //nolint:gosec // dir is the exclusively-created cgroup leaf, not untrusted input.
 	if err != nil {
-		_ = os.Remove(dir)
+		_ = os.Remove(dir) //nolint:gosec // removing this package's own cgroup leaf; the path is not derived from untrusted input.
 		return nil, err
 	}
 	return &confinedGroup{dir: dir, fd: fd}, nil
@@ -339,17 +343,17 @@ func (g *confinedGroup) arm(loopback bool) error {
 	}
 	info, err := prog.Info()
 	if err != nil {
-		prog.Close()
+		_ = prog.Close() //nolint:errcheck // the close error cannot change the reported failure.
 		return err
 	}
 	id, ok := info.ID()
 	if !ok {
-		prog.Close()
+		_ = prog.Close() //nolint:errcheck // the close error cannot change the reported failure.
 		return errors.New("kernel program identity unavailable")
 	}
 	err = link.RawAttachProgram(link.RawAttachProgramOptions{Target: int(g.fd.Fd()), Program: prog, Attach: ebpf.AttachCGroupInetEgress, Flags: unix.BPF_F_ALLOW_MULTI})
 	// BPF_PROG_ATTACH holds a kernel reference independently of these FDs.
-	prog.Close()
+	_ = prog.Close() //nolint:errcheck // the kernel reference outlives this handle; a close error is not actionable.
 	if err != nil {
 		return err
 	}
@@ -370,17 +374,17 @@ func (g *confinedGroup) arm(loopback bool) error {
 	if err != nil {
 		return err
 	}
-	defer readback.Close()
+	defer readback.Close() //nolint:errcheck // a read-only handle close error is not actionable.
 	if err := qualifyNativeProgram(readback, loopback); err != nil {
 		return err
 	}
 	g.loopback = loopback
-	slog.Info("native egress kernel readback", "cgroup", g.dir, "program_id", id, "tag", info.Tag, "loopback_only", loopback)
+	logutil.Resolve(nil).Info("native egress kernel readback", "cgroup", g.dir, "program_id", id, "tag", info.Tag, "loopback_only", loopback)
 	return nil
 }
 
 func (g *confinedGroup) kill() error {
-	if err := os.WriteFile(filepath.Join(g.dir, "cgroup.kill"), []byte("1"), 0600); err != nil {
+	if err := os.WriteFile(filepath.Join(g.dir, "cgroup.kill"), []byte("1"), 0o600); err != nil {
 		return err
 	}
 	deadline := time.Now().Add(3 * time.Second)

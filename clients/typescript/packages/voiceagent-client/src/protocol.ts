@@ -64,6 +64,13 @@ export interface StartFrame {
   /** AssemblyAI native speech recognition profile; unsupported by other providers. */
   transcription_mode?: "balanced" | "min_latency" | "max_accuracy";
   /**
+   * Who reasons on a native Deepgram or AssemblyAI session: `managed` (default,
+   * the vendor's own model) or `platform` (the owner's platform model mode, with
+   * the Companion and wiki as tools). Speech-to-speech providers reject `platform`
+   * with `unsupported_think_mode`.
+   */
+  think_mode?: "managed" | "platform";
+  /**
    * Where microphone and model audio move. `websocket` (default) keeps the
    * v1 binary-frame audio path; `livekit` keeps this WebSocket as the
    * control channel and moves audio through the LiveKit room minted by

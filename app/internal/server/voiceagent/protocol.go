@@ -106,6 +106,10 @@ type StartFrame struct {
 	// TranscriptionMode selects AssemblyAI native speed versus accuracy.
 	// Other providers reject an explicit mode rather than silently map it.
 	TranscriptionMode string `json:"transcription_mode,omitempty"`
+	// ThinkMode selects who reasons on a native Deepgram or AssemblyAI session: "managed" (default, the
+	// vendor's own model) or "platform" (the owner's platform model mode through the Gateway, with the
+	// Companion and wiki as tools). Speech-to-speech providers reject "platform".
+	ThinkMode string `json:"think_mode,omitempty"`
 	// MediaTransport selects where microphone and model audio move. Empty
 	// defaults to "websocket" for existing clients. "livekit" keeps this
 	// WebSocket as the control channel and moves audio through LiveKit tracks.
@@ -115,9 +119,11 @@ type StartFrame struct {
 	Locale         string `json:"locale,omitempty"`
 	// Timezone is the user's IANA zone (e.g. "Europe/Berlin") for the
 	// session's local date and time; empty or unknown uses Europe/Berlin.
-	Timezone string `json:"timezone,omitempty"`
-	Model    string `json:"model,omitempty"`
-	Thinking string `json:"thinking,omitempty"` // "off" | "low" | "medium" | "high"
+	Timezone       string `json:"timezone,omitempty"`
+	Model          string `json:"model,omitempty"`
+	Thinking       string `json:"thinking,omitempty"` // "off" | "low" | "medium" | "high"
+	ProactiveAudio bool   `json:"proactive_audio,omitempty"`
+	ProactiveVideo bool   `json:"proactive_video,omitempty"`
 	// Raw activity-detection policy override. Pipeline translates these to
 	// the kernel's internal enums.
 	ActivityDetection *ActivityDetectionFrame `json:"activity_detection,omitempty"`

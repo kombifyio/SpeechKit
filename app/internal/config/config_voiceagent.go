@@ -26,7 +26,7 @@ type VoiceAgentConfig struct {
 	// uses the pipeline fallback when enabled), and the Device-Target logs
 	// and surfaces that at session preparation.
 	Provider      string `toml:"provider"`
-	Model         string `toml:"model"`          // Real-time model ID (e.g. "gemini-3.8-live")
+	Model         string `toml:"model"`          // Real-time model ID (e.g. "gemini-4-live")
 	FallbackModel string `toml:"fallback_model"` // Fallback real-time model
 	Voice         string `toml:"voice"`          // Voice name for real-time model
 	// Deepgram Voice Agent think-LLM selection. The think leg reasons over the
@@ -118,6 +118,8 @@ type VoiceAgentConfig struct {
 	EnableInputTranscript           bool                   `toml:"enable_input_transcript"`
 	EnableOutputTranscript          bool                   `toml:"enable_output_transcript"`
 	EnableAffectiveDialog           bool                   `toml:"enable_affective_dialog"`
+	ProactiveAudio                  bool                   `toml:"proactive_audio"`
+	ProactiveVideo                  bool                   `toml:"proactive_video"`
 	ThinkingEnabled                 bool                   `toml:"thinking_enabled"`
 	IncludeThoughts                 bool                   `toml:"include_thoughts"`
 	ThinkingBudget                  int                    `toml:"thinking_budget"`

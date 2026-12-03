@@ -21,9 +21,15 @@ import (
 type geminiLiveSession interface {
 	SendRealtimeInput(input genai.LiveRealtimeInput) error
 	SendToolResponse(input genai.LiveToolResponseInput) error
+	SendContextUpdate(input genai.LiveClientContextUpdate) error
 	Receive() (*genai.LiveServerMessage, error)
 	Close() error
 }
+
+var (
+	_ live.LiveInstructionUpdater = (*Provider)(nil)
+	_ live.LiveVideoInput         = (*Provider)(nil)
+)
 
 // Provider implements live.LiveProvider using the Google GenAI Live API.
 type Provider struct {
@@ -45,15 +51,18 @@ type Provider struct {
 // log returns the provider's logger, or the default logger when none is set.
 func (g *Provider) log() *slog.Logger { return logutil.Resolve(g.Logger) }
 
-// defaultGeminiLiveModel is the kernel-level default for realtime sessions
-// when the caller does not specify a Model in live.LiveConfig. It tracks the
-// current Gemini Live family primary model: gemini-3.8-live, GA since
-// September 2026. When Google publishes a newer Live model, bump this constant
-// together with the google row in catalog.DefaultModelRegistry and the config
-// defaults in app/internal/config so the whole Framework picks up the new
-// default without breaking deployments that pinned an explicit
-// live.LiveConfig.Model.
-const defaultGeminiLiveModel = "gemini-3.8-live"
+// defaultGeminiLiveModel resolves the default Gemini Live model from the
+// canonical SpeechKit model registry (catalog.DefaultModelRegistry via
+// live.DefaultLiveConfigForProvider) so future model bumps happen in one place.
+// The fallback literal is only reached if the catalog entry is ever stripped.
+func defaultGeminiLiveModel() string {
+	if def, ok := live.DefaultLiveConfigForProvider("google"); ok {
+		if model := strings.TrimSpace(def.Model); model != "" {
+			return model
+		}
+	}
+	return "gemini-4-live"
+}
 
 // New creates a Gemini Live provider.
 func New() *Provider {
@@ -94,9 +103,11 @@ func (g *Provider) Connect(ctx context.Context, cfg live.LiveConfig) error {
 		connectCfg := buildGeminiLiveConnectConfigForModel(cfg, model)
 		session, err := client.Live.Connect(ctx, model, connectCfg)
 		if err == nil {
+			connectedCfg := cfg
+			connectedCfg.Model = model
 			g.mu.Lock()
 			g.session = session
-			g.lastConfig = &cfg
+			g.lastConfig = &connectedCfg
 			g.mu.Unlock()
 			if i == 0 {
 				g.log().Info("Gemini Live connected",
@@ -246,7 +257,106 @@ func (g *Provider) Receive(ctx context.Context) (*live.LiveMessage, error) {
 		msg.SessionResumable = true
 	}
 
-	return live.NormalizeMessageEvents(msg, "live.server_message"), nil
+	normalized := live.NormalizeMessageEvents(msg, "live.server_message")
+	if resp.ServerContent != nil {
+		if resp.ServerContent.InteractionStatus != "" && resp.ServerContent.InteractionStatus != genai.InteractionStatusUnspecified {
+			if normalized.ProviderMetadata == nil {
+				normalized.ProviderMetadata = map[string]any{}
+			}
+			normalized.ProviderMetadata["interaction_status"] = string(resp.ServerContent.InteractionStatus)
+		}
+		if resp.ServerContent.WaitingForInput {
+			if normalized.ProviderMetadata == nil {
+				normalized.ProviderMetadata = map[string]any{}
+			}
+			normalized.ProviderMetadata["waiting_for_input"] = true
+		}
+	}
+	return normalized, nil
+}
+
+// UpdateInstructions refreshes the active session's system instructions and,
+// when cfg.Tools is non-nil, its tool declarations in-place using Gemini Live's
+// mid-session contextUpdate frame without reconnecting or injecting a fake user
+// turn. Legacy models that predate contextUpdate fall back to SendText;
+// translation sessions ignore instruction updates.
+func (g *Provider) UpdateInstructions(_ context.Context, cfg live.LiveConfig) error {
+	g.mu.RLock()
+	session := g.session
+	baseCfg := g.lastConfig
+	g.mu.RUnlock()
+	if session == nil {
+		return fmt.Errorf("gemini live: %w", live.ErrNotConnected)
+	}
+
+	merged, payload, caps, err := buildGeminiLiveContextUpdate(baseCfg, cfg)
+	if err != nil {
+		return err
+	}
+	if caps.isTranslate {
+		return nil
+	}
+	if !caps.supportsContextUpdate {
+		text := live.RenderHostInstructionUpdate(merged)
+		if text == "" {
+			resolved := live.ResolveLiveOptions("google", "realtime.google.gemini-native-audio", merged, nil, nil)
+			if updatedPrompt := strings.TrimSpace(live.AppendContextPrompt(buildInstructionText(merged), resolved.ContextPrompt)); updatedPrompt != "" {
+				text = "Host instruction update:\n" + updatedPrompt
+			}
+		}
+		if text == "" {
+			return nil
+		}
+		if err := g.SendText(text); err != nil {
+			return err
+		}
+		g.mu.Lock()
+		mergedCopy := merged
+		g.lastConfig = &mergedCopy
+		g.mu.Unlock()
+		return nil
+	}
+
+	g.writeMu.Lock()
+	err = session.SendContextUpdate(payload)
+	g.writeMu.Unlock()
+	if err != nil {
+		return fmt.Errorf("gemini live: context update: %w", err)
+	}
+
+	g.mu.Lock()
+	mergedCopy := merged
+	g.lastConfig = &mergedCopy
+	g.mu.Unlock()
+	return nil
+}
+
+// SendVideo streams a visual frame (for example JPEG or PNG camera/screen
+// capture) over the active Gemini Live session. Empty mimeType defaults to
+// "image/jpeg".
+func (g *Provider) SendVideo(mimeType string, data []byte) error {
+	if len(data) == 0 {
+		return fmt.Errorf("gemini live: video frame data is empty")
+	}
+	g.mu.RLock()
+	session := g.session
+	g.mu.RUnlock()
+	if session == nil {
+		return fmt.Errorf("gemini live: %w", live.ErrNotConnected)
+	}
+	mimeType = strings.TrimSpace(mimeType)
+	if mimeType == "" {
+		mimeType = "image/jpeg"
+	}
+
+	g.writeMu.Lock()
+	defer g.writeMu.Unlock()
+	return session.SendRealtimeInput(genai.LiveRealtimeInput{
+		Video: &genai.Blob{
+			MIMEType: mimeType,
+			Data:     data,
+		},
+	})
 }
 
 // SendText sends a text turn to the session.

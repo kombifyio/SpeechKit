@@ -11,6 +11,68 @@ import (
 	"time"
 )
 
+func TestRateLimitVoiceMintPerVerifiedDevice(t *testing.T) {
+	middleware := RateLimit(RateLimitOptions{RequestsPerSecond: 8, Burst: 16, EndpointCosts: map[string]float64{"POST /v1/voiceagent/sessions": 10}, Now: func() time.Time { return time.Unix(1, 0) }})
+	handler := middleware(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) { writer.WriteHeader(http.StatusOK) }))
+	for index, device := range []string{"device-one", "device-two", "device-three", "device-one"} {
+		request := httptest.NewRequest(http.MethodPost, "/v1/voiceagent/sessions", nil)
+		request = request.WithContext(context.WithValue(request.Context(), identityCtxKey{}, Identity{UserID: "user", DeviceID: device, Source: "edge_hmac"}))
+		response := httptest.NewRecorder()
+		handler.ServeHTTP(response, request)
+		want := http.StatusOK
+		if index == 3 {
+			want = http.StatusTooManyRequests
+		}
+		if response.Code != want {
+			t.Fatalf("device %s: got %d, want %d", device, response.Code, want)
+		}
+	}
+}
+
+func TestRateLimitVoiceMintCapsDeviceRotation(t *testing.T) {
+	middleware := RateLimit(RateLimitOptions{RequestsPerSecond: 8, Burst: 16, EndpointCosts: map[string]float64{"POST /v1/voiceagent/sessions": 10}, Now: func() time.Time { return time.Unix(1, 0) }})
+	handler := middleware(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) { writer.WriteHeader(http.StatusOK) }))
+	for index, device := range []string{"one", "two", "three", "four", "five"} {
+		request := httptest.NewRequest(http.MethodPost, "/v1/voiceagent/sessions", nil)
+		request = request.WithContext(context.WithValue(request.Context(), identityCtxKey{}, Identity{UserID: "user", DeviceID: device, Source: "edge_hmac"}))
+		response := httptest.NewRecorder()
+		handler.ServeHTTP(response, request)
+		want := http.StatusOK
+		if index == 4 {
+			want = http.StatusTooManyRequests
+		}
+		if response.Code != want {
+			t.Fatalf("device %s: got %d, want %d", device, response.Code, want)
+		}
+	}
+	for _, identity := range []Identity{{UserID: "user", Source: "edge_hmac"}, {UserID: "another", DeviceID: "one", Source: "edge_hmac"}} {
+		request := httptest.NewRequest(http.MethodPost, "/v1/voiceagent/sessions", nil)
+		request = request.WithContext(context.WithValue(request.Context(), identityCtxKey{}, identity))
+		response := httptest.NewRecorder()
+		handler.ServeHTTP(response, request)
+		want := http.StatusTooManyRequests
+		if identity.UserID == "another" {
+			want = http.StatusOK
+		}
+		if response.Code != want {
+			t.Fatalf("user %s: got %d, want %d", identity.UserID, response.Code, want)
+		}
+	}
+}
+
+func TestRateLimitVoiceMintRequiresVerifiedDevice(t *testing.T) {
+	for _, identity := range []Identity{
+		{UserID: "user", DeviceID: "device", Source: "bearer"},
+		{UserID: "user", Source: "edge_hmac"},
+	} {
+		request := httptest.NewRequest(http.MethodPost, "/v1/voiceagent/sessions", nil)
+		request = request.WithContext(context.WithValue(request.Context(), identityCtxKey{}, identity))
+		if got := rateLimitKey(request); got != "u:user" {
+			t.Fatalf("unverified device key = %q", got)
+		}
+	}
+}
+
 func TestRateLimit_DisabledWhenZeroOpts(t *testing.T) {
 	mw := RateLimit(RateLimitOptions{})
 	called := 0

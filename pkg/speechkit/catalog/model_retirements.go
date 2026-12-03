@@ -83,6 +83,11 @@ func retiredModelRows() []ModelRetirement {
 		{Provider: "google", ModelID: "gemini-2.5-pro", Replacement: modelGemini38Flash, Reason: retiredReasonShutDown, SourceURL: "https://ai.google.dev/gemini-api/docs/changelog"},
 		{Provider: "google", ModelID: modelGemini31FlashLivePreview, Replacement: modelGemini38Live, Reason: retiredReasonSuperseded, SourceURL: "https://ai.google.dev/gemini-api/docs/deprecations"},
 		{Provider: "google", ModelID: modelGemini25FlashNativeAudioPreview, Replacement: modelGemini38Live, Reason: retiredReasonSuperseded, SourceURL: "https://ai.google.dev/gemini-api/docs/deprecations"},
+		// 2026-12-02: Gemini 4 Live unifies standard and extended-thinking Live
+		// onto gemini-4-live, and Gemini 4 Live Translate graduates to GA.
+		{Provider: "google", ModelID: modelGemini38Live, Replacement: modelGemini4Live, RetiredAt: "2026-12-02", Reason: retiredReasonSuperseded, SourceURL: "https://ai.google.dev/gemini-api/docs/models/gemini-4-live"},
+		{Provider: "google", ModelID: modelGemini38LiveExtendedThinking, Replacement: modelGemini4Live, RetiredAt: "2026-12-02", Reason: retiredReasonSuperseded, SourceURL: "https://ai.google.dev/gemini-api/docs/models/gemini-4-live"},
+		{Provider: "google", ModelID: modelGemini35LiveTranslatePreview, Replacement: modelGemini4LiveTranslate, RetiredAt: "2026-12-02", Reason: retiredReasonSuperseded, SourceURL: "https://ai.google.dev/gemini-api/docs/models/gemini-4-live-translate"},
 
 		// Groq shut the Llama 3.x text models down on free and developer
 		// tiers on 2026-08-16 and names gpt-oss as the replacements.

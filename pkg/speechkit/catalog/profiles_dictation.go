@@ -211,7 +211,7 @@ func dictationProviderProfiles() []speechkit.ProviderProfile {
 			ModelID:        "chirp_3",
 			Lifecycle:      speechkit.ModelLifecycleGA,
 			Source:         "Google Cloud Speech-to-Text",
-			Description:    "Google's current speech model on Speech-to-Text v2 (us or eu multi-region, from [providers.google] region) with speech adaptation and batch speaker diarization. Opt-in with your own service-account or ADC credentials (SPEECHKIT_GOOGLE_STT_CREDENTIALS_JSON or GOOGLE_APPLICATION_CREDENTIALS) and a Google Cloud project: Speech-to-Text v2 does not accept API keys. Never a default.",
+			Description:    "Google's current speech model on Speech-to-Text v2 (us or eu multi-region, from [providers.google] region) with speech adaptation and batch speaker diarization. Opt-in with your own service-account or ADC credentials (SPEECHKIT_GOOGLE_STT_CREDENTIALS_JSON, GOOGLE_APPLICATION_CREDENTIALS or SPEECHKIT_GOOGLE_STT_CREDENTIALS=ambient) and a Google Cloud project: Speech-to-Text v2 does not accept API keys. Never a default.",
 			License:        "proprietary",
 			Capabilities:   []speechkit.Capability{speechkit.CapabilityTranscription, speechkit.CapabilitySTT, speechkit.CapabilityAudioInput, speechkit.CapabilityDictionaryNativeHints, speechkit.CapabilitySpeakerDiarization},
 			AdapterKind:    "stt_router",

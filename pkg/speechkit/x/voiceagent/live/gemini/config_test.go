@@ -352,6 +352,49 @@ func TestValidateGeminiLiveConfigRejectsUnsupportedGemini31Features(t *testing.T
 			},
 			want: "non-blocking tool behavior",
 		},
+		{
+			name: "proactive video without proactive audio",
+			cfg: live.LiveConfig{
+				Model: "gemini-4-live",
+				Policies: live.LivePolicies{
+					Proactivity: live.ProactivityPolicy{
+						ProactiveVideo: true,
+					},
+				},
+			},
+			want: "proactive video requires proactive audio",
+		},
+		{
+			name: "proactivity on gemini 3.1 live",
+			cfg: live.LiveConfig{
+				Model: "gemini-3.1-flash-live-preview",
+				Policies: live.LivePolicies{
+					Proactivity: live.ProactivityPolicy{
+						ProactiveAudio: true,
+					},
+				},
+			},
+			want: "proactivity is not supported",
+		},
+		{
+			name: "blocking tool on gemini 4 live when thinking enabled",
+			cfg: live.LiveConfig{
+				Model: "gemini-4-live",
+				Tools: []live.ToolDefinition{
+					{
+						Name:     "lookup",
+						Behavior: live.ToolBehaviorBlocking,
+					},
+				},
+				Policies: live.LivePolicies{
+					Thinking: live.ThinkingPolicy{
+						Enabled:       true,
+						ThinkingLevel: live.ThinkingLevelMedium,
+					},
+				},
+			},
+			want: "blocking tool behavior is not supported",
+		},
 	}
 
 	for _, tt := range tests {
@@ -364,6 +407,155 @@ func TestValidateGeminiLiveConfigRejectsUnsupportedGemini31Features(t *testing.T
 				t.Fatalf("error = %q, want substring %q", err.Error(), tt.want)
 			}
 		})
+	}
+}
+
+func TestDefaultGeminiLiveModelResolvesFromCatalog(t *testing.T) {
+	t.Parallel()
+	if got := resolvedGeminiLiveModel(live.LiveConfig{}); got != "gemini-4-live" {
+		t.Fatalf("default resolved model = %q, want gemini-4-live", got)
+	}
+}
+
+func TestBuildGemini4LiveConnectConfigUnifiedThinkingAndTools(t *testing.T) {
+	t.Parallel()
+
+	t.Run("fast mode omits thinking config and keeps blocking tools", func(t *testing.T) {
+		cfg := live.LiveConfig{
+			Model: "gemini-4-live",
+			Tools: []live.ToolDefinition{
+				{Name: "lookup", Description: "Look up status", Behavior: live.ToolBehaviorBlocking},
+			},
+			ProviderOptions: provideropts.Values{
+				provideropts.OptionReasoningEffort: "minimal",
+			},
+		}
+		if err := validateGeminiLiveConfig(cfg); err != nil {
+			t.Fatalf("unexpected validation error: %v", err)
+		}
+		connectCfg := buildGeminiLiveConnectConfig(cfg)
+		if connectCfg.ThinkingConfig != nil {
+			t.Fatalf("thinking config = %#v, want nil in fast mode", connectCfg.ThinkingConfig)
+		}
+		if got := connectCfg.Tools[0].FunctionDeclarations[0].Behavior; got != genai.BehaviorBlocking {
+			t.Fatalf("tool behavior = %q, want %q", got, genai.BehaviorBlocking)
+		}
+	})
+
+	t.Run("thinking mode maps level, omits budget, and defaults tools to non-blocking", func(t *testing.T) {
+		cfg := live.LiveConfig{
+			Model: "gemini-4-live",
+			Tools: []live.ToolDefinition{
+				{Name: "search_docs", Description: "Search knowledge base"},
+			},
+			Policies: live.LivePolicies{
+				Thinking: live.ThinkingPolicy{
+					Enabled:        true,
+					ThinkingLevel:  live.ThinkingLevelHigh,
+					ThinkingBudget: 512,
+				},
+			},
+		}
+		if err := validateGeminiLiveConfig(cfg); err != nil {
+			t.Fatalf("unexpected validation error: %v", err)
+		}
+		connectCfg := buildGeminiLiveConnectConfig(cfg)
+		if connectCfg.ThinkingConfig == nil {
+			t.Fatal("expected thinking config when thinking is enabled")
+		}
+		if got := connectCfg.ThinkingConfig.ThinkingLevel; got != genai.ThinkingLevelHigh {
+			t.Fatalf("thinking level = %q, want %q", got, genai.ThinkingLevelHigh)
+		}
+		if connectCfg.ThinkingConfig.ThinkingBudget != nil {
+			t.Fatalf("thinking budget = %v, want nil on gemini-4-live when thinkingLevel is set", *connectCfg.ThinkingConfig.ThinkingBudget)
+		}
+		if connectCfg.InputAudioTranscription == nil || connectCfg.OutputAudioTranscription == nil {
+			t.Fatal("setting only Thinking policy must keep default audio transcriptions enabled")
+		}
+		if connectCfg.RealtimeInputConfig == nil || connectCfg.RealtimeInputConfig.AutomaticActivityDetection == nil || connectCfg.RealtimeInputConfig.AutomaticActivityDetection.Disabled {
+			t.Fatal("setting only Thinking policy must keep automatic activity detection enabled")
+		}
+		if got := connectCfg.Tools[0].FunctionDeclarations[0].Behavior; got != genai.BehaviorNonBlocking {
+			t.Fatalf("tool behavior = %q, want %q", got, genai.BehaviorNonBlocking)
+		}
+	})
+
+	t.Run("proactivity maps proactive audio and video on v1beta without clearing defaults", func(t *testing.T) {
+		cfg := live.LiveConfig{
+			Model: "gemini-4-live",
+			Policies: live.LivePolicies{
+				Proactivity: live.ProactivityPolicy{
+					ProactiveAudio: true,
+					ProactiveVideo: true,
+				},
+			},
+		}
+		if err := validateGeminiLiveConfig(cfg); err != nil {
+			t.Fatalf("unexpected validation error: %v", err)
+		}
+		if got := buildGeminiLiveHTTPOptions(cfg).APIVersion; got != "v1beta" {
+			t.Fatalf("api version = %q, want v1beta", got)
+		}
+		connectCfg := buildGeminiLiveConnectConfig(cfg)
+		if connectCfg.Proactivity == nil || connectCfg.Proactivity.ProactiveAudio == nil || !*connectCfg.Proactivity.ProactiveAudio {
+			t.Fatalf("proactivity = %#v, want ProactiveAudio=true", connectCfg.Proactivity)
+		}
+		if connectCfg.Proactivity.ProactiveVideo == nil || !*connectCfg.Proactivity.ProactiveVideo {
+			t.Fatalf("proactivity = %#v, want ProactiveVideo=true", connectCfg.Proactivity)
+		}
+		if connectCfg.InputAudioTranscription == nil || connectCfg.OutputAudioTranscription == nil {
+			t.Fatal("setting only Proactivity policy must keep default audio transcriptions enabled")
+		}
+		if connectCfg.RealtimeInputConfig == nil || connectCfg.RealtimeInputConfig.AutomaticActivityDetection == nil || connectCfg.RealtimeInputConfig.AutomaticActivityDetection.Disabled {
+			t.Fatal("setting only Proactivity policy must keep automatic activity detection enabled")
+		}
+	})
+}
+
+func TestBuildGemini4LiveTranslateConnectConfig(t *testing.T) {
+	t.Parallel()
+	echoTarget := true
+	cfg := live.LiveConfig{
+		Model:  "gemini-4-live-translate",
+		Locale: "de-DE",
+		Tools:  []live.ToolDefinition{{Name: "ignored"}},
+		Policies: live.LivePolicies{
+			Translation: live.TranslationPolicy{
+				TargetLanguage:     "fr-FR",
+				EchoTargetLanguage: &echoTarget,
+			},
+			Thinking: live.ThinkingPolicy{
+				Enabled:       true,
+				ThinkingLevel: live.ThinkingLevelLow,
+			},
+		},
+	}
+	connectCfg := buildGeminiLiveConnectConfig(cfg)
+	if connectCfg.TranslationConfig == nil {
+		t.Fatal("expected translation config")
+	}
+	if connectCfg.TranslationConfig.TargetLanguageCode != "fr-FR" {
+		t.Fatalf("target language = %q, want fr-FR", connectCfg.TranslationConfig.TargetLanguageCode)
+	}
+	if connectCfg.TranslationConfig.EchoTargetLanguage == nil || !*connectCfg.TranslationConfig.EchoTargetLanguage {
+		t.Fatalf("echo target language = %#v, want true", connectCfg.TranslationConfig.EchoTargetLanguage)
+	}
+	if connectCfg.InputAudioTranscription == nil || connectCfg.OutputAudioTranscription == nil {
+		t.Fatal("setting only Translation policy must keep default audio transcriptions enabled")
+	}
+	if connectCfg.Tools != nil || connectCfg.ThinkingConfig != nil || connectCfg.Proactivity != nil {
+		t.Fatalf("translate setup must clear dialogue fields: tools=%v thinking=%v proactivity=%v",
+			connectCfg.Tools, connectCfg.ThinkingConfig, connectCfg.Proactivity)
+	}
+
+	for _, locale := range []string{"", "multi", "*", "auto"} {
+		fallbackCfg := buildGeminiLiveConnectConfig(live.LiveConfig{
+			Model:  "gemini-4-live-translate",
+			Locale: locale,
+		})
+		if got := fallbackCfg.TranslationConfig.TargetLanguageCode; got != "en" {
+			t.Fatalf("translate target language for locale %q = %q, want en", locale, got)
+		}
 	}
 }
 

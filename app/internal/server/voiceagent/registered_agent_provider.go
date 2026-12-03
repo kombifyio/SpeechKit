@@ -103,9 +103,9 @@ func (p *RegisteredAgentProvider) Connect(ctx context.Context, cfg LiveConfigFra
 	}
 	if cfg.TurnReceiptStart != nil {
 		agent.OnDispatchAcknowledged = cfg.TurnReceiptDispatched
-		deps.Agent = &receiptCascadedAgent{agent: agent, sessionID: cfg.VoiceSessionID, start: cfg.TurnReceiptStart, done: cfg.TurnReceiptDone, disclosure: &disclosingAgent{ack: companionAckEnabled()}}
+		deps.Agent = &receiptCascadedAgent{agent: agent, sessionID: cfg.VoiceSessionID, start: cfg.TurnReceiptStart, done: cfg.TurnReceiptDone, turns: &companionTurnAgent{}}
 	} else {
-		deps.Agent = &disclosingAgent{inner: agent, fallback: fallback, ack: companionAckEnabled()}
+		deps.Agent = &companionTurnAgent{inner: agent, fallback: fallback}
 	}
 	if warm := gatewayPolicyWarmer(cfg.AgentEndpoint, client); warm != nil {
 		// The Gateway reads the agent plugin policy before every turn; asking for that read when the session opens and
@@ -260,26 +260,22 @@ func leaseCapabilities(token string) ([]string, error) {
 	return claims.Capabilities, nil
 }
 
-type disclosingAgent struct {
+type companionTurnAgent struct {
 	inner *a2a.Agent
 	// fallback answers a turn the Companion could not serve; nil keeps the typed error.
 	fallback publiccascaded.Agent
-	// ack speaks a short acknowledgement when the Companion has said nothing companionAckDelay into a turn.
-	ack  bool
-	mu   sync.Mutex
-	done bool
 }
 
 // receiptCascadedAgent assigns the server turn ID at the actual streamed
 // agent boundary, after STT and before any A2A I/O. Its ID is passed unchanged
 // as the downstream idempotency key; a failed turn is never replayed.
 type receiptCascadedAgent struct {
-	agent      *a2a.Agent
-	sessionID  string
-	sequence   atomic.Uint64
-	start      func(context.Context, string) error
-	done       func(string)
-	disclosure *disclosingAgent
+	agent     *a2a.Agent
+	sessionID string
+	sequence  atomic.Uint64
+	start     func(context.Context, string) error
+	done      func(string)
+	turns     *companionTurnAgent
 }
 
 func (a *receiptCascadedAgent) Run(ctx context.Context, input publiccascaded.AgentInput) (publiccascaded.AgentOutput, error) {
@@ -295,11 +291,7 @@ func (a *receiptCascadedAgent) Stream(ctx context.Context, input publiccascaded.
 	if err := a.start(ctx, turnID); err != nil {
 		return publiccascaded.AgentOutput{}, err
 	}
-	disclosure := ""
-	if a.disclosure.takeFirst() {
-		disclosure = disclosureFor(input.Locale)
-	}
-	out, err := a.disclosure.streamTurn(ctx, input, disclosure, a.disclosure.ack, func(guarded func(string) error) (publiccascaded.AgentOutput, error) {
+	out, err := a.turns.streamTurn(ctx, input, func(guarded func(string) error) (publiccascaded.AgentOutput, error) {
 		return a.agent.StreamTurn(ctx, input, turnID, guarded)
 	}, emit)
 	if err == nil && a.done != nil && a.agent.VerifiedCompletion(turnID) {
@@ -308,17 +300,7 @@ func (a *receiptCascadedAgent) Stream(ctx context.Context, input publiccascaded.
 	return out, err
 }
 
-// companionAckDelay is how long a turn waits for the Companion's first words before it says it is on it.
-// The Companion needs 3 to 8 s to its first sentence (model first token 2 to 5 s, run setup 1 to 3 s,
-// measured 2026-11-02); silence for that long reads as a device that did not hear.
-const companionAckDelay = 1200 * time.Millisecond
-
-// companionAckEnabled keeps the acknowledgement on unless SPEECHKIT_COMPANION_ACK=off.
-func companionAckEnabled() bool {
-	return !strings.EqualFold(strings.TrimSpace(os.Getenv("SPEECHKIT_COMPANION_ACK")), "off")
-}
-
-func (a *disclosingAgent) Run(ctx context.Context, input publiccascaded.AgentInput) (publiccascaded.AgentOutput, error) {
+func (a *companionTurnAgent) Run(ctx context.Context, input publiccascaded.AgentInput) (publiccascaded.AgentOutput, error) {
 	output, err := a.inner.Run(ctx, input)
 	if err != nil {
 		if !a.fallbackServes(ctx, err) {
@@ -330,36 +312,22 @@ func (a *disclosingAgent) Run(ctx context.Context, input publiccascaded.AgentInp
 		}
 	}
 	a.observe(input.Utterance, output.Text)
-	if a.takeFirst() {
-		output.Text = disclosureFor(input.Locale) + output.Text
-	}
 	return output, nil
 }
 
-// Stream speaks the answer while the agent is still producing it. The AI
-// disclosure of the first turn leaves first, before the agent has answered, so
-// it is spoken while the agent works instead of delaying the answer. A later
-// turn that has heard nothing companionAckDelay after it left speaks a short
-// acknowledgement instead; it is not part of the answer or the history.
-func (a *disclosingAgent) Stream(ctx context.Context, input publiccascaded.AgentInput, emit func(string) error) (publiccascaded.AgentOutput, error) {
-	disclosure := ""
-	if a.takeFirst() {
-		disclosure = disclosureFor(input.Locale)
-	}
-	return a.streamTurn(ctx, input, disclosure, a.ack, func(guarded func(string) error) (publiccascaded.AgentOutput, error) {
+// Stream speaks the answer while the agent is still producing it.
+func (a *companionTurnAgent) Stream(ctx context.Context, input publiccascaded.AgentInput, emit func(string) error) (publiccascaded.AgentOutput, error) {
+	return a.streamTurn(ctx, input, func(guarded func(string) error) (publiccascaded.AgentOutput, error) {
 		return a.inner.Stream(ctx, input, guarded)
 	}, emit)
 }
 
-// streamTurn runs one Companion turn through run. prefix (the first turn's disclosure) is spoken
-// first and leads the returned text; with ack, a turn that has said nothing companionAckDelay after
-// it left speaks a short acknowledgement; a turn the Companion cannot serve is answered by the plain
-// model after a notice (fallbackServes).
-func (a *disclosingAgent) streamTurn(ctx context.Context, input publiccascaded.AgentInput, prefix string, ack bool,
+// streamTurn runs one Companion turn through run; a turn the Companion cannot
+// serve is answered by the plain model after a notice (fallbackServes).
+func (a *companionTurnAgent) streamTurn(ctx context.Context, input publiccascaded.AgentInput,
 	run func(func(string) error) (publiccascaded.AgentOutput, error), emit func(string) error) (publiccascaded.AgentOutput, error) {
 	var (
 		mu       sync.Mutex
-		spoken   bool // anything was handed to the speaker
 		answered bool // the Companion itself said something
 		over     bool
 	)
@@ -370,30 +338,12 @@ func (a *disclosingAgent) streamTurn(ctx context.Context, input publiccascaded.A
 			return nil
 		}
 		if strings.TrimSpace(delta) != "" {
-			spoken = true
 			answered = answered || answer
 		}
 		if emit == nil {
 			return nil
 		}
 		return emit(delta)
-	}
-	if prefix != "" {
-		if err := guarded(prefix, false); err != nil {
-			return publiccascaded.AgentOutput{}, err
-		}
-	}
-	if ack && emit != nil {
-		timer := time.AfterFunc(companionAckDelay, func() {
-			mu.Lock()
-			defer mu.Unlock()
-			if spoken || over {
-				return
-			}
-			spoken = true
-			_ = emit(acknowledgementFor(input.Locale))
-		})
-		defer timer.Stop()
 	}
 	output, err := run(func(delta string) error { return guarded(delta, true) })
 	mu.Lock()
@@ -407,14 +357,9 @@ func (a *disclosingAgent) streamTurn(ctx context.Context, input publiccascaded.A
 		if fallbackErr != nil {
 			return output, err
 		}
-		fallback.Text = prefix + fallback.Text
 		return fallback, nil
 	}
 	if err != nil && !companionAnswered && ctx.Err() == nil && turnOutage(err) {
-		// The person may already have heard "One moment."; a turn must never end on it in silence. An
-		// outage is answered with a spoken notice as the turn's answer: an error frame would make the
-		// adapter discard the queued audio of the notice (and the acknowledgement's tail) unplayed. A
-		// limit, right, consent or expiry keeps its typed error, which the client shows as a denial.
 		notice := companionFailedFor(input.Locale)
 		slog.Warn("voiceagent: companion turn failed; spoken notice instead of an error frame",
 			"event", "companion_turn_failed", "code", turnErrorCode(err))
@@ -422,7 +367,7 @@ func (a *disclosingAgent) streamTurn(ctx context.Context, input publiccascaded.A
 		mu.Lock()
 		over = true
 		mu.Unlock()
-		return publiccascaded.AgentOutput{Text: prefix + notice}, nil
+		return publiccascaded.AgentOutput{Text: notice}, nil
 	}
 	mu.Lock()
 	over = true
@@ -431,38 +376,29 @@ func (a *disclosingAgent) streamTurn(ctx context.Context, input publiccascaded.A
 		return output, err
 	}
 	a.observe(input.Utterance, output.Text)
-	output.Text = prefix + output.Text
 	return output, nil
 }
 
 // observe hands a turn the Companion answered to the fallback reasoner, so the conversation it takes over
 // when the Companion is unreachable is the one the person has been having.
-func (a *disclosingAgent) observe(utterance, answer string) {
+func (a *companionTurnAgent) observe(utterance, answer string) {
 	if observer, ok := a.fallback.(turnObserver); ok {
 		observer.Observe(utterance, answer)
 	}
 }
 
-// nativeCompanionAgent is the Companion behind a native media callback (the Box's Deepgram route):
-// the callback speaks the disclosure itself, so this adds the acknowledgement on later turns and the
-// plain-model answer with its notice when the Companion is unreachable (disclosingAgent.streamTurn).
+// nativeCompanionAgent is the Companion behind a native media callback.
 type nativeCompanionAgent struct {
-	inner  a2a.TurnStreamer
-	turns  *disclosingAgent // fallback and ack only; its inner agent is unused
-	called sync.Once
+	inner a2a.TurnStreamer
+	turns *companionTurnAgent
 }
 
-// ack is false for a vendor that receives the whole answer at once (a delegated function result):
-// an acknowledgement would only lead the finished answer.
-func newNativeCompanionAgent(inner a2a.TurnStreamer, plain publiccascaded.Agent, ack bool) a2a.TurnStreamer {
-	return &nativeCompanionAgent{inner: inner, turns: &disclosingAgent{fallback: plain, ack: ack && companionAckEnabled()}}
+func newNativeCompanionAgent(inner a2a.TurnStreamer, plain publiccascaded.Agent) a2a.TurnStreamer {
+	return &nativeCompanionAgent{inner: inner, turns: &companionTurnAgent{fallback: plain}}
 }
 
 func (n *nativeCompanionAgent) StreamTurn(ctx context.Context, input publiccascaded.AgentInput, turnID string, emit func(string) error) (publiccascaded.AgentOutput, error) {
-	first := false
-	n.called.Do(func() { first = true })
-	// The first turn opens with the callback's disclosure, which covers the Companion's start.
-	return n.turns.streamTurn(ctx, input, "", n.turns.ack && !first, func(guarded func(string) error) (publiccascaded.AgentOutput, error) {
+	return n.turns.streamTurn(ctx, input, func(guarded func(string) error) (publiccascaded.AgentOutput, error) {
 		return n.inner.StreamTurn(ctx, input, turnID, guarded)
 	}, emit)
 }
@@ -472,7 +408,7 @@ func (n *nativeCompanionAgent) StreamTurn(ctx context.Context, input publiccasca
 // the turn never ran. Every other outcome keeps its typed error: a denial or limit (the plain model
 // would answer what the person may not do), a broken or failed run, a timeout or an answer without
 // text (the Companion may already have acted, and a second answer would repeat or contradict it).
-func (a *disclosingAgent) fallbackServes(ctx context.Context, err error) bool {
+func (a *companionTurnAgent) fallbackServes(ctx context.Context, err error) bool {
 	if a.fallback == nil || ctx.Err() != nil {
 		return false
 	}
@@ -485,7 +421,7 @@ func (a *disclosingAgent) fallbackServes(ctx context.Context, err error) bool {
 
 // runFallback answers with the plain model after saying that the Companion did not answer, so a
 // person never takes the plain model's reply for the Companion's (no memory, no tools).
-func (a *disclosingAgent) runFallback(ctx context.Context, input publiccascaded.AgentInput, emit func(string) error) (publiccascaded.AgentOutput, error) {
+func (a *companionTurnAgent) runFallback(ctx context.Context, input publiccascaded.AgentInput, emit func(string) error) (publiccascaded.AgentOutput, error) {
 	slog.Warn("voiceagent: companion turn failed; answering with the plain voice model", "event", "companion_fallback")
 	notice := companionUnavailableFor(input.Locale)
 	input.SystemPrompt = strings.TrimSpace(input.SystemPrompt + "\n\n" + plainFallbackPrompt)
@@ -521,17 +457,6 @@ const plainFallbackPrompt = "You answer only because the person's kombify Compan
 	"they have just been told so. You have no access to their memory, account, data, homelab or tools and cannot act " +
 	"for them. Answer general questions briefly in the person's language. When the request needs their data or an " +
 	"action, say plainly that only the Companion can do that and that they can ask again in a moment."
-
-func acknowledgementFor(locale string) string {
-	switch primaryLanguage(locale) {
-	case "de":
-		return "Einen Moment. "
-	case "es":
-		return "Un momento. "
-	default:
-		return "One moment. "
-	}
-}
 
 // turnErrorCode is the safe typed code of a turn error; an untyped error (an answer without text) is a
 // failed turn.
@@ -578,21 +503,6 @@ func primaryLanguage(locale string) string {
 		tag = tag[:i]
 	}
 	return tag
-}
-
-func (a *disclosingAgent) takeFirst() bool {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	first := !a.done
-	a.done = true
-	return first
-}
-
-func disclosureFor(locale string) string {
-	if strings.HasPrefix(strings.ToLower(locale), "de") {
-		return "Hinweis: Du sprichst mit einem KI-Assistenten. "
-	}
-	return "Notice: You are speaking with an AI assistant. "
 }
 
 func firstNonBlank(values ...string) string {
@@ -676,4 +586,4 @@ func registeredConversationTarget(target, endpoint string) bool {
 
 // LastTurnTiming forwards the registered agent's own phase durations so the
 // turn's closing message can carry them.
-func (a *disclosingAgent) LastTurnTiming() map[string]int64 { return a.inner.LastTurnTiming() }
+func (a *companionTurnAgent) LastTurnTiming() map[string]int64 { return a.inner.LastTurnTiming() }

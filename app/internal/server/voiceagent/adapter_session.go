@@ -31,7 +31,7 @@ func (a *Adapter) applyVoicePrefDefaults(start *StartFrame) (personaFromPref boo
 		return false
 	}
 	prefs := a.Session.VoicePrefs
-	if binding := a.Session.VoiceAgentBinding; binding.TargetAgentID != "" && a.Provider == nil {
+	if binding := a.Session.VoiceAgentBinding; binding.TargetAgentID != "" && a.Provider == nil && strings.TrimSpace(start.Provider) == "" {
 		start.Provider = "kombify-agent"
 	}
 	// Provider default only matters when production provider selection runs

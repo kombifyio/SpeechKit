@@ -96,24 +96,25 @@ func mapKernelLiveMessage(msg *live.LiveMessage) *vsserver.LiveMessage {
 		}
 	}
 	return &vsserver.LiveMessage{
-		ErrorCode:              errorCode,
-		EventType:              string(msg.EventType),
-		EventTypes:             eventTypes,
-		ProviderMetadata:       msg.ProviderMetadata,
-		Audio:                  msg.Audio,
-		Done:                   msg.Done,
-		InputTranscript:        msg.InputTranscript,
-		InputTranscriptDone:    msg.InputTranscriptDone,
-		InputSpeakerLabel:      msg.InputSpeakerLabel,
-		InputPersonID:          msg.InputPersonID,
-		InputDisplayName:       msg.InputDisplayName,
-		InputSpeakerConfidence: msg.InputSpeakerConfidence,
-		OutputTranscript:       msg.OutputTranscript,
-		OutputTranscriptDone:   msg.OutputTranscriptDone,
-		ToolCalls:              mapKernelToolCalls(msg.ToolCalls),
-		Interrupted:            msg.Interrupted,
-		GoAway:                 msg.GoAway,
-		SessionResumable:       msg.SessionResumable,
+		ErrorCode:               errorCode,
+		EventType:               string(msg.EventType),
+		EventTypes:              eventTypes,
+		ProviderMetadata:        msg.ProviderMetadata,
+		Audio:                   msg.Audio,
+		Done:                    msg.Done,
+		InputTranscript:         msg.InputTranscript,
+		InputTranscriptDone:     msg.InputTranscriptDone,
+		InputSpeakerLabel:       msg.InputSpeakerLabel,
+		InputPersonID:           msg.InputPersonID,
+		InputDisplayName:        msg.InputDisplayName,
+		InputSpeakerConfidence:  msg.InputSpeakerConfidence,
+		OutputTranscript:        msg.OutputTranscript,
+		OutputTranscriptDone:    msg.OutputTranscriptDone,
+		ToolCalls:               mapKernelToolCalls(msg.ToolCalls),
+		ToolCallCancellationIDs: append([]string(nil), msg.ToolCallCancellationIDs...),
+		Interrupted:             msg.Interrupted,
+		GoAway:                  msg.GoAway,
+		SessionResumable:        msg.SessionResumable,
 	}
 }
 
@@ -181,6 +182,7 @@ type realtimeProvider interface {
 type openaiLiveBridge struct {
 	inner    realtimeProvider
 	keyLabel string
+	lastCfg  live.LiveConfig
 	pending  []*live.LiveMessage
 }
 
@@ -214,6 +216,7 @@ func (b *openaiLiveBridge) Connect(ctx context.Context, cfg vsserver.LiveConfigF
 			},
 		},
 	}
+	b.lastCfg = liveCfg
 	if err := b.inner.Connect(ctx, liveCfg); err != nil {
 		return err
 	}
@@ -232,14 +235,25 @@ func (b *openaiLiveBridge) SupportsLiveKitTransport() bool {
 }
 
 func (b *openaiLiveBridge) UpdateInstructions(ctx context.Context, cfg vsserver.LiveConfigFrame) error {
-	liveCfg := live.LiveConfig{
-		Model:            cfg.Model,
-		Voice:            cfg.Voice,
-		FrameworkPrompt:  cfg.SystemPrompt,
-		RefinementPrompt: cfg.RefinementPrompt,
-		Locale:           cfg.Locale,
-		Speaker:          cfg.Speaker,
+	liveCfg := b.lastCfg
+	if cfg.Model != "" {
+		liveCfg.Model = cfg.Model
 	}
+	if cfg.Voice != "" {
+		liveCfg.Voice = cfg.Voice
+	}
+	liveCfg.FrameworkPrompt = cfg.SystemPrompt
+	liveCfg.RefinementPrompt = cfg.RefinementPrompt
+	if cfg.Locale != "" {
+		liveCfg.Locale = cfg.Locale
+	}
+	if cfg.Speaker.WantsDiarization() || cfg.Speaker.WantsIdentification() {
+		liveCfg.Speaker = cfg.Speaker
+	}
+	if len(cfg.Tools) > 0 {
+		liveCfg.Tools = kernelToolDefinitions(cfg.Tools)
+	}
+	b.lastCfg = liveCfg
 	return b.inner.UpdateInstructions(ctx, liveCfg)
 }
 
@@ -382,6 +396,7 @@ func (b *assemblyAILiveBridge) Connect(ctx context.Context, cfg vsserver.LiveCon
 	}
 	liveCfg := live.LiveConfig{
 		StoredAgentID:     cfg.StoredAgentID,
+		Tools:             kernelToolDefinitions(cfg.Tools),
 		TranscriptionMode: live.TranscriptionMode(cfg.TranscriptionMode),
 		Provider:          ProviderAssemblyAI,
 		ProfileID:         "realtime.assemblyai.voice-agent",
@@ -435,6 +450,7 @@ func (b *assemblyAILiveBridge) UpdateInstructions(ctx context.Context, cfg vsser
 		RefinementPrompt: cfg.RefinementPrompt,
 		Locale:           cfg.Locale,
 		Speaker:          cfg.Speaker,
+		Tools:            kernelToolDefinitions(cfg.Tools),
 	})
 }
 
@@ -591,6 +607,7 @@ func (b *deepgramLiveBridge) Connect(ctx context.Context, cfg vsserver.LiveConfi
 		VocabularyHint:   cfg.VocabularyHint,
 		Locale:           cfg.Locale,
 		Speaker:          cfg.Speaker,
+		Tools:            kernelToolDefinitions(cfg.Tools),
 	}
 	liveCfg.Options = vocabularyOptions(cfg.Keyterms, cfg.VocabularyPrompt)
 	if err := b.inner.Connect(ctx, liveCfg); err != nil {
@@ -618,6 +635,10 @@ func (b *deepgramLiveBridge) UpdateInstructions(ctx context.Context, cfg vsserve
 		Locale:           cfg.Locale,
 		Voice:            cfg.Voice,
 	})
+}
+
+func (b *deepgramLiveBridge) InjectAgentMessage(text, behavior string) error {
+	return b.inner.InjectAgentMessage(text, behavior)
 }
 
 func (b *deepgramLiveBridge) SendToolResponse(frame vsserver.ToolResponseFrame) error {

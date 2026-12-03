@@ -379,11 +379,11 @@ func (s *sentenceSplitter) boundary() int {
 // speakable reports whether the text up to index end is long enough to stand
 // as its own spoken piece.
 func (s *sentenceSplitter) speakable(end int) bool {
-	min := minSegmentRunes
+	threshold := minSegmentRunes
 	if !s.emitted {
-		min = minFirstSegmentRunes
+		threshold = minFirstSegmentRunes
 	}
-	return utf8.RuneCountInString(strings.TrimSpace(string(s.buf[:end+1]))) >= min
+	return utf8.RuneCountInString(strings.TrimSpace(string(s.buf[:end+1]))) >= threshold
 }
 
 var spokenAbbreviations = map[string]struct{}{
