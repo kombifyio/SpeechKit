@@ -30,16 +30,23 @@ func (c *HomeAssistantClient) prepareHomeAudio(ctx context.Context, route homegr
 	fail := func() (string, string, time.Duration, error) {
 		return "", "", 0, errors.New("home_audio_output_unavailable")
 	}
-	if !strings.HasPrefix(ttsEntity, "tts.") || len(speech) == 0 || len(speech) > maxAssistTextBytes || !validHALanguage(language) {
+	if !strings.HasPrefix(ttsEntity, "tts.") || speech == "" || len(speech) > maxAssistTextBytes || !validHALanguage(language) {
 		return fail()
 	}
 	wsURL := *c.baseURL
 	wsURL.Path, wsURL.Scheme = "/api/websocket", "wss"
-	conn, _, err := websocket.Dial(ctx, wsURL.String(), &websocket.DialOptions{HTTPClient: c.client})
+	conn, handshake, err := websocket.Dial(ctx, wsURL.String(), &websocket.DialOptions{HTTPClient: c.client})
 	if err != nil {
 		return fail()
 	}
-	defer conn.CloseNow()
+	// coder/websocket takes ownership of the handshake body: on success it
+	// nils the body and keeps the underlying connection for the socket, so the
+	// caller must not close it. On failure the library has already read the
+	// body and replaced it with a replayable copy.
+	if handshake != nil && handshake.Body != nil {
+		_ = handshake.Body.Close()
+	}
+	defer func() { _ = conn.CloseNow() }()
 	conn.SetReadLimit(2 << 20)
 	var auth struct {
 		Type string `json:"type"`
@@ -83,7 +90,7 @@ func (c *HomeAssistantClient) prepareHomeAudio(ctx context.Context, route homegr
 	if player == "" || !localTTS {
 		return fail()
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, resolveLocal(c.baseURL, "/api/states/"+player), nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, resolveLocal(c.baseURL, "/api/states/"+player), http.NoBody)
 	if err != nil {
 		return fail()
 	}
@@ -93,7 +100,7 @@ func (c *HomeAssistantClient) prepareHomeAudio(ctx context.Context, route homegr
 		return fail()
 	}
 	raw, readErr := readHAResponseBody(response.Body)
-	response.Body.Close()
+	_ = response.Body.Close()
 	var state struct {
 		State      string `json:"state"`
 		Attributes struct {
@@ -160,11 +167,11 @@ func (c *HomeAssistantClient) prepareHomeAudio(ctx context.Context, route homegr
 		return fail()
 	}
 	for name, values := range signedQuery {
-		if name != "authSig" || len(values) != 1 || len(values[0]) == 0 || len(values[0]) > 4096 {
+		if name != "authSig" || len(values) != 1 || values[0] == "" || len(values[0]) > 4096 {
 			return fail()
 		}
 	}
-	req, err = http.NewRequestWithContext(ctx, http.MethodGet, mediaURL.String(), nil)
+	req, err = http.NewRequestWithContext(ctx, http.MethodGet, mediaURL.String(), http.NoBody)
 	if err != nil {
 		return fail()
 	}
@@ -173,7 +180,7 @@ func (c *HomeAssistantClient) prepareHomeAudio(ctx context.Context, route homegr
 	if err != nil {
 		return fail()
 	}
-	defer response.Body.Close()
+	defer func() { _ = response.Body.Close() }()
 	audio, err := io.ReadAll(io.LimitReader(response.Body, maxTTSAudioBytes+1))
 	if err != nil || response.StatusCode != http.StatusOK || len(audio) > maxTTSAudioBytes {
 		return fail()
@@ -224,7 +231,7 @@ func (c *HomeAssistantClient) playHomeAudio(ctx context.Context, player, mediaUR
 	if err != nil {
 		return errors.New("home_audio_dispatch_indeterminate")
 	}
-	defer response.Body.Close()
+	defer func() { _ = response.Body.Close() }()
 	_, readErr := readHAResponseBody(response.Body)
 	if readErr != nil || response.StatusCode < 200 || response.StatusCode >= 300 {
 		return errors.New("home_audio_dispatch_indeterminate")

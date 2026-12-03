@@ -297,6 +297,9 @@ func (p *devicePairing) poll(w http.ResponseWriter, r *http.Request, id string) 
 	case pairing.RequestDenied:
 		writePairingJSON(w, http.StatusOK, map[string]any{"status": "denied"})
 		return
+	case pairing.RequestApproved:
+		// An approved request is redeemed below: the poll that sees the
+		// approval collects the code and issues the device.
 	}
 	taken, err := p.requests.Take(id, secret, now)
 	if err != nil {

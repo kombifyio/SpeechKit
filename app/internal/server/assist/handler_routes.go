@@ -82,7 +82,7 @@ func (h *Handler) handleMultipart(w http.ResponseWriter, r *http.Request) {
 	r.Body = http.MaxBytesReader(w, r.Body, h.maxBytes)
 	defer func() { _ = r.Body.Close() }()
 
-	if err := r.ParseMultipartForm(32 << 10); err != nil {
+	if err := r.ParseMultipartForm(32 << 10); err != nil { // #nosec G120 -- the body is bounded by the http.MaxBytesReader above.
 		if errors.As(err, new(*http.MaxBytesError)) {
 			httpx.WriteError(w, http.StatusRequestEntityTooLarge, "payload_too_large",
 				fmt.Sprintf("request body exceeds maximum %d bytes", h.maxBytes))

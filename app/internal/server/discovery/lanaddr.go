@@ -1,6 +1,7 @@
 package discovery
 
 import (
+	"context"
 	"errors"
 	"net"
 	"net/url"
@@ -29,8 +30,8 @@ var ErrNoLANAddress = errors.New("discovery: no LAN IPv4 address found")
 // address, which sends no packet; host name resolution is not used (it yields
 // 127.0.1.1 on common Linux installs). Without a usable default route the
 // first up, multicast-capable interface with a private IPv4 address is used.
-func PrimaryLANIPv4() (net.IP, *net.Interface, error) {
-	if conn, err := net.Dial("udp4", "192.0.2.1:9"); err == nil {
+func PrimaryLANIPv4(ctx context.Context) (net.IP, *net.Interface, error) {
+	if conn, err := (&net.Dialer{}).DialContext(ctx, "udp4", "192.0.2.1:9"); err == nil {
 		local, _ := conn.LocalAddr().(*net.UDPAddr)
 		_ = conn.Close()
 		if local != nil {
@@ -107,7 +108,7 @@ type LANAddress struct {
 // process sharing the state directory wrote; the process's own primary LAN
 // address, but only outside a container, where a bridge address would be
 // mistaken for a LAN one. ok is false when none is known.
-func ResolveLANAddress(cfg *config.Config) (LANAddress, bool) {
+func ResolveLANAddress(ctx context.Context, cfg *config.Config) (LANAddress, bool) {
 	if cfg == nil {
 		return LANAddress{}, false
 	}
@@ -130,7 +131,7 @@ func ResolveLANAddress(cfg *config.Config) (LANAddress, bool) {
 	if inContainer() {
 		return LANAddress{}, false
 	}
-	ip, _, err := PrimaryLANIPv4()
+	ip, _, err := PrimaryLANIPv4(ctx)
 	if err != nil {
 		return LANAddress{}, false
 	}

@@ -35,16 +35,35 @@ const noiseFloorRMS = 0.003
 // the session's terminal state, so Stop reports none of its own. A no-op while
 // nothing is recording or a stop is in progress.
 func (c *RecordingController) Stop(opts speechkit.RecordingStopOptions) error {
+	_, err := c.stopInternal(opts, false, 0, 0)
+	return err
+}
+
+// StopIfWatcher ends the active session only if sessionID and watcherGen still
+// match the current session and watcher generation under c.mu. A superseded
+// watcher (replaced by ReattachHold, Stop, Cancel, or a new Start) is a no-op
+// and returns (false, nil).
+func (c *RecordingController) StopIfWatcher(sessionID, watcherGen uint64, opts speechkit.RecordingStopOptions) (bool, error) {
+	return c.stopInternal(opts, true, sessionID, watcherGen)
+}
+
+func (c *RecordingController) stopInternal(opts speechkit.RecordingStopOptions, guarded bool, wantSession, wantGen uint64) (bool, error) {
 	if c == nil {
-		return nil
+		return false, nil
 	}
 
 	c.mu.Lock()
 	if !c.recording || c.stopping {
 		c.mu.Unlock()
-		return nil
+		return false, nil
+	}
+	if guarded && (c.sessionID != wantSession || c.watcherGen != wantGen) {
+		c.mu.Unlock()
+		return false, nil
 	}
 	c.stopping = true
+	c.wakeDropLatched = false
+	c.watcherGen++
 	sessionID := c.sessionID
 	// Tear down any active idle watcher so it does not fire a stale
 	// callback against the next session. Closing the channel signals
@@ -70,7 +89,7 @@ func (c *RecordingController) Stop(opts speechkit.RecordingStopOptions) error {
 	if c.sessionID != sessionID {
 		c.mu.Unlock()
 		c.pcmMu.Unlock()
-		return nil
+		return true, nil
 	}
 	c.recording = false
 	current := c.current
@@ -106,12 +125,12 @@ func (c *RecordingController) Stop(opts speechkit.RecordingStopOptions) error {
 			nativeStream.recordingUnusable.Store(true)
 			if finals := c.finishNativeDictationStream(nativeStream, nil); finals > 0 {
 				c.onLog(fmt.Sprintf("Provider-stream dictation finalized with %d committed segment(s)", finals), "info")
-				return nil
+				return true, nil
 			}
 		}
 		c.onLog(fmt.Sprintf("Captured audio discarded: %.1fs audio exceeds the %.1fs wall-clock recording window; stale microphone buffer suspected", dur, wallDuration.Seconds()), "warn")
 		c.onState("idle", "")
-		return nil
+		return true, nil
 	}
 
 	// streamHeardSpeech marks a capture whose stream recognized speech that
@@ -125,14 +144,14 @@ func (c *RecordingController) Stop(opts speechkit.RecordingStopOptions) error {
 				streamHeardSpeech = true
 			case finals > 0:
 				c.onLog(fmt.Sprintf("Provider-stream dictation finalized with %d committed segment(s)", finals), "info")
-				return nil
+				return true, nil
 			}
 		}
 		if !streamHeardSpeech {
 			c.onLog("Too short, skipped", "error")
 			c.onState("idle", "")
 			c.collector = nil
-			return nil
+			return true, nil
 		}
 		c.onLog("Transcribing the complete recording", "info")
 		nativeStream = nil
@@ -150,7 +169,7 @@ func (c *RecordingController) Stop(opts speechkit.RecordingStopOptions) error {
 	if nativeStream == nil && !streamHeardSpeech && dur < shortNoSpeechGateSecs && speechkitaudio.PCMLevel(pcm) < noiseFloorRMS {
 		c.onLog(fmt.Sprintf("No audio above noise floor in %.1fs capture, skipped", dur), "info")
 		c.onState("idle", "")
-		return nil
+		return true, nil
 	}
 
 	segments := FallbackDictationSegments(pcm)
@@ -199,7 +218,7 @@ func (c *RecordingController) Stop(opts speechkit.RecordingStopOptions) error {
 		case finals > 0 && (nativeStream.failed.Load() || nativeStream.cutShort.Load()):
 			tail, offsetMs := c.uncommittedStreamAudio(nativeStream, pcm, finals)
 			if tail == nil {
-				return nil
+				return true, nil
 			}
 			pcm, dur = tail, speechkit.PCMDurationSecs(tail)
 			tailOffsetMs, tailSessionID = offsetMs, nativeStream.sessionID
@@ -210,7 +229,7 @@ func (c *RecordingController) Stop(opts speechkit.RecordingStopOptions) error {
 			// mic is open and applies it after Stop). A "processing" here
 			// would replace that state with one nothing ever ends.
 			c.onLog(fmt.Sprintf("Provider-stream dictation finalized with %d committed segment(s)", finals), "info")
-			return nil
+			return true, nil
 		default:
 			c.onLog("Provider-stream dictation produced no final transcript; falling back to full capture", "warn")
 		}
@@ -223,20 +242,20 @@ func (c *RecordingController) Stop(opts speechkit.RecordingStopOptions) error {
 		if err != nil {
 			c.onLog(fmt.Sprintf("Queue error: %v", err), "error")
 			c.onState("idle", "")
-			return err
+			return true, err
 		}
 		if submitted == 0 {
 			if streamedCount > 0 {
 				c.onLog("No remaining dictation tail after streamed segments", "info")
 				c.onState("processing", "")
-				return nil
+				return true, nil
 			}
 			c.onLog("No speech segments detected, skipped", "error")
 			c.onState("idle", "")
-			return nil
+			return true, nil
 		}
 		c.onState("processing", "")
-		return nil
+		return true, nil
 	}
 
 	// Default (fragmentSegments=false): transcribe the FULL captured audio as a
@@ -250,7 +269,7 @@ func (c *RecordingController) Stop(opts speechkit.RecordingStopOptions) error {
 		if len(segments) == 0 {
 			c.onLog("No speech segments detected, skipped", "error")
 			c.onState("idle", "")
-			return nil
+			return true, nil
 		}
 		jobSegments = make([]speechkit.Submission, 0, len(segments))
 		for _, segment := range segments {
@@ -299,7 +318,7 @@ func (c *RecordingController) Stop(opts speechkit.RecordingStopOptions) error {
 	}); err != nil {
 		c.onLog(fmt.Sprintf("Queue error: %v", err), "error")
 		c.onState("idle", "")
-		return err
+		return true, err
 	}
 
 	// Capture has physically stopped and the job is queued. Without this the
@@ -307,7 +326,7 @@ func (c *RecordingController) Stop(opts speechkit.RecordingStopOptions) error {
 	// can lag by seconds when earlier jobs are still in flight.
 	c.onState("processing", "")
 
-	return nil
+	return true, nil
 }
 
 // Cancel stops the active recorder and discards the captured audio. Hosts use
@@ -328,6 +347,8 @@ func (c *RecordingController) Cancel(opts speechkit.RecordingCancelOptions) erro
 		return fmt.Errorf("speechkit: recording is already stopping")
 	}
 	c.stopping = true
+	c.wakeDropLatched = false
+	c.watcherGen++
 	sessionID := c.sessionID
 	if c.idleWatcherCh != nil {
 		close(c.idleWatcherCh)

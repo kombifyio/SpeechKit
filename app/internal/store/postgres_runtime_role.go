@@ -113,7 +113,7 @@ func grantPostgresRuntimeRole(ctx context.Context, db *sql.DB, role string) erro
 		return err
 	}
 	if hostedOperations {
-		if _, err := tx.ExecContext(ctx, `REVOKE INSERT, UPDATE, DELETE ON TABLE `+s+`.schema_migration_operations FROM `+r); err != nil {
+		if _, err := tx.ExecContext(ctx, `REVOKE INSERT, UPDATE, DELETE ON TABLE `+s+`.schema_migration_operations FROM `+r); err != nil { // #nosec G202 -- the schema and role are quoted identifiers read from the database itself; the role matches a strict pattern.
 			return err
 		}
 	}
@@ -123,7 +123,7 @@ func grantPostgresRuntimeRole(ctx context.Context, db *sql.DB, role string) erro
 			return err
 		}
 		if present {
-			if _, err := tx.ExecContext(ctx, `REVOKE DELETE ON TABLE `+s+`.`+quote(table)+` FROM `+r); err != nil {
+			if _, err := tx.ExecContext(ctx, `REVOKE DELETE ON TABLE `+s+`.`+quote(table)+` FROM `+r); err != nil { // #nosec G202 -- the schema, role and table are quoted identifiers read from the database itself.
 				return err
 			}
 		}
@@ -133,7 +133,7 @@ func grantPostgresRuntimeRole(ctx context.Context, db *sql.DB, role string) erro
 		return err
 	}
 	if voiceTurnMarker {
-		if _, err := tx.ExecContext(ctx, `REVOKE UPDATE, DELETE ON TABLE `+s+`.voice_turn_feature_used FROM `+r); err != nil {
+		if _, err := tx.ExecContext(ctx, `REVOKE UPDATE, DELETE ON TABLE `+s+`.voice_turn_feature_used FROM `+r); err != nil { // #nosec G202 -- the schema and role are quoted identifiers read from the database itself.
 			return err
 		}
 	}
@@ -142,7 +142,7 @@ func grantPostgresRuntimeRole(ctx context.Context, db *sql.DB, role string) erro
 		return err
 	}
 	if voiceTurnIdentity {
-		if _, err := tx.ExecContext(ctx, `REVOKE INSERT, UPDATE, DELETE ON TABLE `+s+`.voice_turn_database_identity FROM `+r); err != nil {
+		if _, err := tx.ExecContext(ctx, `REVOKE INSERT, UPDATE, DELETE ON TABLE `+s+`.voice_turn_database_identity FROM `+r); err != nil { // #nosec G202 -- the schema and role are quoted identifiers read from the database itself.
 			return err
 		}
 	}

@@ -41,7 +41,7 @@ func (s *sqlStore) unhandledVoiceTurnSubjects(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback()
+	defer func() { _ = tx.Rollback() }()
 	var exists bool
 	if err := tx.QueryRowContext(ctx, `SELECT to_regclass('voice_turn_feature_used') IS NOT NULL`).Scan(&exists); err != nil {
 		return err
@@ -67,7 +67,7 @@ func (s *sqlStore) voiceTurnTx(ctx context.Context, user, org string, requireAdm
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback()
+	defer func() { _ = tx.Rollback() }()
 	if s.dialect == dialectPostgres {
 		if requireAdmission {
 			err = s.verifyVoiceTurnAdmission(ctx, tx, false)
@@ -81,7 +81,7 @@ func (s *sqlStore) voiceTurnTx(ctx context.Context, user, org string, requireAdm
 			return err
 		}
 	}
-	if err = work(tx); err != nil {
+	if err := work(tx); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -175,7 +175,7 @@ func (s *sqlStore) ListVoiceTurns(ctx context.Context, user, org, sessionID stri
 		if err != nil {
 			return err
 		}
-		defer rows.Close()
+		defer func() { _ = rows.Close() }()
 		for rows.Next() {
 			if len(result) == 256 {
 				return errors.New("voice turn receipt: session limit exceeded")

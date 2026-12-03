@@ -107,7 +107,7 @@ func (p *RegisteredAgentProvider) Connect(ctx context.Context, cfg LiveConfigFra
 	} else {
 		deps.Agent = &companionTurnAgent{inner: agent, fallback: fallback}
 	}
-	if warm := gatewayPolicyWarmer(cfg.AgentEndpoint, client); warm != nil {
+	if warm := gatewayPolicyWarmer(ctx, cfg.AgentEndpoint, client); warm != nil {
 		// The Gateway reads the agent plugin policy before every turn; asking for that read when the session opens and
 		// when the user starts speaking has it under way (and the agent host awake) by the time the turn arrives.
 		deps.OnSpeechStart = warm
@@ -142,7 +142,7 @@ func agentHTTPClient() *http.Client {
 // (AI-VOICE-SPEECHKIT-TARGET.md "Speculative live dialogue"). Sent through agentClient (the session's agent client), it
 // also leaves that client's TLS connection to the Gateway open for the turn, which a cold session otherwise pays on its
 // first answer.
-func gatewayPolicyWarmer(agentEndpoint string, agentClient *http.Client) func() {
+func gatewayPolicyWarmer(ctx context.Context, agentEndpoint string, agentClient *http.Client) func() {
 	if strings.EqualFold(strings.TrimSpace(os.Getenv("SPEECHKIT_GATEWAY_WARM")), "off") {
 		return nil
 	}
@@ -168,7 +168,9 @@ func gatewayPolicyWarmer(agentEndpoint string, agentClient *http.Client) func() 
 		}
 		last = time.Now()
 		mu.Unlock()
-		request, err := http.NewRequest(http.MethodGet, target, http.NoBody)
+		// The warm-up is best effort and must not be tied to the session's
+		// cancellation, so it runs on a context detached from it.
+		request, err := http.NewRequestWithContext(context.WithoutCancel(ctx), http.MethodGet, target, http.NoBody)
 		if err != nil {
 			return
 		}

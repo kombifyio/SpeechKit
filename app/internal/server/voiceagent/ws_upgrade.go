@@ -77,7 +77,7 @@ func (h *Handler) upgradeWS(w http.ResponseWriter, r *http.Request, sessionID st
 	if err != nil {
 		// Attach won admission, but Accept failed before an Adapter or provider
 		// could run. This handler alone can prove a trusted zero settlement.
-		h.reportUnstartedSession(session) //nolint:contextcheck // Settlement must outlive the failed HTTP upgrade; the reporter uses a bounded service context.
+		h.reportUnstartedSession(context.WithoutCancel(r.Context()), session)
 		h.manager.Remove(sessionID)
 		slog.Warn("voiceagent: WS upgrade failed", "session_id", sessionID, "err", err) // #nosec G706 -- slog writes request/session values as structured attributes, not interpolated log text.
 		return
@@ -87,7 +87,7 @@ func (h *Handler) upgradeWS(w http.ResponseWriter, r *http.Request, sessionID st
 	defer stop()
 	if err := h.manager.SetConversationStop(sessionID, stop); err != nil {
 		_ = conn.CloseNow()
-		h.reportUnstartedSession(session)
+		h.reportUnstartedSession(context.WithoutCancel(ctx), session)
 		h.manager.Remove(sessionID)
 		return
 	}
@@ -108,14 +108,13 @@ func (h *Handler) upgradeWS(w http.ResponseWriter, r *http.Request, sessionID st
 		OnStart: func() error {
 			return h.manager.StartConversation(sessionID)
 		},
-		//nolint:contextcheck // OnUsage has no context parameter and runs after the request context is done
 		OnUsage: func(usage VoiceUsage) {
 			credential := session.DelegatedCredential
 			if session.AgentAuthority != nil {
 				// A renewed delegation replaces the mint credential for every later report.
 				credential = session.AgentAuthority.Current().Credential
 			}
-			h.reportVoiceUsage(credential, usage)
+			h.reportVoiceUsage(context.WithoutCancel(ctx), credential, usage)
 		},
 		SetVoiceBudgetRenewer: func(renew func(wssession.VoiceBudget) error) {
 			h.manager.SetVoiceBudgetRenewer(sessionID, renew)

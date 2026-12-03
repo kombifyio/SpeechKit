@@ -243,7 +243,7 @@ func classifyVoiceIntent(transcript, wakeCore string) voiceIntent {
 	// A mode command wins over an address in front of it, and its patterns
 	// run on text without commas.
 	modeText := norm
-	if loc := leadingAddress.FindStringIndex(modeText); loc != nil && loc[1] < len(modeText) {
+	if loc := leadingAddress.FindStringIndex(modeText); len(loc) > 1 && loc[1] < len(modeText) {
 		modeText = strings.TrimSpace(modeText[loc[1]:])
 	}
 	modeText = strings.TrimSpace(strings.ReplaceAll(modeText, " ,", ""))
@@ -384,6 +384,9 @@ func (a *Adapter) routeByTranscript(ctx context.Context, transcript string) {
 	turnText := front.addTranscript(transcript)
 	intent := classifyVoiceIntent(turnText, front.wakeCore)
 	switch intent.kind {
+	case intentNone:
+		// No spoken intent was classified, so the front door keeps the mode
+		// it already had.
 	case intentConversation:
 		a.sendFrontMode(ctx, front, frontModeConversation, "spoken_command")
 	case intentOneShot:

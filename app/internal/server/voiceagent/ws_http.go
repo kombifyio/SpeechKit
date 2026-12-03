@@ -291,6 +291,9 @@ func (h *Handler) createSession(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteError(w, http.StatusForbidden, "voice_mode_binding_invalid", "The voice session's model mode binding is not valid.")
 		return
 	}
+	// The settlement outlives the request that created the session, so it
+	// runs on a context detached from that cancellation.
+	settlement := context.WithoutCancel(r.Context())
 	session, ticket, err := h.manager.CreateWithVoiceBudget(Identity{
 		UserID: id.UserID,
 		OrgID:  id.OrgID,
@@ -298,7 +301,9 @@ func (h *Handler) createSession(w http.ResponseWriter, r *http.Request) {
 		Role:   id.Role,
 		// Only a verified v3 edge envelope sets it; admission counts per device.
 		DeviceID: id.DeviceID,
-	}, input.AISessionID, budget, h.reportUnstartedSession)
+	}, input.AISessionID, budget, func(s *wssession.ManagedSession) {
+		h.reportUnstartedSession(settlement, s)
+	})
 	if err == nil {
 		session.AnonymousGuide, session.AnonymousLocale = h.anonymous, input.Locale
 		if h.anonymous {
@@ -448,9 +453,11 @@ func (h *Handler) renewSession(w http.ResponseWriter, r *http.Request, sessionID
 		return
 	}
 	binding := middleware.VoiceAgentBindingFromContext(r.Context())
+	// The settlement outlives the request that refuses the renewal, so it
+	// runs on a context detached from that cancellation.
+	settlement := context.WithoutCancel(r.Context())
 	refuse := func() {
-		//nolint:contextcheck // Settlement must outlive the request; the reporter uses a bounded service context.
-		h.reportVoiceUsage("", VoiceUsage{SessionID: "renewal-" + budget.ReservationID, ReservationID: budget.ReservationID,
+		h.reportVoiceUsage(settlement, "", VoiceUsage{SessionID: "renewal-" + budget.ReservationID, ReservationID: budget.ReservationID,
 			ReceiptToken: budget.ReceiptToken,
 			OwnerUserID:  id.UserID, OwnerOrgID: id.OrgID})
 		httpx.WriteError(w, http.StatusConflict, "voice_budget_not_renewable", "This voice session cannot be extended; start a new session.")
@@ -516,8 +523,7 @@ func (h *Handler) renewSession(w http.ResponseWriter, r *http.Request, sessionID
 		return
 	}
 	if !errors.Is(err, wssession.ErrVoiceBudgetUnavailable) {
-		//nolint:contextcheck // Settlement must outlive the request; the reporter uses a bounded service context.
-		h.reportVoiceUsage("", VoiceUsage{SessionID: "renewal-" + budget.ReservationID, ReservationID: budget.ReservationID,
+		h.reportVoiceUsage(settlement, "", VoiceUsage{SessionID: "renewal-" + budget.ReservationID, ReservationID: budget.ReservationID,
 			ReceiptToken: budget.ReceiptToken,
 			OwnerUserID:  id.UserID, OwnerOrgID: id.OrgID})
 	}

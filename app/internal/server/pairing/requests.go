@@ -103,7 +103,7 @@ func NormalizeDevice(name, kind, hardwareID string) (string, string, string, err
 
 func tokenChars(s, extra string) bool {
 	for _, r := range s {
-		if r > unicode.MaxASCII || !(unicode.IsLetter(r) || unicode.IsDigit(r) || strings.ContainsRune(extra, r)) {
+		if r > unicode.MaxASCII || (!unicode.IsLetter(r) && !unicode.IsDigit(r) && !strings.ContainsRune(extra, r)) {
 			return false
 		}
 	}

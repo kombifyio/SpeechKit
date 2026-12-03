@@ -119,7 +119,7 @@ func emitJSON(dst io.Writer, profiles []speechkit.ProviderProfile) error {
 }
 
 func checkJSONOutput(path string, profiles []speechkit.ProviderProfile) error {
-	want, err := os.ReadFile(path)
+	want, err := os.ReadFile(path) // #nosec G304 -- operator-supplied path of a local catalog CLI.
 	if err != nil {
 		return fmt.Errorf("read --check-output %s: %w", path, err)
 	}

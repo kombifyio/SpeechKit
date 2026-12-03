@@ -231,6 +231,20 @@ func (m *Manager) Complete(ctx context.Context, da *DeviceAuthorization) error {
 	return nil
 }
 
+// flowContext returns the context the approval flow runs on, bounded by the
+// device authorization's expiry. The server lifetime wins when it is set.
+// Otherwise the flow keeps the request's values but not its cancellation: the
+// approval outlives the request that began it.
+func (m *Manager) flowContext(ctx context.Context, deadline time.Time) (context.Context, context.CancelFunc) {
+	m.mu.Lock()
+	lifetime := m.lifetime
+	m.mu.Unlock()
+	if lifetime != nil {
+		return context.WithDeadline(lifetime, deadline)
+	}
+	return context.WithDeadline(context.WithoutCancel(ctx), deadline)
+}
+
 // StartInBackground begins a link with the request context and waits for
 // approval in a goroutine bound to the server lifetime that Run received. It
 // returns the codes to show.
@@ -239,13 +253,7 @@ func (m *Manager) StartInBackground(ctx context.Context) (*DeviceAuthorization, 
 	if err != nil {
 		return nil, err
 	}
-	m.mu.Lock()
-	lifetime := m.lifetime
-	m.mu.Unlock()
-	if lifetime == nil {
-		lifetime = context.Background()
-	}
-	flowCtx, cancel := context.WithDeadline(lifetime, da.ExpiresAt.Add(time.Minute))
+	flowCtx, cancel := m.flowContext(ctx, da.ExpiresAt.Add(time.Minute))
 	m.mu.Lock()
 	if m.cancelFlow != nil {
 		m.cancelFlow()

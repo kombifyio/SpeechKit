@@ -52,11 +52,11 @@ type UsageReporter interface {
 	Report(context.Context, string, VoiceUsage) error
 }
 
-func (h *Handler) reportUnstartedSession(session *ManagedSession) {
+func (h *Handler) reportUnstartedSession(ctx context.Context, session *ManagedSession) {
 	if session.AnonymousGuide || session.VoiceBudget.ReservationID == "" {
 		return
 	}
-	h.reportVoiceUsage("", VoiceUsage{
+	h.reportVoiceUsage(ctx, "", VoiceUsage{
 		SessionID: session.ID, AISessionID: session.AISessionID, ReservationID: session.VoiceBudget.ReservationID,
 		ReceiptToken: session.VoiceBudget.ReceiptToken,
 		OwnerUserID:  session.Owner.UserID, OwnerOrgID: session.Owner.OrgID,
@@ -115,7 +115,7 @@ func (s *usageSettlement) pause(delay time.Duration) {
 	}
 }
 
-func (h *Handler) reportVoiceUsage(credential string, usage VoiceUsage) {
+func (h *Handler) reportVoiceUsage(ctx context.Context, credential string, usage VoiceUsage) {
 	if h.usage == nil {
 		return
 	}
@@ -125,7 +125,7 @@ func (h *Handler) reportVoiceUsage(credential string, usage VoiceUsage) {
 	}
 	// Teardown may outlive the request/credential. The existing hosted service
 	// reporter signs a fresh, bounded owner-specific accounting request.
-	err := h.sendVoiceUsage(credential, usage)
+	err := h.sendVoiceUsage(ctx, credential, usage)
 	if err == nil || s == nil || !usageRetryable(err) {
 		if err != nil {
 			slog.Error("voiceagent: usage report failed", "session_id", usage.SessionID, "reservation_id", usage.ReservationID, "code", "usage_report_failed") // #nosec G706 -- IDs are structured attributes; upstream details may contain credentials.
@@ -140,7 +140,7 @@ func (h *Handler) reportVoiceUsage(credential string, usage VoiceUsage) {
 		defer s.end()
 		for i, delay := range usageRetryDelays {
 			s.pause(delay)
-			err := h.sendVoiceUsage(credential, usage)
+			err := h.sendVoiceUsage(ctx, credential, usage)
 			if err == nil {
 				slog.Info("voiceagent: usage report settled after retry", "session_id", usage.SessionID, "reservation_id", usage.ReservationID, "attempt", i+2) // #nosec G706 -- IDs are structured attributes.
 				return
@@ -153,10 +153,13 @@ func (h *Handler) reportVoiceUsage(credential string, usage VoiceUsage) {
 	}()
 }
 
-func (h *Handler) sendVoiceUsage(credential string, usage VoiceUsage) error {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+func (h *Handler) sendVoiceUsage(ctx context.Context, credential string, usage VoiceUsage) error {
+	// The receipt outlives the request that started the session, so the
+	// caller hands in a context detached from that cancellation; this bound
+	// keeps one attempt short.
+	sendCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	return h.usage.Report(ctx, credential, usage)
+	return h.usage.Report(sendCtx, credential, usage)
 }
 
 // Shutdown settles every Voice reservation this process holds before it

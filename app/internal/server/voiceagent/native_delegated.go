@@ -166,9 +166,13 @@ func (p *registeredNativeProvider) delegateTurns(message *LiveMessage) bool {
 	for _, call := range message.ToolCalls {
 		switch {
 		case call.Name == nativeCompanionTool || call.Name == nativeDelegateTool || call.Name == openailive.ClientDelegationTool:
-			go p.answerDelegation(call)
+			// The turn runs on the provider's signed session lifetime (p.ctx),
+			// not on the context of the read that observed the vendor's tool
+			// call: the call outlives that read. p.ctx is written once, when
+			// Connect admits the session, before any read can reach it.
+			go p.answerDelegation(p.ctx, call)
 		case call.Name == nativeBackgroundTool && p.provider != "gemini":
-			go p.startBackgroundTask(call)
+			go p.startBackgroundTask(p.ctx, call)
 		case (call.Name == nativeWikiSearchTool || call.Name == nativeWikiReadTool) && p.binding.wikiToolsAvailable():
 			go p.answerWiki(call)
 		default:
@@ -233,9 +237,9 @@ func (p *registeredNativeProvider) cancelAllDelegations() {
 // answerDelegation runs the registered agent strictly on the host-observed
 // caller utterance (never on model-invented arguments without caller speech)
 // and returns its answer, or a safe failure code, to the vendor.
-func (p *registeredNativeProvider) answerDelegation(call ToolCall) {
+func (p *registeredNativeProvider) answerDelegation(ctx context.Context, call ToolCall) {
 	p.mu.Lock()
-	callback, turns, ctx, closed, locale := p.callback, p.turns, p.ctx, p.closed, p.binding.Locale
+	callback, turns, closed, locale := p.callback, p.turns, p.closed, p.binding.Locale
 	p.mu.Unlock()
 	responder, ok := p.LiveProviderAdapter.(LiveToolResponder)
 	if closed || callback == nil || turns == nil || ctx == nil || !ok {
@@ -449,9 +453,9 @@ func (p *registeredNativeProvider) cancelBackgroundTasks(final bool) {
 // startBackgroundTask runs Companion work off the vendor's tool call. Like ask_companion it runs strictly on the
 // host-observed caller utterance (never on model-authored arguments without caller speech). The vendor gets the
 // "running" acknowledgement at once and keeps talking; the answer is spoken later by deliverBackground.
-func (p *registeredNativeProvider) startBackgroundTask(call ToolCall) {
+func (p *registeredNativeProvider) startBackgroundTask(ctx context.Context, call ToolCall) {
 	p.mu.Lock()
-	callback, turns, ctx, closed, locale := p.callback, p.turns, p.ctx, p.closed, p.binding.Locale
+	callback, turns, closed, locale := p.callback, p.turns, p.closed, p.binding.Locale
 	p.mu.Unlock()
 	responder, ok := p.LiveProviderAdapter.(LiveToolResponder)
 	if closed || callback == nil || turns == nil || ctx == nil || !ok {
@@ -531,14 +535,14 @@ func (p *registeredNativeProvider) answerWiki(call ToolCall) {
 
 // wikiRequestBody validates the model's arguments and builds the endpoint's JSON request.
 func wikiRequestBody(cfg LiveConfigFrame, call ToolCall) ([]byte, bool) {
-	text := func(key string, max int) (string, bool) {
+	text := func(key string, limit int) (string, bool) {
 		value, present := call.Args[key]
 		if !present || value == nil {
 			return "", true
 		}
 		str, ok := value.(string)
 		str = strings.TrimSpace(str)
-		return str, ok && len(str) <= max
+		return str, ok && len(str) <= limit
 	}
 	body := map[string]any{"op": call.Name}
 	project, ok := text("project", 128)
@@ -685,7 +689,7 @@ func modeTurnFrom(ctx context.Context) *modeTurnState {
 // newPlatformThinkAgent builds the reasoner of a Deepgram or AssemblyAI session in platform think mode: the owner's
 // default model mode through the Gateway thinks, and offers the Companion hand-over and the wiki reads as server
 // tools it executes in-process. The hand-over runs the registered agent on the turn's host-observed utterance.
-func (p *registeredNativeProvider) newPlatformThinkAgent(cfg LiveConfigFrame, secret string) (*modeChatAgent, *a2a.Agent, error) {
+func (p *registeredNativeProvider) newPlatformThinkAgent(ctx context.Context, cfg LiveConfigFrame, secret string) (*modeChatAgent, *a2a.Agent, error) {
 	client := agentHTTPClient()
 	companion, err := a2a.New(a2a.Config{Endpoint: cfg.AgentEndpoint, TargetAgentID: cfg.AgentTargetID, SessionID: firstNonBlank(cfg.AISessionID, cfg.VoiceSessionID),
 		HTTPClient: client, Headers: registeredAgentHeaders(cfg, secret), Conversation: cfg.Conversation})
@@ -701,7 +705,7 @@ func (p *registeredNativeProvider) newPlatformThinkAgent(cfg LiveConfigFrame, se
 		case nativeWikiSearchTool, nativeWikiReadTool:
 			return p.runWikiTool(ctx, cfg, call), true
 		case nativeCompanionTool:
-			return runCompanionHandover(ctx, companion, cfg.Locale, call), true
+			return runCompanionHandover(ctx, companion, cfg.Locale), true
 		default:
 			return nil, false
 		}
@@ -710,13 +714,13 @@ func (p *registeredNativeProvider) newPlatformThinkAgent(cfg LiveConfigFrame, se
 	if err != nil {
 		return nil, nil, err
 	}
-	p.warm = gatewayPolicyWarmer(cfg.AgentEndpoint, client)
+	p.warm = gatewayPolicyWarmer(ctx, cfg.AgentEndpoint, client)
 	return agent, companion, nil
 }
 
 // runCompanionHandover asks the registered agent once per turn, and only on the turn's host-observed utterance:
 // never on the model-authored arguments.
-func runCompanionHandover(ctx context.Context, companion a2a.TurnStreamer, locale string, call ToolCall) map[string]any {
+func runCompanionHandover(ctx context.Context, companion a2a.TurnStreamer, locale string) map[string]any {
 	state := modeTurnFrom(ctx)
 	if state == nil || strings.TrimSpace(state.utterance) == "" {
 		return map[string]any{"error": "caller_speech_not_captured"}

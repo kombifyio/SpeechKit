@@ -400,13 +400,13 @@ func buildLiveKitIssuer(cfg *config.Config, app *App) *vsserver.LiveKitTokenIssu
 	}
 	apiKey := strings.TrimSpace(config.ResolveSecret(lk.APIKeyEnv))
 	apiSecret := strings.TrimSpace(config.ResolveSecret(lk.APISecretEnv))
-	url := strings.TrimRight(strings.TrimSpace(lk.URL), "/")
-	if url == "" || apiKey == "" || apiSecret == "" {
+	baseURL := strings.TrimRight(strings.TrimSpace(lk.URL), "/")
+	if baseURL == "" || apiKey == "" || apiSecret == "" {
 		if app != nil && app.Health != nil {
 			app.Health.SetReady("livekit.token_mint", StatusDegraded, "enabled but URL/API key/API secret is missing")
 		}
 		return &vsserver.LiveKitTokenIssuer{
-			URL:        url,
+			URL:        baseURL,
 			APIKey:     apiKey,
 			APISecret:  apiSecret,
 			TokenTTL:   time.Duration(lk.TokenTTLSec) * time.Second,
@@ -414,10 +414,10 @@ func buildLiveKitIssuer(cfg *config.Config, app *App) *vsserver.LiveKitTokenIssu
 		}
 	}
 	if app != nil && app.Health != nil {
-		app.Health.SetReady("livekit.token_mint", StatusOK, url)
+		app.Health.SetReady("livekit.token_mint", StatusOK, baseURL)
 	}
 	return &vsserver.LiveKitTokenIssuer{
-		URL:        url,
+		URL:        baseURL,
 		APIKey:     apiKey,
 		APISecret:  apiSecret,
 		TokenTTL:   time.Duration(lk.TokenTTLSec) * time.Second,

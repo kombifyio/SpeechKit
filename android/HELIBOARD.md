@@ -133,6 +133,7 @@ request, or move the change to the host side.
 
 <!-- reviewed-upstream-files:start -->
 - `app/build.gradle.kts`: library build, plugin versions from the consuming build
+- `app/proguard-rules.pro`: library build, drops global `-dontobfuscate` so the consuming app controls obfuscation
 - `app/src/main/java/helium314/keyboard/keyboard/KeyboardSwitcher.java`: inline panel mount
 - `app/src/main/java/helium314/keyboard/keyboard/internal/KeyboardIconsSet.kt`: host-chosen toolbar glyphs
 - `app/src/main/java/helium314/keyboard/latin/App.kt`: consuming application class

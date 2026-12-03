@@ -388,7 +388,10 @@ func deepgramListenLanguageHints(hints []string, locale, listenModel string) []s
 }
 
 // buildDeepgramFunctions translates kernel ToolDefinitions into the
-// agent.think.functions array.
+// agent.think.functions array. Deepgram treats a function without an endpoint
+// object as client-side and rejects an explicit client_side key in Settings
+// with UNPARSABLE_CLIENT_MESSAGE (client_side only appears on incoming
+// FunctionCallRequest frames).
 func buildDeepgramFunctions(defs []live.ToolDefinition) []map[string]any {
 	if len(defs) == 0 {
 		return nil
@@ -398,7 +401,6 @@ func buildDeepgramFunctions(defs []live.ToolDefinition) []map[string]any {
 		entry := map[string]any{
 			"name":        def.Name,
 			"description": def.Description,
-			"client_side": true,
 		}
 		if def.Behavior == live.ToolBehaviorBlocking {
 			entry["defer_until_eot"] = true

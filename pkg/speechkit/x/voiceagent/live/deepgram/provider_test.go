@@ -198,7 +198,7 @@ func TestDeepgramBuildSettingsManagedThink(t *testing.T) {
 		t.Fatalf("bare provider route error = %v, want ErrThinkNotConfigured", err)
 	}
 	// Explicit provider/model override without an endpoint stays managed,
-	// and blocking client tools carry client_side + defer_until_eot.
+	// and blocking client tools omit endpoint/client_side while setting defer_until_eot.
 	p := &Provider{}
 	p.ConfigureThink("anthropic", "claude-haiku", "", "")
 	think := deepgramThinkFromSettings(t, p.buildSettings(live.LiveConfig{
@@ -219,8 +219,14 @@ func TestDeepgramBuildSettingsManagedThink(t *testing.T) {
 		t.Errorf("override without endpoint must stay managed, got %#v", think["endpoint"])
 	}
 	fns, ok := think["functions"].([]map[string]any)
-	if !ok || len(fns) != 1 || fns[0]["client_side"] != true || fns[0]["defer_until_eot"] != true {
-		t.Errorf("blocking tool must set client_side and defer_until_eot: %#v", think["functions"])
+	if !ok || len(fns) != 1 || fns[0]["defer_until_eot"] != true {
+		t.Errorf("blocking tool must set defer_until_eot: %#v", think["functions"])
+	}
+	if _, hasClientSide := fns[0]["client_side"]; hasClientSide {
+		t.Errorf("Deepgram Settings rejects client_side in agent.think.functions: %#v", fns[0])
+	}
+	if _, hasFnEndpoint := fns[0]["endpoint"]; hasFnEndpoint {
+		t.Errorf("client-side tool must omit endpoint: %#v", fns[0])
 	}
 }
 

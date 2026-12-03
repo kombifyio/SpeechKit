@@ -120,6 +120,16 @@ linters:
       comparison: true
     exhaustive:
       default-signifies-exhaustive: true
+    misspell:
+      # These three are correct words in the language they appear in, not
+      # English misspellings: "momento" is Spanish for "in a moment",
+      # "informatie" is Dutch for "information", and "konversation" is German
+      # for "conversation". They live in spoken user-facing lines and in the
+      # German intent regexes, so the English corrections would break them.
+      ignore-rules:
+        - konversation
+        - informatie
+        - momento
     forbidigo:
       # pkg/ is embeddable: it must not log through the process-global slog.
       # Use an instance Logger resolved via internal/logutil.Resolve. The

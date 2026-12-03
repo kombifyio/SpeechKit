@@ -204,7 +204,7 @@ func (p *registeredNativeProvider) Connect(ctx context.Context, cfg LiveConfigFr
 		agent, err = newModeChatAgent(cfg, cfg.Tools, cfg.ServerToolRunner)
 	case platformThink:
 		// The platform model thinks; the registered Companion and the wiki are tools it calls.
-		agent, platformCompanion, err = p.newPlatformThinkAgent(cfg, secret)
+		agent, platformCompanion, err = p.newPlatformThinkAgent(ctx, cfg, secret)
 	case cfg.DirectEndpoint != nil:
 		headers, headerErr := endpointTurnHeaders(cfg, secret)
 		if headerErr != nil {
@@ -219,7 +219,7 @@ func (p *registeredNativeProvider) Connect(ctx context.Context, cfg LiveConfigFr
 		// The Companion's turns go through the Gateway: warm its policy read and this session's connection to it now
 		// and whenever the caller starts to speak (Receive), as the cascaded route does.
 		if err == nil {
-			p.warm = gatewayPolicyWarmer(cfg.AgentEndpoint, client)
+			p.warm = gatewayPolicyWarmer(ctx, cfg.AgentEndpoint, client)
 		}
 	}
 	if err != nil {
@@ -410,7 +410,7 @@ func (p *registeredNativeProvider) validateConsent(ctx context.Context, cfg Live
 		if errors.Is(err, errNativeConsentDenied) {
 			return errNativeConsentDenied
 		}
-		return fmt.Errorf("%w: %v", errNativeConsentTransient, err)
+		return fmt.Errorf("%w: %w", errNativeConsentTransient, err)
 	}
 	if !allowed(current) || (p.provider == "assemblyai" && current.RecordingUpdatedAt != cfg.NativeConsent.RecordingUpdatedAt) {
 		reason := "not_allowed"

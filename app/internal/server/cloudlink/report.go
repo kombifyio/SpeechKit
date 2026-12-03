@@ -1,6 +1,7 @@
 package cloudlink
 
 import (
+	"context"
 	"os"
 	"strings"
 
@@ -11,7 +12,7 @@ import (
 // ReportFromConfig builds the check-in content from the effective server
 // configuration: name, enabled modes, the primary model of each stage and the
 // LAN address devices dial (discovery.ResolveLANAddress).
-func ReportFromConfig(cfg *config.Config, version string, modes []string) Report {
+func ReportFromConfig(ctx context.Context, cfg *config.Config, version string, modes []string) Report {
 	r := Report{Version: version, Modes: modes}
 	if cfg == nil {
 		return r
@@ -25,7 +26,7 @@ func ReportFromConfig(cfg *config.Config, version string, modes []string) Report
 	r.STT = cfg.ModelSelection.Dictate.PrimaryProfileID
 	r.LLM = cfg.ModelSelection.Assist.PrimaryProfileID
 	r.TTS = cfg.ModelSelection.TTS.PrimaryProfileID
-	if lan, ok := discovery.ResolveLANAddress(cfg); ok {
+	if lan, ok := discovery.ResolveLANAddress(ctx, cfg); ok {
 		r.LANURL, r.LocalIP = lan.URL, lan.IP
 	}
 	return r

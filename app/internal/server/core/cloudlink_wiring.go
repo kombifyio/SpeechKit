@@ -3,6 +3,7 @@
 package core
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"log/slog"
@@ -27,7 +28,7 @@ func init() {
 	optionalWiring = append(optionalWiring, wireCloudLink)
 }
 
-func wireCloudLink(cfg *config.Config, app *App) {
+func wireCloudLink(ctx context.Context, cfg *config.Config, app *App) {
 	if app == nil || app.Mux == nil {
 		return
 	}
@@ -43,7 +44,7 @@ func wireCloudLink(cfg *config.Config, app *App) {
 		slog.Warn("cloud link unavailable", "reason", resolveErr.Error())
 	}
 	app.CloudLink = cloudlink.NewManager(settings, resolveErr, app.Version, func() cloudlink.Report {
-		return cloudlink.ReportFromConfig(app.Cfg, app.Version, enabledModeNames(app))
+		return cloudlink.ReportFromConfig(ctx, app.Cfg, app.Version, enabledModeNames(app))
 	})
 	app.Mux.HandleFunc(cloudLinkPath, func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet && r.Method != http.MethodHead {

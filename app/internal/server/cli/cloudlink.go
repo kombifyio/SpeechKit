@@ -28,7 +28,7 @@ func RunCloudLink(args []string, opts Options) int {
 		version = "dev"
 	}
 	usage := func(w io.Writer) {
-		fmt.Fprintln(w, "usage: speechkit-server cloud-link start|status|unlink [--config path] [--json]")
+		_, _ = fmt.Fprintln(w, "usage: speechkit-server cloud-link start|status|unlink [--config path] [--json]")
 	}
 	if len(args) == 0 {
 		usage(os.Stderr)
@@ -55,12 +55,12 @@ func RunCloudLink(args []string, opts Options) int {
 		fmt.Fprintf(os.Stderr, "cloud-link: apply deployment env: %v\n", err)
 		return 2
 	}
-	settings, resolveErr := cloudlink.Resolve(cfg)
-	manager := cloudlink.NewManager(settings, resolveErr, version, func() cloudlink.Report {
-		return cloudlink.ReportFromConfig(cfg, version, effectiveModes(cfg))
-	})
 	ctx, stop := core.NotifySignals(context.Background())
 	defer stop()
+	settings, resolveErr := cloudlink.Resolve(cfg)
+	manager := cloudlink.NewManager(settings, resolveErr, version, func() cloudlink.Report {
+		return cloudlink.ReportFromConfig(ctx, cfg, version, effectiveModes(cfg))
+	})
 
 	switch action {
 	case "status":

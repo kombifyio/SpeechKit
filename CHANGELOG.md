@@ -13,6 +13,10 @@ IDs, source paths, and other maintainer-only vocabulary.
 
 ### Changed
 
+- The Windows Companion has its own Start menu entry (kombify > Companion), so
+  Windows search finds it and starts it without opening a kombify app first.
+  Starting it while it already runs brings Kubi to the front.
+
 - Opt-in Gemini Live voice sessions now default to **Gemini 4 Live**
   (`gemini-4-live`) and live translation sessions to **Gemini 4 Live Translate**
   (`gemini-4-live-translate`), with automatic migration for saved Gemini 3.8
@@ -34,17 +38,26 @@ IDs, source paths, and other maintainer-only vocabulary.
 
 ### Fixed
 
+- Deepgram Voice Agent sessions with Companion tools now connect reliably
+  instead of failing at session start with a Settings schema error.
+
+- The Windows Companion keeps its log across updates. Each update used to
+  delete it, which hid what happened before the update.
+
+- Account labels now show the signed-in person's name when their account has no email address.
+
 - Kubi can be switched on and set up from the connected apps again after
   Windows gave the chosen USB microphone a new id. The Companion now shows
   the chosen microphone by its current id (or the system default while it is
   unplugged), so the apps no longer refuse its settings as unreadable and
   report "Not saved".
 
-- The first dictation after the PC was idle or woke from sleep no longer stops
-  after a second or two while the shortcut is still held. Windows sometimes
-  reports one key of a held shortcut as released right after a pause; a
-  dictation now ends only when every key of the shortcut is let go. This
-  applies to SpeechKit and the kombify Companion alike.
+- The first dictation after the PC or a wireless keyboard woke from sleep no
+  longer cuts off after a second or two while the shortcut is still held. When
+  every key of a held shortcut drops early right after waking from idle, the
+  recording now stays open until you finish speaking (or re-press the shortcut)
+  instead of truncating the opening words. This applies to SpeechKit and the
+  kombify Companion alike.
 
 - AssemblyAI Sync transcription and warm-up use the current `/v1/transcribe`
   and `/v1/warm` endpoints, including the EU data zone.
@@ -135,6 +148,15 @@ Developers can use the stable SDK independently of experimental integrations.
 Experimental integrations use a separate module. Voice agents now recognize
 their adapter names when resolving supported options. Command-line and MCP
 behavior is unchanged.
+
+## 0.82.11 (2026-12-03)
+
+### Bug Fixes
+
+* **speechkit:** clear golangci-lint findings across 140 packages and bump go-quality.yml to Go 1.27.4
+* **speechkit:** omit client_side from Deepgram agent.think.functions Settings
+* **speechkit:** recover hold-to-talk captures when a waking keyboard drops all chord keys
+* **speechkit:** resolve allowlist path before cd to speechkit module root in check-import-graph.sh
 
 ## 0.82.10 (2026-12-03)
 

@@ -41,7 +41,7 @@ func RunAnnounceOnly(ctx context.Context, cfg *config.Config, version string, mo
 		return errors.New("discovery-only: no configuration")
 	}
 	stateDir := config.ServerStateDir(cfg)
-	current, err := resolveAnnouncement(cfg, stateDir)
+	current, err := resolveAnnouncement(ctx, cfg, stateDir)
 	if err != nil {
 		return err
 	}
@@ -63,7 +63,7 @@ func RunAnnounceOnly(ctx context.Context, cfg *config.Config, version string, mo
 			return nil
 		case <-ticker.C:
 		}
-		next, err := resolveAnnouncement(cfg, stateDir)
+		next, err := resolveAnnouncement(ctx, cfg, stateDir)
 		if err != nil {
 			slog.Warn("discovery-only: keeping the previous announcement", "err", err)
 			touchHeartbeat()
@@ -98,11 +98,11 @@ type announcement struct {
 	id        string
 }
 
-func resolveAnnouncement(cfg *config.Config, stateDir string) (announcement, error) {
+func resolveAnnouncement(ctx context.Context, cfg *config.Config, stateDir string) (announcement, error) {
 	d := cfg.Server.Discovery
 	a := announcement{port: AdvertisePort(cfg)}
 
-	ip, iface, lanErr := PrimaryLANIPv4()
+	ip, iface, lanErr := PrimaryLANIPv4(ctx)
 	advertise := strings.TrimRight(strings.TrimSpace(d.AdvertiseURL), "/")
 	if advertise != "" {
 		u, err := url.Parse(advertise)

@@ -45,6 +45,7 @@ func loadCredential(dir string) (*credential, error) {
 
 func saveCredential(dir string, c *credential) error {
 	c.Schema = credentialSchema
+	// #nosec G117 -- the refresh token is the stored link credential; the file is written owner-only into a 0700 state directory.
 	data, err := json.Marshal(c)
 	if err != nil {
 		return err

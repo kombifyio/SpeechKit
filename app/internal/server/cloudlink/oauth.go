@@ -60,7 +60,7 @@ func (c *oauthClient) metadata(ctx context.Context) (*providerMetadata, error) {
 		return c.meta, nil
 	}
 	endpoint := strings.TrimRight(c.settings.Issuer, "/") + "/.well-known/openid-configuration"
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, http.NoBody)
 	if err != nil {
 		return nil, err
 	}

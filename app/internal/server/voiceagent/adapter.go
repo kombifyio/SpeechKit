@@ -531,7 +531,9 @@ func (a *Adapter) Run(parent context.Context) {
 			return a.writeFrameChecked(turnCtx, EventFrame{Type: MsgEvent, EventFrameFields: EventFrameFields{EventType: "turn_receipt"}, Turn: &receipt})
 		}
 		cfg.TurnReceiptDone = func(turnID string) {
-			finishCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			// The receipt is written after the turn ended, so it runs on a
+			// context detached from the session's cancellation.
+			finishCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
 			defer cancel()
 			receipt := store.VoiceTurnReceipt{SessionID: session, TurnID: turnID, Status: "completed"}
 			if err := a.native.turnReceipts.CompleteVoiceTurn(finishCtx, user, org, receipt); err == nil {
@@ -539,7 +541,9 @@ func (a *Adapter) Run(parent context.Context) {
 			}
 		}
 		cfg.TurnReceiptDispatched = func(turnID string) {
-			updateCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			// The receipt is written after the turn ended, so it runs on a
+			// context detached from the session's cancellation.
+			updateCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
 			defer cancel()
 			receipt := store.VoiceTurnReceipt{SessionID: session, TurnID: turnID, Status: "dispatched"}
 			if err := a.native.turnReceipts.MarkVoiceTurnDispatched(updateCtx, user, org, receipt); err == nil {

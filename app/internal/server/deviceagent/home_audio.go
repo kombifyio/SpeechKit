@@ -42,7 +42,7 @@ func (h *homeAudio) resolve(deviceID, roomID string) (homegraph.Route, error) {
 	if err != nil {
 		return homegraph.Route{}, errors.New("home_audio_graph_unavailable")
 	}
-	defer file.Close()
+	defer func() { _ = file.Close() }()
 	info, err := file.Stat()
 	if err != nil || !info.Mode().IsRegular() || info.Size() > homegraph.MaxDocumentBytes || time.Since(info.ModTime()) > 45*time.Minute || time.Until(info.ModTime()) > time.Minute {
 		return homegraph.Route{}, errors.New("home_audio_graph_invalid")

@@ -177,16 +177,16 @@ func (s *sqlStore) SubjectIDs(ctx context.Context) ([]string, error) {
 		for rows.Next() {
 			var id string
 			if err := rows.Scan(&id); err != nil {
-				rows.Close()
+				_ = rows.Close()
 				return nil, err
 			}
 			seen[id] = struct{}{}
 		}
 		if err := rows.Err(); err != nil {
-			rows.Close()
+			_ = rows.Close()
 			return nil, err
 		}
-		rows.Close()
+		_ = rows.Close()
 		confirmSubjectRightsEffect(ctx, SubjectRightsLookup)
 	}
 	out := make([]string, 0, len(seen))

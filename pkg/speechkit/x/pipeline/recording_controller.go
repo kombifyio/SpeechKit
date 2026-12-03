@@ -69,7 +69,9 @@ type RecordingController struct {
 	mu               sync.Mutex
 	recording        bool
 	stopping         bool
+	wakeDropLatched  bool
 	sessionID        uint64
+	watcherGen       uint64
 	startedAt        time.Time
 	current          speechkit.RecordingStartOptions
 	collector        speechkit.SegmentCollector

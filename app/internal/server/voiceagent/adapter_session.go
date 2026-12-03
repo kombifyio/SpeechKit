@@ -84,16 +84,29 @@ func voiceAgentProviderForModel(model string) string {
 // validPrefLocale accepts a BCP-47 shaped tag (language plus optional
 // subtags, e.g. "de", "de-DE", "zh-Hans"); anything else is ignored so a
 // malformed preference never reaches a provider.
+// prefLocaleChar reports whether r is allowed in the locale part at index
+// index: the ASCII letters everywhere, the digits only in a subtag after the
+// first.
+func prefLocaleChar(r rune, index int) bool {
+	switch {
+	case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z':
+		return true
+	case index > 0 && r >= '0' && r <= '9':
+		return true
+	}
+	return false
+}
+
 func validPrefLocale(locale string) bool {
 	if locale == "" || len(locale) > 35 {
 		return false
 	}
 	for i, part := range strings.Split(locale, "-") {
-		if len(part) == 0 || len(part) > 8 || (i == 0 && (len(part) < 2 || len(part) > 3)) {
+		if part == "" || len(part) > 8 || (i == 0 && (len(part) < 2 || len(part) > 3)) {
 			return false
 		}
 		for _, r := range part {
-			if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || i > 0 && r >= '0' && r <= '9') {
+			if !prefLocaleChar(r, i) {
 				return false
 			}
 		}

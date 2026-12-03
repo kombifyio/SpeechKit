@@ -167,14 +167,14 @@ func Snapshot() Status {
 
 // Start begins an install in the background and returns at once. It does
 // nothing when the runtime is installed, unsupported or already installing.
-func Start() {
+func Start(ctx context.Context) {
 	if _, ok := currentPin(); !ok {
 		return
 	}
 	if _, installed := Path(); installed {
 		return
 	}
-	jobs.start()
+	jobs.start(ctx)
 }
 
 // Install installs the runtime and blocks until the job ends or ctx is
@@ -188,7 +188,7 @@ func Install(ctx context.Context, progress func(done, total int64)) error {
 	if _, installed := Path(); installed {
 		return nil
 	}
-	done := jobs.start()
+	done := jobs.start(ctx)
 	ticker := time.NewTicker(250 * time.Millisecond)
 	defer ticker.Stop()
 	for {
@@ -219,7 +219,7 @@ func Install(ctx context.Context, progress func(done, total int64)) error {
 }
 
 // start launches the job unless one runs and returns its completion channel.
-func (m *manager) start() <-chan struct{} {
+func (m *manager) start(ctx context.Context) <-chan struct{} {
 	p, _ := currentPin()
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -230,9 +230,11 @@ func (m *manager) start() <-chan struct{} {
 	m.done = done
 	m.doneB, m.totalB, m.lastErr = 0, 0, ""
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), installTimeout)
+		// The install outlives the request that started it, so it runs on a
+		// context detached from that cancellation.
+		installCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), installTimeout)
 		defer cancel()
-		err := run(ctx, p, func(d, t int64) {
+		err := run(installCtx, p, func(d, t int64) {
 			m.mu.Lock()
 			m.doneB, m.totalB = d, t
 			m.mu.Unlock()

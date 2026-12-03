@@ -69,7 +69,7 @@ type RunOptions struct {
 // Genkit instance instead of paying init cost twice.
 // optionalWiring holds route wiring that other files in this package register
 // from init. The list stays empty when no such file is built into the binary.
-var optionalWiring []func(cfg *config.Config, app *App)
+var optionalWiring []func(ctx context.Context, cfg *config.Config, app *App)
 
 type App struct {
 	Cfg        *config.Config
@@ -334,7 +334,7 @@ func Run(ctx context.Context, cfg *config.Config, opts RunOptions) error {
 	// docs/wakeword-training-data.md for the full privacy contract.
 	wireWakewordTraining(cfg, app)
 	for _, wire := range optionalWiring {
-		wire(cfg, app)
+		wire(ctx, cfg, app)
 	}
 
 	// Wake-word model catalog (openWakeWord ONNX + microWakeWord manifests).

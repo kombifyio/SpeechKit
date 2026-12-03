@@ -67,13 +67,24 @@ func (s *ServiceTokenSigner) Sign(claims jwt.MapClaims) (string, error) {
 	return jwt.NewWithClaims(jwt.SigningMethodHS256, claims).SignedString(s.secret)
 }
 
+// serviceTokenKeyIDChar reports whether c is one of the characters a service
+// token key id may contain: the ASCII letters and digits plus '.', '_' and '-'.
+func serviceTokenKeyIDChar(c byte) bool {
+	switch {
+	case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z':
+		return true
+	case c >= '0' && c <= '9', c == '.', c == '_', c == '-':
+		return true
+	}
+	return false
+}
+
 func validServiceTokenKeyID(kid string) bool {
 	if len(kid) < 1 || len(kid) > 64 {
 		return false
 	}
 	for i := 0; i < len(kid); i++ {
-		c := kid[i]
-		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '.' || c == '_' || c == '-') {
+		if !serviceTokenKeyIDChar(kid[i]) {
 			return false
 		}
 	}

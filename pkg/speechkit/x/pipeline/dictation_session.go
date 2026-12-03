@@ -62,6 +62,8 @@ type DictationSegmenter struct {
 	inSpeech               bool
 	silenceTime            time.Duration
 	idleSilenceTime        time.Duration
+	silenceSinceReset      time.Duration
+	idleRebased            bool
 	activeParagraph        bool
 	nextParagraph          bool
 	emittedAny             bool
@@ -174,6 +176,24 @@ func (s *DictationSegmenter) IdleAudio() (time.Duration, time.Time) {
 		return 0, s.lastFrameAt
 	}
 	return s.idleSilenceTime, s.lastFrameAt
+}
+
+// ResetIdleSilence rebases the accumulated post-speech silence counter to zero
+// without discarding any captured audio. Used when a hold-to-talk take
+// transitions into silence-ended wake-drop recovery so pre-drop silence does
+// not trip the new timeout immediately.
+func (s *DictationSegmenter) ResetIdleSilence() {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.idleSilenceTime = 0
+	s.silenceSinceReset = 0
+	s.idleRebased = true
+	if !s.inSpeech {
+		s.idleSince = s.now()
+	}
 }
 
 func (s *DictationSegmenter) now() time.Time {
@@ -370,6 +390,8 @@ func (s *DictationSegmenter) feedFrame(frame []byte) ([]speechkit.AudioSegment, 
 		s.active = append(s.active, frame...)
 		s.silenceTime = 0
 		s.idleSilenceTime = 0
+		s.silenceSinceReset = 0
+		s.idleRebased = false
 		if s.maxUtterance > 0 && dictationDuration(s.active) >= s.maxUtterance {
 			// Continuous speech past the cap: close the segment here and keep
 			// listening. The speaker has not paused, so the segmenter stays in
@@ -387,14 +409,25 @@ func (s *DictationSegmenter) feedFrame(frame []byte) ([]speechkit.AudioSegment, 
 
 	if !s.inSpeech {
 		s.addIdleSilence(frameDur)
+		if s.idleRebased {
+			s.silenceSinceReset += frameDur
+		}
 		s.appendPreRoll(frame)
 		return nil, nil
 	}
 
 	s.silenceTime += frameDur
+	if s.idleRebased {
+		s.silenceSinceReset += frameDur
+	}
 	s.appendTailSilence(frame)
 	if s.silenceTime < s.pause {
 		return nil, nil
+	}
+
+	creditedSilence := s.silenceTime
+	if s.idleRebased && s.silenceSinceReset < creditedSilence {
+		creditedSilence = s.silenceSinceReset
 	}
 
 	segmentPCM := s.active
@@ -407,7 +440,7 @@ func (s *DictationSegmenter) feedFrame(frame []byte) ([]speechkit.AudioSegment, 
 		s.tailSilence = s.tailSilence[:0]
 		s.inSpeech = false
 		s.idleSince = s.now()
-		s.setIdleSilence(s.silenceTime)
+		s.setIdleSilence(creditedSilence)
 		s.silenceTime = 0
 		return nil, nil
 	}
@@ -421,7 +454,7 @@ func (s *DictationSegmenter) feedFrame(frame []byte) ([]speechkit.AudioSegment, 
 	// post-utterance silence countdown starts here, not from session
 	// start.
 	s.idleSince = s.now()
-	s.setIdleSilence(s.silenceTime)
+	s.setIdleSilence(creditedSilence)
 	s.silenceTime = 0
 
 	if segment == nil {
@@ -511,6 +544,8 @@ func (s *DictationSegmenter) resetSession() {
 	s.inSpeech = false
 	s.silenceTime = 0
 	s.idleSilenceTime = 0
+	s.silenceSinceReset = 0
+	s.idleRebased = false
 	s.activeParagraph = false
 	s.nextParagraph = false
 	s.emittedAny = false

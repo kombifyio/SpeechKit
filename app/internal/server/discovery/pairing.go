@@ -84,7 +84,7 @@ func MaintainPairingState(ctx context.Context, stateDir string, enabled func() b
 }
 
 func pairingAvailable(stateDir string) bool {
-	f, err := os.Open(filepath.Join(stateDir, pairingStateName))
+	f, err := os.Open(filepath.Join(stateDir, pairingStateName)) // #nosec G304 -- fixed file name in the configured state directory.
 	if err != nil {
 		return false
 	}

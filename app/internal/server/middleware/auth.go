@@ -158,16 +158,16 @@ func (a authRuntime) serveHTTP(w http.ResponseWriter, r *http.Request, next http
 		return
 	}
 	if id, ok := a.authenticateAdmin(r, adminUsername, adminPasswordHash); ok {
-		a.serveAuthenticated(next, w, r, id)
+		a.serveAuthenticated(r.Context(), next, w, r, id)
 		return
 	}
 	if id, ok := a.authenticateConfiguredMode(r); ok {
-		a.serveAuthenticated(next, w, r, id)
+		a.serveAuthenticated(r.Context(), next, w, r, id)
 		return
 	}
 	if a.opts.DeviceTokenVerifier != nil {
 		if id, ok := a.opts.DeviceTokenVerifier(r); ok {
-			a.serveAuthenticated(next, w, r, id)
+			a.serveAuthenticated(r.Context(), next, w, r, id)
 			return
 		}
 	}
@@ -249,7 +249,7 @@ func (a authRuntime) verifyEdge(r *http.Request) (Identity, bool) {
 	return verifyEdgeEnvelope(r, a.edgeKeysProvider(), a.edgeReplay, time.Now())
 }
 
-func (a authRuntime) serveAuthenticated(next http.Handler, w http.ResponseWriter, r *http.Request, id Identity) {
+func (a authRuntime) serveAuthenticated(ctx context.Context, next http.Handler, w http.ResponseWriter, r *http.Request, id Identity) {
 	if !anonymousRouteAllowed(r, id) {
 		writeAuthError(w)
 		return
@@ -258,11 +258,11 @@ func (a authRuntime) serveAuthenticated(next http.Handler, w http.ResponseWriter
 		username, passwordHash := a.adminCredentials()
 		a.setAdminSessionCookie(w, r, username, passwordHash)
 	}
-	profileContext, ok := a.withDataProfile(w, r, id)
+	profileContext, ok := a.withDataProfile(ctx, w, r, id)
 	if !ok {
 		return
 	}
-	ctx := context.WithValue(profileContext, identityCtxKey{}, id)
+	ctx = context.WithValue(profileContext, identityCtxKey{}, id)
 	// Attach the edge-forwarded OBO subject token ONLY when this request's
 	// identity was proven via edge-HMAC. Any other source (bearer, admin,
 	// smoke, none, oidc) cannot inject a credential through this header.

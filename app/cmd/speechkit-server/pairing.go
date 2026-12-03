@@ -177,7 +177,7 @@ func newPairingClient(configPath, serverURL string) (*pairingClient, error) {
 		return nil, errors.New("--server must be an absolute HTTP(S) URL without user information")
 	}
 	ip := net.ParseIP(u.Hostname())
-	if u.Scheme == "http" && !(ip != nil && ip.IsLoopback()) && !strings.EqualFold(u.Hostname(), "localhost") {
+	if u.Scheme == "http" && (ip == nil || !ip.IsLoopback()) && !strings.EqualFold(u.Hostname(), "localhost") {
 		return nil, errors.New("--server requires HTTPS for a non-loopback host; refusing to send the server bearer over plain HTTP")
 	}
 	envName := strings.TrimSpace(cfg.Server.BearerTokenEnv)
