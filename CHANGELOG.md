@@ -170,6 +170,15 @@ Experimental integrations use a separate module. Voice agents now recognize
 their adapter names when resolving supported options. Command-line and MCP
 behavior is unchanged.
 
+## 0.82.13 (2026-12-06)
+
+### Bug Fixes
+
+* **a11y:** modal focus for Workbench and SpeechKit dialogs, labels tied to fields, names for unnamed controls
+* **copy:** household-facing wording without developer jargon in Studio, Companion and SpeechKit onboarding (en, de)
+* **i18n:** German du instead of Sie in Companion and SpeechKit, lowercase kombify brand
+* **speechkit:** set KOMBIFY_VOICE_CREDITS_ENDPOINT on every Cloud Run deploy so service-mode releases boot
+
 ## 0.82.12 (2026-12-06)
 
 ### Features

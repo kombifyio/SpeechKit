@@ -80,7 +80,7 @@
     <string name="speechkit_action_icon_assemblyai">Voice agent · AssemblyAI</string>
     <string name="speechkit_action_icon_gpt">Voice agent · GPT</string>
     <string name="speechkit_action_icon_companion">Companion</string>
-    <string name="settings_connection_state_shipped">This tester build uses the kombify SpeechKit server at %1$s. You do not type a token. Connect Kombify Cloud only if you want the signed-in Companion user and Gateway limits.</string>
+    <string name="settings_connection_state_shipped">This tester build uses the kombify SpeechKit server at %1$s. You do not type a token. Connect kombify Cloud only if you want the signed-in Companion user and Gateway limits.</string>
     <string name="settings_connection_mode_on_device">Mode: on device</string>
     <string name="settings_connection_mode_origin">Mode: SpeechKit server (tester)</string>
     <string name="settings_connection_mode_self_host">Mode: your SpeechKit server</string>
@@ -132,7 +132,7 @@
     <string name="onboarding_dictate_requirement">On-device by default</string>
     <string name="onboarding_assist_body">Summarize, rewrite, or correct text right from the keyboard bar — locally on your device or via Cloud.</string>
     <string name="onboarding_assist_requirement">Short tap uses default · long press switches Local ↔ Cloud</string>
-    <string name="onboarding_voice_agent_body">Full spoken conversation in the keyboard panel without inserting into the text field. Connect kombify Cloud to unlock hosted Voice Agent.</string>
+    <string name="onboarding_voice_agent_body">Full spoken conversation in the keyboard panel without inserting into the text field. Connect kombify Cloud to use the Voice Agent.</string>
     <string name="onboarding_voice_agent_requirement">Available with kombify Cloud or your own server</string>
     <string name="onboarding_modes_note">Short tap runs your default mode. Hold any strip button to switch between Local mode and Cloud mode.</string>
     <string name="onboarding_setup_keyboard">Get started</string>
@@ -145,11 +145,11 @@
     <string name="onboarding_mic_action">Allow microphone</string>
     <string name="onboarding_mic_granted">Microphone access granted</string>
     <string name="onboarding_connection_title">Local &amp; Cloud mode</string>
-    <string name="onboarding_connection_body">On-device dictation and text tools work immediately without an account. Connect kombify Cloud to also use the hosted SpeechKit endpoint and Voice Agent.</string>
+    <string name="onboarding_connection_body">On-device dictation and text tools work immediately without an account. Connect kombify Cloud to also use cloud dictation and the Voice Agent.</string>
     <string name="onboarding_connection_local_title">Local on this device</string>
     <string name="onboarding_connection_local_body">Always ready offline with zero sign-in required.</string>
     <string name="onboarding_connection_cloud_title">kombify Cloud</string>
-    <string name="onboarding_connection_cloud_body">Adds SpeechKit Cloud endpoint and Voice Agent. Short tap uses your default; long press flips Local ↔ Cloud.</string>
+    <string name="onboarding_connection_cloud_body">Adds cloud dictation and the Voice Agent. Short tap uses your default; long press switches Local ↔ Cloud.</string>
     <string name="onboarding_connection_cloud_connected">Connected to kombify Cloud</string>
     <string name="onboarding_connection_cloud_connect">Connect kombify Cloud</string>
     <string name="onboarding_connection_cloud_connecting">Connecting…</string>

@@ -129,11 +129,11 @@
     <string name="onboarding_mic_action">Mikrofon erlauben</string>
     <string name="onboarding_mic_granted">Mikrofon-Zugriff erteilt</string>
     <string name="onboarding_connection_title">Lokal- &amp; Cloud-Modus</string>
-    <string name="onboarding_connection_body">Lokales Diktieren und Text-Tools funktionieren sofort ohne Anmeldung. Verbinde kombify Cloud für den SpeechKit-Endpunkt und Voice Agent.</string>
+    <string name="onboarding_connection_body">Lokales Diktieren und Text-Tools funktionieren sofort ohne Anmeldung. Verbinde kombify Cloud, um zusätzlich Cloud-Diktat und den Voice Agent zu nutzen.</string>
     <string name="onboarding_connection_local_title">Lokal auf diesem Gerät</string>
     <string name="onboarding_connection_local_body">Sofort offline einsatzbereit — ganz ohne Konto.</string>
     <string name="onboarding_connection_cloud_title">kombify Cloud</string>
-    <string name="onboarding_connection_cloud_body">Aktiviert den SpeechKit-Cloud-Endpunkt und Voice Agent. Kurz tippen = Standard, gedrückt halten = Gegenmodus.</string>
+    <string name="onboarding_connection_cloud_body">Aktiviert Cloud-Diktat und den Voice Agent. Kurz tippen = Standard, gedrückt halten = Gegenmodus.</string>
     <string name="onboarding_connection_cloud_connected">Mit kombify Cloud verbunden</string>
     <string name="onboarding_connection_cloud_connect">kombify Cloud verbinden</string>
     <string name="onboarding_connection_cloud_connecting">Verbinde…</string>
@@ -252,7 +252,7 @@
     <string name="settings_vocabulary_no_aliases">Dieses Konto hat noch keine falsch gehoerten Varianten.</string>
     <string name="connection_setup_local">Nur lokal</string>
     <string name="connection_setup_own">Eigene API-Keys / Endpunkte</string>
-    <string name="connection_setup_account">Kombify-Konto verbinden</string>
+    <string name="connection_setup_account">kombify-Konto verbinden</string>
     <string name="connection_setup_local_detail">SpeechKit verarbeitet auf diesem Gerät. Die Systemerkennung kann eigene Netzwerkeinstellungen haben.</string>
     <string name="connection_setup_gemini">Gemini Live</string>
     <string name="connection_setup_server">SpeechKit-Agent-Endpunkt</string>

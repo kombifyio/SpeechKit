@@ -22,7 +22,7 @@ for the current signed automated evidence.
 | locale | catalog | sha256 | review_state | reviewer | reviewed_on | notes |
 | --- | --- | --- | --- | --- | --- | --- |
 | en | catalogs/en.json | 2ec751d77139345031b32d56e4826077dfca8d468afba50e3f59cd2b5dc04c79 | proposal | - | - | catalog changed 2026-10-14; re-review required |
-| de | catalogs/de.json | d597385bbebb6b83977439c5e43a88e4ca628349a7686a443a1b1193c1e8375d | proposal | - | - | catalog changed 2026-10-14; re-review required |
+| de | catalogs/de.json | cbc422e5c322331d784d072c8139ff118204498c5789ebdfdae45c715c70cf90 | proposal | - | - | catalog changed 2026-12-06; re-review required |
 | es | catalogs/es.json | 047d47c643ce922f07c5694346fab05891ff2127fc277bbce28e199ba8f613b7 | proposal | - | - | catalog changed 2026-10-14; re-review required |
 | zh-Hans | catalogs/zh-Hans.json | 1a5f56560baea93d8f49d75ebff9775304773d880e9d076a6124cce18059785d | proposal | - | - | catalog changed 2026-10-14; re-review required |
 | hi | catalogs/hi.json | a70da8762683efb80d3f49ad9f00a8192e7a095773cb353a356e9d6e96f5eb9a | proposal | - | - | catalog changed 2026-10-14; re-review required |
