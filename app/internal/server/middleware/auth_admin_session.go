@@ -87,7 +87,7 @@ func AdminPasswordMatches(username, passwordHash, presentedUser, presentedPasswo
 		bcrypt.CompareHashAndPassword([]byte(passwordHash), []byte(presentedPassword)) == nil
 }
 
-func NewAdminSessionCookie(username, passwordHash string, secure bool, now time.Time) (*http.Cookie, error) {
+func newAdminSessionCookie(username, passwordHash string, secure bool, now time.Time) (*http.Cookie, error) {
 	username = strings.TrimSpace(username)
 	passwordHash = strings.TrimSpace(passwordHash)
 	if username == "" || passwordHash == "" {
@@ -117,18 +117,18 @@ func NewAdminSessionCookie(username, passwordHash string, secure bool, now time.
 	}, nil
 }
 
-// NewAdminCSRFCookie returns the JS-readable double-submit CSRF cookie
+// newAdminCSRFCookie returns the JS-readable double-submit CSRF cookie
 // that pairs with the admin session cookie minted by
-// NewAdminSessionCookie. Callers that issue the session cookie MUST
+// newAdminSessionCookie. Callers that issue the session cookie MUST
 // also issue this cookie in the same response — otherwise the SPA has
 // no token to echo in X-CSRF-Token and EnforceAdminCSRF will refuse
 // the next state-changing request from the admin_session identity.
 //
 // sessionCookieValue is the Value of the session cookie returned by
-// NewAdminSessionCookie. The returned CSRF cookie carries
+// newAdminSessionCookie. The returned CSRF cookie carries
 // csrfTokenFor(sessionCookieValue) so the binding HMAC over the
 // session signature also covers this cookie.
-func NewAdminCSRFCookie(sessionCookieValue string, secure bool, now time.Time) *http.Cookie {
+func newAdminCSRFCookie(sessionCookieValue string, secure bool, now time.Time) *http.Cookie {
 	if strings.TrimSpace(sessionCookieValue) == "" {
 		return nil
 	}
@@ -161,15 +161,28 @@ func (a authRuntime) handleAdminSessionEndpoint(w http.ResponseWriter, r *http.R
 		writeAuthError(w)
 		return true
 	case http.MethodPost:
+		// The only place the middleware mints a session: an explicit
+		// login from this server's own origin (or a non-browser client).
+		if !a.fromOwnOrigin(r) {
+			writeCrossOriginDenied(w)
+			return true
+		}
 		id, ok := verifyBasicAdmin(r, username, passwordHash)
 		if !ok {
 			writeAuthError(w)
 			return true
 		}
-		a.setAdminSessionCookie(w, r, username, passwordHash)
+		if err := SetAdminSessionCookies(w, username, passwordHash, a.trustedProxies.CookieSecure(r), time.Now()); err != nil {
+			writeAuthError(w)
+			return true
+		}
 		writeAdminSessionJSON(w, true, id)
 		return true
 	case http.MethodDelete:
+		if !a.fromOwnOrigin(r) {
+			writeCrossOriginDenied(w)
+			return true
+		}
 		a.clearAdminSessionCookie(w, r)
 		w.WriteHeader(http.StatusNoContent)
 		return true
@@ -213,40 +226,24 @@ func verifyAdminSession(r *http.Request, username, passwordHash string) (Identit
 	}, true
 }
 
-func (a authRuntime) setAdminSessionCookie(w http.ResponseWriter, r *http.Request, username, passwordHash string) {
-	expires := time.Now().Add(adminSessionTTL)
-	secure := a.trustedProxies.CookieSecure(r)
-	token := signAdminSessionToken(adminSessionClaims{
-		User:      username,
-		ExpiresAt: expires.Unix(),
-		Nonce:     base64.RawURLEncoding.EncodeToString(mustRandomBytes(16)),
-	}, passwordHash)
-	http.SetCookie(w, &http.Cookie{ // #nosec G124 -- Secure follows the request/proxy scheme so local HTTP admin login keeps working.
-		Name:     adminSessionCookieName,
-		Value:    token,
-		Path:     "/",
-		Expires:  expires,
-		MaxAge:   int(adminSessionTTL.Seconds()),
-		HttpOnly: true,
-		Secure:   secure,
-		SameSite: http.SameSiteLaxMode,
-	})
-	http.SetCookie(w, &http.Cookie{ // #nosec G124 -- CSRF double-submit cookie must be JS-readable; SameSite Strict binds it to same-origin requests.
-		Name:  adminCSRFCookieName,
-		Value: csrfTokenFor(token),
-		Path:  "/",
-		// CSRF cookie shares the session lifetime — when the session
-		// expires, the cookie disappears with it and a stale token
-		// won't validate against a fresh session signature anyway.
-		Expires:  expires,
-		MaxAge:   int(adminSessionTTL.Seconds()),
-		HttpOnly: false, // JS must read this to set the X-CSRF-Token header.
-		Secure:   secure,
-		// Strict because the cookie is only consumed by our own SPA
-		// running on the same origin; tightening from Lax (used by the
-		// session cookie for top-level navigation) costs nothing here.
-		SameSite: http.SameSiteStrictMode,
-	})
+// SetAdminSessionCookies writes the admin session cookie and its paired
+// double-submit CSRF cookie. Every login path uses it, so no session exists
+// without the token that EnforceAdminCSRF checks.
+func SetAdminSessionCookies(w http.ResponseWriter, username, passwordHash string, secure bool, now time.Time) error {
+	if now.IsZero() {
+		now = time.Now()
+	}
+	session, err := newAdminSessionCookie(username, passwordHash, secure, now)
+	if err != nil {
+		return err
+	}
+	csrf := newAdminCSRFCookie(session.Value, secure, now)
+	if csrf == nil {
+		return http.ErrNoCookie
+	}
+	http.SetCookie(w, session)
+	http.SetCookie(w, csrf)
+	return nil
 }
 
 func (a authRuntime) clearAdminSessionCookie(w http.ResponseWriter, r *http.Request) {

@@ -227,6 +227,13 @@ func (h adminSessionHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
+	// This public login route runs before the auth middleware, so it checks
+	// the origin itself: a cross-site page must not sign the browser in.
+	if !middleware.AdminRequestFromOwnOrigin(r, serverPublicURL(h.app)) {
+		w.WriteHeader(http.StatusForbidden)
+		_ = json.NewEncoder(w).Encode(map[string]any{"error": "cross_origin_request"})
+		return
+	}
 	var payload struct {
 		Username string `json:"username"`
 		Password string `json:"password"`
@@ -257,15 +264,24 @@ func (h adminSessionHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewEncoder(w).Encode(map[string]any{"error": "invalid_admin_credentials"})
 		return
 	}
-	cookie, err := middleware.NewAdminSessionCookie(username, passwordHash, serverCookieIsSecure(h.app, r), time.Now())
-	if err != nil || cookie == nil {
+	// Session and CSRF cookie together, as on every login path, so the
+	// admin handlers that enforce the double-submit token accept this
+	// session's state changes.
+	if err := middleware.SetAdminSessionCookies(w, username, passwordHash, serverCookieIsSecure(h.app, r), time.Now()); err != nil {
 		w.WriteHeader(http.StatusInternalServerError)
 		_ = json.NewEncoder(w).Encode(map[string]any{"error": "admin_session_failed"})
 		return
 	}
-	http.SetCookie(w, cookie)
 	w.WriteHeader(http.StatusOK)
 	_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
+}
+
+// serverPublicURL returns the configured [server].public_url, or "".
+func serverPublicURL(app *App) string {
+	if app == nil || app.Cfg == nil {
+		return ""
+	}
+	return app.Cfg.Server.PublicURL
 }
 
 func serverRequestIsSecure(app *App, r *http.Request) bool {

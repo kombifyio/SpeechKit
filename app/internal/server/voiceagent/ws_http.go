@@ -282,8 +282,8 @@ func (h *Handler) createSession(w http.ResponseWriter, r *http.Request) {
 		agentDelegation = delegation
 	}
 	budget := wssession.VoiceBudget(middleware.VoiceBudgetFromContext(r.Context()))
-	if h.requireVoiceBudget && (id.Source != "edge_hmac" || budget.ReservationID == "") {
-		httpx.WriteError(w, http.StatusForbidden, "voice_budget_required", "Reserve Voice quota before starting a voice session.")
+	if h.requireVoiceBudget && (id.Source != "edge_hmac" || budget.ReservationID == "" || !h.acceptsCreditBudget(budget)) {
+		httpx.WriteError(w, http.StatusForbidden, "voice_budget_required", "Reserve AI credits before starting a voice session.")
 		return
 	}
 	if binding.ModeBinding != "" && !h.anonymous && binding.ModeReservationID != budget.ReservationID {
@@ -444,8 +444,12 @@ func (h *Handler) renewSession(w http.ResponseWriter, r *http.Request, sessionID
 	}
 	id := middleware.IdentityFromContext(r.Context())
 	budget := wssession.VoiceBudget(middleware.VoiceBudgetFromContext(r.Context()))
+	if !h.acceptsCreditBudget(budget) {
+		httpx.WriteError(w, http.StatusForbidden, "voice_budget_required", "An AI-credit reservation is required before voice can continue.")
+		return
+	}
 	if id.Source != "edge_hmac" || id.UserID == "" || budget.ReservationID == "" {
-		httpx.WriteError(w, http.StatusForbidden, "voice_budget_required", "Reserve Voice quota through the edge before renewing a voice session.")
+		httpx.WriteError(w, http.StatusForbidden, "voice_budget_required", "Reserve AI credits through the edge before renewing a voice session.")
 		return
 	}
 	if budget.Deferred {
@@ -621,4 +625,10 @@ func (h *Handler) issueSessionLiveKitToken(ctx context.Context, session *Managed
 		defer cancel()
 	}
 	return h.liveKit.IssueJoinToken(ctx, session.ID, session.Owner)
+}
+
+// A Cloud dictation receipt cannot admit or renew a hosted AI-credit session.
+func (h *Handler) acceptsCreditBudget(budget wssession.VoiceBudget) bool {
+	reporter, hosted := h.usage.(*ServiceHTTPUsageReporter)
+	return !hosted || !reporter.CreditSettlement || (!budget.Deferred && strings.HasPrefix(budget.ReceiptToken, "vc1."))
 }

@@ -224,12 +224,30 @@ func stripLeadingWake(norm, core string) string {
 	if core == "" {
 		return norm
 	}
-	pattern := regexp.MustCompile(`^(?:(?:hey|hi|hallo|ok|okay) )?` + regexp.QuoteMeta(core) + `(?: ,)? ?`)
-	if loc := pattern.FindStringIndex(norm); loc != nil {
-		return strings.TrimSpace(norm[loc[1]:])
+	// Literal prefix matching, equivalent to the anchored pattern
+	// ^(?:(?:hey|hi|hallo|ok|okay) )?<core>(?: ,)? ? without compiling a
+	// regexp for every final transcript: an opener counts only when the core
+	// follows it, then an optional " ," and an optional " " are consumed.
+	rest, found := "", false
+	for _, opener := range wakeOpeners {
+		if after, ok := strings.CutPrefix(norm, opener); ok {
+			if rest, found = strings.CutPrefix(after, core); found {
+				break
+			}
+		}
 	}
-	return norm
+	if !found {
+		if rest, found = strings.CutPrefix(norm, core); !found {
+			return norm
+		}
+	}
+	rest = strings.TrimPrefix(rest, " ,")
+	rest = strings.TrimPrefix(rest, " ")
+	return strings.TrimSpace(rest)
 }
+
+// wakeOpeners are the words stripLeadingWake accepts before the wake core.
+var wakeOpeners = [...]string{"hey ", "hi ", "hallo ", "ok ", "okay "}
 
 // classifyVoiceIntent decides, from one final transcript, whether the person
 // asked to change the conversation mode or to talk to the Companion. wakeCore

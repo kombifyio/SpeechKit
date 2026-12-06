@@ -35,6 +35,7 @@ const (
 var voiceAgentTargetPattern = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$`)
 var voiceInstanceTargetPattern = regexp.MustCompile(`^instance:([A-Za-z0-9._:-]{1,128})$`)
 var voiceAgentChatPattern = regexp.MustCompile(`^[A-Za-z0-9_-]{1,128}$`)
+var voiceEndpointWorkloadPattern = regexp.MustCompile(`^[a-z][a-z0-9-]{0,63}$`)
 
 // VoiceAgentBinding is the authorization decision the Gateway made for one
 // registered-agent session. Lease is secret and must never be logged or
@@ -375,7 +376,7 @@ func verifiedEndpointVoiceBinding(r *http.Request, id Identity, secret string) (
 	}
 	endpoint, err := url.Parse(proof.Endpoint)
 	if err != nil || endpoint.Scheme != "https" || endpoint.Host == "" || endpoint.User != nil || endpoint.RawQuery != "" || endpoint.Fragment != "" || endpoint.Path != "/v1/ai/responses" ||
-		!regexp.MustCompile(`^[a-z][a-z0-9-]{0,63}$`).MatchString(proof.Workload) {
+		!voiceEndpointWorkloadPattern.MatchString(proof.Workload) {
 		return deny()
 	}
 	if proof.Consent.Recording {

@@ -2,7 +2,6 @@ package openaicompat
 
 import (
 	"context"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -286,13 +285,11 @@ func (s *openAILiveTranscribeStream) SendPCM(ctx context.Context, pcm []byte) er
 	if len(pcm) == 0 {
 		return nil
 	}
-	if s.upsample {
-		pcm = pcmresample.UpsampleMicPCM16Mono(pcm)
+	body, err := pcmresample.AudioAppendEvent("input_audio_buffer.append", pcm, s.upsample)
+	if err != nil {
+		return err
 	}
-	return s.writeJSON(ctx, map[string]any{
-		"type":  "input_audio_buffer.append",
-		"audio": base64.StdEncoding.EncodeToString(pcm),
-	})
+	return s.conn.Write(ctx, websocket.MessageText, body)
 }
 
 // Finalize turns server VAD off — so no automatic commit can race the

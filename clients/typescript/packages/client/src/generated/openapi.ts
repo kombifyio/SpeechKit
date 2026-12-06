@@ -142,8 +142,10 @@ export interface paths {
         /**
          * Create browser admin session
          * @description Validates the standalone setup username/password when admin auth is
-         *     enabled and returns an HttpOnly signed session cookie. This endpoint is
-         *     unavailable when `admin_auth.enabled` is false.
+         *     enabled and returns an HttpOnly signed session cookie with its
+         *     JS-readable CSRF cookie. A cross-origin browser request is refused
+         *     with 403. This endpoint is unavailable when `admin_auth.enabled` is
+         *     false.
          */
         post: operations["createServerAdminSession"];
         delete?: never;
@@ -2678,7 +2680,7 @@ export interface operations {
             };
         };
         responses: {
-            /** @description Admin session cookie set. */
+            /** @description Admin session and CSRF cookies set. */
             200: {
                 headers: {
                     "Set-Cookie"?: string;
@@ -2687,6 +2689,13 @@ export interface operations {
                 content?: never;
             };
             401: components["responses"]["Unauthenticated"];
+            /** @description Cross-origin browser request refused. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             404: components["responses"]["BadRequest"];
         };
     };

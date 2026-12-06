@@ -6,18 +6,18 @@ import (
 	"crypto/rand"
 	"errors"
 	"fmt"
+	"strings"
 )
 
 // The envelope written to disk is
 //
 //	version(1) || nonce(12) || AES-256-GCM ciphertext+tag
 //
-// The version byte is authenticated as additional data, so a blob resealed
-// under a future format cannot be replayed as this one. It exists so a later
-// master-key rotation can add version 2 without guessing at the layout of the
-// files already on disk.
+// Version 2 authenticates the header and canonical secret name. Version 1
+// did not bind a name, so it cannot be migrated safely from an untrusted file:
+// the user must enter the credential again (or sign in again).
 const (
-	secretEnvelopeVersion = 1
+	secretEnvelopeVersion = 2
 	secretMasterKeyLen    = 32
 )
 
@@ -39,7 +39,7 @@ var (
 // sealSecret encrypts plaintext under a 32-byte master key. An empty payload
 // seals to an empty blob, matching the DPAPI backend so both platforms treat a
 // zero-length secret file the same way.
-func sealSecret(key, plaintext []byte) ([]byte, error) {
+func sealSecret(name string, key, plaintext []byte) ([]byte, error) {
 	if len(plaintext) == 0 {
 		return nil, nil
 	}
@@ -57,12 +57,12 @@ func sealSecret(key, plaintext []byte) ([]byte, error) {
 	envelope := make([]byte, 0, len(header)+len(nonce)+len(plaintext)+aead.Overhead())
 	envelope = append(envelope, header...)
 	envelope = append(envelope, nonce...)
-	return aead.Seal(envelope, nonce, plaintext, header), nil
+	return aead.Seal(envelope, nonce, plaintext, secretAAD(name, header)), nil
 }
 
 // openSecret decrypts an envelope produced by sealSecret. Errors are typed and
 // never carry plaintext, ciphertext or key bytes.
-func openSecret(key, envelope []byte) ([]byte, error) {
+func openSecret(name string, key, envelope []byte) ([]byte, error) {
 	if len(envelope) == 0 {
 		return nil, nil
 	}
@@ -72,6 +72,9 @@ func openSecret(key, envelope []byte) ([]byte, error) {
 	}
 
 	header := envelope[:1]
+	if header[0] == 1 {
+		return nil, fmt.Errorf("%w: legacy secrets are not name-bound; enter the credential or sign in again", errSecretEnvelopeVersion)
+	}
 	if header[0] != secretEnvelopeVersion {
 		return nil, fmt.Errorf("%w: %d", errSecretEnvelopeVersion, header[0])
 	}
@@ -80,7 +83,7 @@ func openSecret(key, envelope []byte) ([]byte, error) {
 	}
 
 	nonce := envelope[1 : 1+aead.NonceSize()]
-	plain, err := aead.Open(nil, nonce, envelope[1+aead.NonceSize():], header)
+	plain, err := aead.Open(nil, nonce, envelope[1+aead.NonceSize():], secretAAD(name, header))
 	if err != nil {
 		// cipher's message is deliberately dropped: it says nothing useful and
 		// keeping it out avoids ever printing envelope bytes.
@@ -102,4 +105,9 @@ func newSecretAEAD(key []byte) (cipher.AEAD, error) {
 		return nil, fmt.Errorf("secrets: aes-gcm: %w", err)
 	}
 	return aead, nil
+}
+
+func secretAAD(name string, header []byte) []byte {
+	aad := append([]byte(nil), header...)
+	return append(aad, []byte(strings.TrimSpace(name))...)
 }

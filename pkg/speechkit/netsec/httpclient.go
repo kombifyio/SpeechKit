@@ -13,17 +13,19 @@ import (
 	"github.com/kombifyio/SpeechKit/internal/dataprofilev1"
 )
 
-// Headers in this set are logged as the literal string "[REDACTED]" when
-// callers use RedactHeaders or the RedactedHeadersKey context value.
+// Credential headers are redacted in logs and removed when redirects leave
+// the original origin.
 var sensitiveHeaders = map[string]struct{}{
-	"authorization":        {},
-	"proxy-authorization":  {},
-	"x-api-key":            {},
-	"x-auth-token":         {},
-	"x-amz-security-token": {},
-	"cookie":               {},
-	"set-cookie":           {},
-	"x-goog-api-key":       {},
+	"authorization":             {},
+	"proxy-authorization":       {},
+	"x-api-key":                 {},
+	"api-key":                   {},
+	"ocp-apim-subscription-key": {},
+	"x-auth-token":              {},
+	"x-amz-security-token":      {},
+	"cookie":                    {},
+	"set-cookie":                {},
+	"x-goog-api-key":            {},
 }
 
 // ClientOptions configures a SpeechKit HTTP client.
@@ -154,7 +156,7 @@ func NewClient(opts ClientOptions) *http.Client {
 		Transport: &RedactingRoundTripper{Base: inner},
 		// Re-validate every redirect hop with the active option sets. Dial-time
 		// IP validation already guards each connection, but rejecting the
-		// redirect URL up front keeps http->https downgrades, userinfo
+		// redirect URL up front keeps https->http downgrades, userinfo
 		// smuggling, and public-host redirects out of the request path.
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			if len(via) >= 10 {
@@ -165,9 +167,47 @@ func NewClient(opts ClientOptions) *http.Client {
 					return fmt.Errorf("netsec: redirect target rejected: %w", err)
 				}
 			}
+			// net/http copies the initial headers again on each hop. Once a chain
+			// crosses an origin, never restore its credentials, even on a return
+			// to the original host or a later same-origin hop.
+			for _, previous := range via {
+				if !sameOrigin(previous.URL, req.URL) {
+					for name := range req.Header {
+						if isSensitiveHeader(name) {
+							delete(req.Header, name)
+						}
+					}
+					req.URL.User = nil
+					break
+				}
+			}
 			return nil
 		},
 	}
+}
+
+func sameOrigin(a, b *url.URL) bool {
+	return strings.EqualFold(a.Scheme, b.Scheme) &&
+		strings.EqualFold(a.Hostname(), b.Hostname()) && originPort(a) == originPort(b)
+}
+
+func originPort(u *url.URL) string {
+	if port := u.Port(); port != "" {
+		return port
+	}
+	if strings.EqualFold(u.Scheme, "https") {
+		return "443"
+	}
+	if strings.EqualFold(u.Scheme, "http") {
+		return "80"
+	}
+	return ""
+}
+
+func isSensitiveHeader(name string) bool {
+	name = strings.ToLower(name)
+	_, sensitive := sensitiveHeaders[name]
+	return sensitive || strings.HasSuffix(name, "-grant")
 }
 
 // activeValidations lists the option sets a dial or redirect must satisfy:
@@ -318,8 +358,7 @@ func (r *RedactingRoundTripper) RoundTrip(req *http.Request) (*http.Response, er
 func RedactHeaders(h http.Header) http.Header {
 	out := make(http.Header, len(h))
 	for k, vs := range h {
-		lk := strings.ToLower(k)
-		if _, sensitive := sensitiveHeaders[lk]; sensitive || strings.HasSuffix(lk, "-grant") {
+		if isSensitiveHeader(k) {
 			redacted := make([]string, len(vs))
 			for i := range vs {
 				redacted[i] = "[REDACTED]"

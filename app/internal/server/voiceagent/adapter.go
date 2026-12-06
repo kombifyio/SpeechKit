@@ -168,10 +168,10 @@ func (a *Adapter) voiceSegmentUsage(segment voiceBudgetSegment) VoiceUsage {
 // to send, or "" once the conversation may use media. Every failure leaves the
 // session without media; the final receipt settles the hold at zero.
 func (a *Adapter) activateVoiceBudget(ctx context.Context, lease *voiceBudgetLease) (code, message string) {
-	const unavailable, exhausted = "voice_budget_unavailable", "voice_budget_exhausted"
+	const unavailable, exhausted = "voice_budget_unavailable", "credits_exhausted"
 	failed := func(err error) (string, string) {
 		if errors.Is(err, ErrVoiceActivationExhausted) {
-			return exhausted, "Your voice minutes are used up. Nothing was started."
+			return exhausted, "Your AI credits are used up. Nothing was started."
 		}
 		return unavailable, "Voice minutes could not be activated."
 	}
@@ -238,8 +238,8 @@ func (a *Adapter) Run(parent context.Context) {
 	}()
 	if a.Session != nil && a.Session.VoiceBudget.ReservationID != "" {
 		if !time.Now().Before(time.Unix(a.Session.VoiceBudget.ExpiresAt, 0)) {
-			a.sendFatalError(parent, "voice_budget_exhausted", "Reserve new Voice quota before starting voice media.")
-			endReason = "voice_budget_exhausted"
+			a.sendFatalError(parent, "credits_exhausted", "Reserve AI credits before starting voice media.")
+			endReason = "credits_exhausted"
 			return
 		}
 		var expire context.CancelCauseFunc
@@ -321,8 +321,8 @@ func (a *Adapter) Run(parent context.Context) {
 	a.dialog.startedAtMs.Store(time.Now().UnixMilli())
 	if err != nil || ctx.Err() != nil || authorizationEnded() {
 		if budgetEnded() {
-			endReason = "voice_budget_exhausted"
-			a.sendFatalError(parent, "voice_budget_exhausted", "Reserve new Voice quota before starting voice media.")
+			endReason = "credits_exhausted"
+			a.sendFatalError(parent, "credits_exhausted", "Reserve AI credits before starting voice media.")
 		} else if authorizationEnded() {
 			endReason = "authorization_expired"
 			a.sendFatalError(parent, "auth_expired", "Start a new authorized voice session.")
@@ -622,8 +622,8 @@ func (a *Adapter) Run(parent context.Context) {
 	defer connectTimer.Stop()
 	if ctx.Err() != nil {
 		if budgetEnded() {
-			endReason = "voice_budget_exhausted"
-			a.sendFatalError(parent, "voice_budget_exhausted", "Reserve new Voice quota before starting voice media.")
+			endReason = "credits_exhausted"
+			a.sendFatalError(parent, "credits_exhausted", "Reserve AI credits before starting voice media.")
 		} else if authorizationEnded() {
 			endReason = "authorization_expired"
 			a.sendFatalError(parent, "auth_expired", "Start a new authorized voice session.")
@@ -635,8 +635,8 @@ func (a *Adapter) Run(parent context.Context) {
 		cancel()
 		a.closeProvider()
 		if budgetEnded() {
-			endReason = "voice_budget_exhausted"
-			a.sendFatalError(parent, "voice_budget_exhausted", "Reserve new Voice quota before starting voice media.")
+			endReason = "credits_exhausted"
+			a.sendFatalError(parent, "credits_exhausted", "Reserve AI credits before starting voice media.")
 		} else if authorizationEnded() {
 			endReason = "authorization_expired"
 			a.sendFatalError(parent, "auth_expired", "Start a new authorized voice session.")
@@ -669,7 +669,7 @@ func (a *Adapter) Run(parent context.Context) {
 	connectTimer.Stop()
 	if ctx.Err() != nil {
 		if budgetEnded() {
-			endReason = "voice_budget_exhausted"
+			endReason = "credits_exhausted"
 		} else if authorizationEnded() {
 			endReason = "authorization_expired"
 		}
@@ -746,7 +746,7 @@ func (a *Adapter) Run(parent context.Context) {
 		// frame already carries); a fatal error frame sent before still
 		// wins (Adapter.endReason).
 		if budgetEnded() {
-			endReason = "voice_budget_exhausted"
+			endReason = "credits_exhausted"
 		} else if authorizationEnded() {
 			endReason = "authorization_expired"
 		} else if parent.Err() != nil {
@@ -758,7 +758,7 @@ func (a *Adapter) Run(parent context.Context) {
 		}
 	case <-ctx.Done():
 		if budgetEnded() {
-			endReason = "voice_budget_exhausted"
+			endReason = "credits_exhausted"
 		} else if authorizationEnded() {
 			endReason = "authorization_expired"
 		} else {

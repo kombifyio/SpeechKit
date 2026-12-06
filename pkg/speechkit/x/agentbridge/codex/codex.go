@@ -109,6 +109,9 @@ func (b *Bridge) Status(ctx context.Context) agentbridge.Status {
 		if errors.Is(err, errBinaryNotNative) {
 			st.Detail = "Codex was found only as a script launcher — set agent_bridge.codex.binary_path to the absolute path of codex.exe"
 		}
+		if errors.Is(err, errBinaryNotLocal) {
+			st.Detail = "Codex was found outside a local volume — install it on this computer, or set agent_bridge.codex.binary_path to a local path"
+		}
 		b.logger.Warn("agentbridge: codex binary not usable", "err", err)
 		return st
 	}

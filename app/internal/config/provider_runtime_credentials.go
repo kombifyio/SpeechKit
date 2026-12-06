@@ -186,6 +186,11 @@ func ResolveProviderCredentialValue(cfg *Config, target string) (string, string,
 			// or the secret store is never used.
 			return "", envName, nil
 		}
+		if err := CheckFoundryCredentialEndpoint(cfg, envName); err != nil {
+			// The resource key belongs to the endpoint it was entered for.
+			// Another endpoint does not get it.
+			return "", envName, err
+		}
 		return strings.TrimSpace(ResolveSecret(envName)), envName, nil
 	case "huggingface":
 		token, _, err := ResolveHuggingFaceToken(cfg)
@@ -292,6 +297,16 @@ func ProviderCredentialStatusFor(cfg *Config, target string) ProviderCredentialS
 	status.HasStoredSecret = tokenStatus.HasUserToken || tokenStatus.HasInstallToken
 	status.Source = string(tokenStatus.ActiveSource)
 	status.Available = tokenStatus.ActiveSource != secrets.TokenSourceNone
+
+	if target == "foundry" && status.Available {
+		// A resource key that belongs to another endpoint is stored but not
+		// usable here: the settings must not offer it as a working key.
+		if err := CheckFoundryCredentialEndpoint(cfg, status.EnvName); err != nil {
+			status.Available = false
+			status.Source = string(secrets.TokenSourceNone)
+			return status
+		}
+	}
 
 	if !status.Available {
 		if value, envName, err := ResolveProviderCredentialValue(cfg, target); err == nil && strings.TrimSpace(value) != "" {

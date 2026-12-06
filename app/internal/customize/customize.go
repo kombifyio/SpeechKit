@@ -6,6 +6,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"sync"
 	"text/template"
 
 	"github.com/kombifyio/SpeechKit/pkg/speechkit"
@@ -419,10 +420,50 @@ func compileReplacement(replacement speechcustomize.Replacement) (*regexp.Regexp
 	if !replacement.Match.CaseSensitive {
 		pattern = `(?i)` + pattern
 	}
-	re, err := regexp.Compile(pattern)
+	re, err := compileReplacementPattern(pattern)
 	if err != nil {
 		return nil, fmt.Errorf("customize: compile replacement %q: %w", replacement.ID, err)
 	}
+	return re, nil
+}
+
+// Compiled replacement patterns are shared: Apply and CompileApplier run for
+// every transcript, and recompiling each dictionary entry dominated their
+// cost. A *regexp.Regexp is safe for concurrent use, and no caller here uses
+// its one mutating method (Longest), so a cached pattern behaves exactly like
+// a freshly compiled one. The cache is bounded by entry count and pattern
+// length; it is emptied when full, and a pattern that fails to compile is
+// never cached, so the error path is unchanged.
+const (
+	maxCachedReplacementPatterns     = 4096
+	maxCachedReplacementPatternBytes = 1024
+)
+
+var replacementPatterns = struct {
+	mu sync.RWMutex
+	m  map[string]*regexp.Regexp
+}{m: make(map[string]*regexp.Regexp)}
+
+func compileReplacementPattern(pattern string) (*regexp.Regexp, error) {
+	if len(pattern) > maxCachedReplacementPatternBytes {
+		return regexp.Compile(pattern)
+	}
+	replacementPatterns.mu.RLock()
+	re, ok := replacementPatterns.m[pattern]
+	replacementPatterns.mu.RUnlock()
+	if ok {
+		return re, nil
+	}
+	re, err := regexp.Compile(pattern)
+	if err != nil {
+		return nil, err
+	}
+	replacementPatterns.mu.Lock()
+	if len(replacementPatterns.m) >= maxCachedReplacementPatterns {
+		clear(replacementPatterns.m)
+	}
+	replacementPatterns.m[pattern] = re
+	replacementPatterns.mu.Unlock()
 	return re, nil
 }
 

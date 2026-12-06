@@ -166,7 +166,7 @@ func TestRegisteredSessionEndsAtEarliestAuthorizationExpiry(t *testing.T) {
 			beforeStart := first == "lease before start" || first == "budget before start"
 			failureCode, endReason := "auth_expired", "authorization_expired"
 			if budget {
-				failureCode, endReason = "voice_budget_exhausted", "voice_budget_exhausted"
+				failureCode, endReason = "credits_exhausted", "credits_exhausted"
 			}
 			if !beforeStart {
 				sendStart(t, conn, StartFrame{})

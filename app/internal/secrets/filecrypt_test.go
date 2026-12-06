@@ -26,14 +26,14 @@ func TestSealSecretRoundTrips(t *testing.T) {
 		"long":             strings.Repeat("token-", 512),
 	} {
 		t.Run(name, func(t *testing.T) {
-			envelope, err := sealSecret(key, []byte(plaintext))
+			envelope, err := sealSecret("api-key", key, []byte(plaintext))
 			if err != nil {
 				t.Fatalf("sealSecret: %v", err)
 			}
 			if bytes.Contains(envelope, []byte(plaintext)) {
 				t.Fatal("envelope leaked the plaintext")
 			}
-			plain, err := openSecret(key, envelope)
+			plain, err := openSecret("api-key", key, envelope)
 			if err != nil {
 				t.Fatalf("openSecret: %v", err)
 			}
@@ -45,11 +45,11 @@ func TestSealSecretRoundTrips(t *testing.T) {
 func TestSealSecretUsesAFreshNoncePerCall(t *testing.T) {
 	key := testMasterKey(0x22)
 
-	first, err := sealSecret(key, []byte("same-secret"))
+	first, err := sealSecret("api-key", key, []byte("same-secret"))
 	if err != nil {
 		t.Fatalf("sealSecret: %v", err)
 	}
-	second, err := sealSecret(key, []byte("same-secret"))
+	second, err := sealSecret("api-key", key, []byte("same-secret"))
 	if err != nil {
 		t.Fatalf("sealSecret: %v", err)
 	}
@@ -61,11 +61,11 @@ func TestSealSecretUsesAFreshNoncePerCall(t *testing.T) {
 func TestSealSecretTreatsEmptyPayloadLikeDPAPI(t *testing.T) {
 	key := testMasterKey(0x33)
 
-	envelope, err := sealSecret(key, nil)
+	envelope, err := sealSecret("api-key", key, nil)
 	if err != nil || envelope != nil {
 		t.Fatalf("sealSecret(empty) = (%v, %v), want nil nil", envelope, err)
 	}
-	plain, err := openSecret(key, nil)
+	plain, err := openSecret("api-key", key, nil)
 	if err != nil || plain != nil {
 		t.Fatalf("openSecret(empty) = (%v, %v), want nil nil", plain, err)
 	}
@@ -73,7 +73,7 @@ func TestSealSecretTreatsEmptyPayloadLikeDPAPI(t *testing.T) {
 
 func TestOpenSecretRejectsUnusableEnvelopes(t *testing.T) {
 	key := testMasterKey(0x44)
-	envelope, err := sealSecret(key, []byte("secret-value"))
+	envelope, err := sealSecret("api-key", key, []byte("secret-value"))
 	if err != nil {
 		t.Fatalf("sealSecret: %v", err)
 	}
@@ -100,7 +100,7 @@ func TestOpenSecretRejectsUnusableEnvelopes(t *testing.T) {
 		"oversize open key": {key: append(append([]byte(nil), key...), 0x00), envelope: envelope, want: errSecretKeySize},
 	} {
 		t.Run(name, func(t *testing.T) {
-			plain, err := openSecret(tc.key, tc.envelope)
+			plain, err := openSecret("api-key", tc.key, tc.envelope)
 			if !errors.Is(err, tc.want) {
 				t.Fatalf("openSecret error = %v, want %v", err, tc.want)
 			}
@@ -118,7 +118,7 @@ func TestSealSecretRejectsBadMasterKeySizes(t *testing.T) {
 		"long":  append(testMasterKey(0x77), 0x00),
 	} {
 		t.Run(name, func(t *testing.T) {
-			envelope, err := sealSecret(key, []byte("secret-value"))
+			envelope, err := sealSecret("api-key", key, []byte("secret-value"))
 			if !errors.Is(err, errSecretKeySize) {
 				t.Fatalf("sealSecret error = %v, want errSecretKeySize", err)
 			}
@@ -131,17 +131,47 @@ func TestSealSecretRejectsBadMasterKeySizes(t *testing.T) {
 
 func TestSecretEnvelopeErrorsCarryNoSecretMaterial(t *testing.T) {
 	key := testMasterKey(0x88)
-	envelope, err := sealSecret(key, []byte("secret-value"))
+	envelope, err := sealSecret("api-key", key, []byte("secret-value"))
 	if err != nil {
 		t.Fatalf("sealSecret: %v", err)
 	}
 
-	_, openErr := openSecret(testMasterKey(0x99), envelope)
+	_, openErr := openSecret("api-key", testMasterKey(0x99), envelope)
 	if openErr == nil {
 		t.Fatal("openSecret accepted the wrong master key")
 	}
 	message := openErr.Error()
 	if strings.Contains(message, "secret-value") || strings.Contains(message, string(key)) {
 		t.Fatal("error message leaked secret material")
+	}
+}
+
+func TestSecretEnvelopeBindsCanonicalName(t *testing.T) {
+	key := testMasterKey(0x42)
+	envelope, err := sealSecret(" named-secret:ONE ", key, []byte("credential"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	plain, err := openSecret("named-secret:ONE", key, envelope)
+	if err != nil || string(plain) != "credential" {
+		t.Fatalf("canonical name round trip: %v", err)
+	}
+	if plain, err := openSecret("named-secret:TWO", key, envelope); !errors.Is(err, errSecretEnvelopeCorrupt) || plain != nil {
+		t.Fatalf("ciphertext substitution accepted: %v", err)
+	}
+	// A real v1 ciphertext is still not trustworthy under any secret name.
+	aead, err := newSecretAEAD(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	nonce := make([]byte, aead.NonceSize())
+	legacy := append([]byte{1}, nonce...)
+	legacy = aead.Seal(legacy, nonce, []byte("credential"), []byte{1})
+	if plain, err := openSecret("named-secret:ONE", key, legacy); !errors.Is(err, errSecretEnvelopeVersion) || plain != nil {
+		t.Fatalf("unbound legacy envelope accepted: %v", err)
+	}
+	legacy[0] = secretEnvelopeVersion
+	if _, err := openSecret("named-secret:ONE", key, legacy); !errors.Is(err, errSecretEnvelopeCorrupt) {
+		t.Fatalf("rewritten legacy header accepted: %v", err)
 	}
 }

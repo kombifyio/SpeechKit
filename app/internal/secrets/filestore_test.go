@@ -42,10 +42,10 @@ func mustSecretFilePath(t *testing.T, name string) string {
 func TestFileStoreRoundTripsThroughInjectedProtection(t *testing.T) {
 	redirectSecretsDir(t)
 	store := &fileStore{
-		protect: func(data []byte) ([]byte, error) {
+		protect: func(_ string, data []byte) ([]byte, error) {
 			return append([]byte("protected:"), data...), nil
 		},
-		unprotect: func(data []byte) ([]byte, error) {
+		unprotect: func(_ string, data []byte) ([]byte, error) {
 			return bytes.TrimPrefix(data, []byte("protected:")), nil
 		},
 	}
@@ -83,10 +83,10 @@ func TestFileStorePropagatesProtectionErrors(t *testing.T) {
 	protectErr := errors.New("protect failed")
 	unprotectErr := errors.New("unprotect failed")
 	store := &fileStore{
-		protect: func([]byte) ([]byte, error) {
+		protect: func(string, []byte) ([]byte, error) {
 			return nil, protectErr
 		},
-		unprotect: func([]byte) ([]byte, error) {
+		unprotect: func(string, []byte) ([]byte, error) {
 			return nil, unprotectErr
 		},
 	}
@@ -113,5 +113,30 @@ func TestSecretFileNameSanitizesUnsafeNames(t *testing.T) {
 	got := secretFileName("../unsafe")
 	if !strings.HasPrefix(got, "secret-") || !strings.HasSuffix(got, ".bin") || strings.Contains(got, "..") {
 		t.Fatalf("unsafe secret file name = %q", got)
+	}
+}
+
+func TestFileStoreRejectsSwappedNameBoundFiles(t *testing.T) {
+	redirectSecretsDir(t)
+	key := testMasterKey(0x31)
+	store := &fileStore{
+		protect:   func(name string, data []byte) ([]byte, error) { return sealSecret(name, key, data) },
+		unprotect: func(name string, data []byte) ([]byte, error) { return openSecret(name, key, data) },
+	}
+	if err := store.Store(" named-secret:ONE ", "credential"); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok, err := store.Load("named-secret:ONE"); err != nil || !ok {
+		t.Fatalf("canonical read: %v", err)
+	}
+	raw, err := os.ReadFile(mustSecretFilePath(t, "named-secret:ONE"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(mustSecretFilePath(t, "named-secret:TWO"), raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if value, ok, err := store.Load("named-secret:TWO"); !errors.Is(err, errSecretEnvelopeCorrupt) || ok || value != "" {
+		t.Fatalf("swapped file accepted: %v", err)
 	}
 }

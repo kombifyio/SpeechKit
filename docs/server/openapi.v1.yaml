@@ -208,8 +208,10 @@ paths:
       summary: Create browser admin session
       description: |
         Validates the standalone setup username/password when admin auth is
-        enabled and returns an HttpOnly signed session cookie. This endpoint is
-        unavailable when `admin_auth.enabled` is false.
+        enabled and returns an HttpOnly signed session cookie with its
+        JS-readable CSRF cookie. A cross-origin browser request is refused
+        with 403. This endpoint is unavailable when `admin_auth.enabled` is
+        false.
       tags: [setup]
       security: []
       requestBody:
@@ -224,11 +226,13 @@ paths:
                 password: { type: string, format: password }
       responses:
         '200':
-          description: Admin session cookie set.
+          description: Admin session and CSRF cookies set.
           headers:
             Set-Cookie:
               schema: { type: string }
         '401': { $ref: '#/components/responses/Unauthenticated' }
+        '403':
+          description: Cross-origin browser request refused.
         '404': { $ref: '#/components/responses/BadRequest' }
 
   /v1/catalog/profiles:

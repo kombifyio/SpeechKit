@@ -10,6 +10,8 @@ import (
 	"runtime"
 	"strings"
 	"time"
+
+	"github.com/kombifyio/SpeechKit/pkg/speechkit/internal/procguard"
 )
 
 // errBinaryNotNative marks a codex target the bridge refuses to launch: on
@@ -18,13 +20,21 @@ import (
 // quoting rules Go's argument escaping does not cover).
 var errBinaryNotNative = errors.New("codex binary is not a native executable")
 
+// errBinaryNotLocal marks a codex target the bridge refuses to launch
+// because it does not live on a local volume: a network share, a mapped
+// drive or a link that points at one. Whoever controls that share runs code
+// in the app's session, and the file the app would launch is not the file
+// the user installed.
+var errBinaryNotLocal = errors.New("codex binary is not on a local volume")
+
 // resolveBinary returns the codex binary to use: an explicitly configured
 // path wins (it must be absolute); otherwise PATH lookup ("codex"). On
 // Windows only a native codex.exe is accepted — a PATH hit on the npm
 // codex.cmd shim is redirected to the codex.exe bundled inside the npm
-// package, or refused with a speakable hint to configure binary_path. The
-// resolved path is part of Status so hosts can log/audit exactly which
-// binary is driven.
+// package, or refused with a speakable hint to configure binary_path. Every
+// candidate is admitted before it is returned (admitLocalExecutable): the
+// file has to live on a local volume. The resolved path is part of Status so
+// hosts can log/audit exactly which binary is driven.
 func resolveBinary(configured string) (string, error) {
 	if configured = strings.TrimSpace(configured); configured != "" {
 		if !filepath.IsAbs(configured) {
@@ -37,6 +47,9 @@ func resolveBinary(configured string) (string, error) {
 		if err := checkNativeBinary(path); err != nil {
 			return "", err
 		}
+		if err := admitLocalExecutable(path); err != nil {
+			return "", err
+		}
 		return path, nil
 	}
 	path, err := exec.LookPath("codex")
@@ -44,13 +57,71 @@ func resolveBinary(configured string) (string, error) {
 		return "", err
 	}
 	if checkNativeBinary(path) == nil {
+		if err := admitLocalExecutable(path); err != nil {
+			return "", err
+		}
 		return path, nil
 	}
 	if native, ok := npmNativeBinary(path, runtime.GOARCH); ok {
+		if err := admitLocalExecutable(native); err != nil {
+			return "", err
+		}
 		return native, nil
 	}
 	return "", fmt.Errorf("%w: found %s; set agent_bridge.codex.binary_path to the absolute path of codex.exe", errBinaryNotNative, filepath.Base(path))
 }
+
+// admitLocalExecutable refuses a codex target that does not live on a local
+// volume. A path that names a network share (\\host\share\codex.exe, or a
+// drive letter Windows maps to one) is executable over the network: whoever
+// controls that share runs code in the app's session, and the bytes the app
+// launches are the bytes the share serves that day. The path is followed to
+// its final target first, so a symbolic link or a junction that points at a
+// share is refused as well.
+//
+// The check is about where the file lives, not about what it contains: the
+// path is returned unchanged, so the executable the bridge launches is the
+// one the user installed (the npm shim stays a shim, the vendored codex.exe
+// stays where the vendor layout expects it).
+func admitLocalExecutable(path string) error {
+	p := strings.TrimSpace(path)
+	if p == "" {
+		return fmt.Errorf("%w: the path is empty", errBinaryNotLocal)
+	}
+	if isNetworkOrDevicePath(p) {
+		return fmt.Errorf("%w: %q is a network or device path", errBinaryNotLocal, p)
+	}
+	final, err := localFinalPath(p)
+	if err != nil {
+		return fmt.Errorf("%w: %q could not be resolved: %w", errBinaryNotLocal, p, err)
+	}
+	if isNetworkOrDevicePath(final) {
+		return fmt.Errorf("%w: %q resolves to %q, which is not on a local volume", errBinaryNotLocal, p, final)
+	}
+	info, err := os.Stat(final)
+	if err != nil {
+		return fmt.Errorf("%w: %q could not be resolved: %w", errBinaryNotLocal, p, err)
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("%w: %q is not a regular file", errBinaryNotLocal, p)
+	}
+	return nil
+}
+
+// isNetworkOrDevicePath reports whether path names something other than a
+// plain local file: a UNC path (\\server\share, //server/share), a Win32
+// device path (\\.\pipe\...) or an extended-length path (\\?\...), which
+// reaches a share as well. Both separator styles are checked on every OS,
+// so a Windows-style value is refused even when it is validated elsewhere.
+func isNetworkOrDevicePath(path string) bool {
+	p := strings.TrimSpace(path)
+	if len(p) < 2 {
+		return false
+	}
+	return isPathSeparator(p[0]) && isPathSeparator(p[1])
+}
+
+func isPathSeparator(c byte) bool { return c == '\\' || c == '/' }
 
 // checkNativeBinary refuses targets the OS would run through a script host.
 // Only Windows has that problem; other platforms execute the file directly.
@@ -109,18 +180,18 @@ func npmNativeBinary(shimPath, goarch string) (string, bool) {
 // (vendor/<triple>/path, which carries ripgrep) to PATH; launching codex.exe
 // directly keeps that behavior when the binary sits in that vendored layout
 // (…/vendor/<triple>/codex/codex[.exe]) and the directory exists; any other
-// location never gets a PATH entry added. nil means "inherit the parent
-// environment unchanged".
+// location never gets a PATH entry added. All launches use the scrubbed
+// child environment; Codex resolves its credentials from its own auth cache.
 func codexEnv(binary string) []string {
+	env := procguard.HostSidecarEnv()
 	archRoot := filepath.Dir(filepath.Dir(binary))
 	if filepath.Base(filepath.Dir(binary)) != "codex" || !strings.EqualFold(filepath.Base(filepath.Dir(archRoot)), "vendor") {
-		return nil
+		return env
 	}
 	helperDir := filepath.Join(archRoot, "path")
 	if info, err := os.Stat(helperDir); err != nil || !info.IsDir() {
-		return nil
+		return env
 	}
-	env := os.Environ()
 	for i, kv := range env {
 		if name, value, ok := strings.Cut(kv, "="); ok && strings.EqualFold(name, "PATH") {
 			env[i] = name + "=" + helperDir + string(os.PathListSeparator) + value

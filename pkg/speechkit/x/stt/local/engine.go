@@ -162,7 +162,7 @@ func validateModel(engine runtimeEngine, modelPath string) error {
 
 // serverArgs returns the command line of engine's server listening on port,
 // and the working directory the child runs in ("" means the binary's own).
-func serverArgs(engine runtimeEngine, modelPath string, port, threads int, identity *serverIdentity, gpu string) (args []string, dir string) {
+func serverArgs(engine runtimeEngine, modelPath string, port, threads int, identity *serverIdentity, gpu, requestPath string) (args []string, dir string) {
 	if engine == engineSherpa {
 		// The sidecar is a Go program: it receives argv as UTF-16 on Windows
 		// and converts paths for the native runtime itself, so a non-ASCII
@@ -188,6 +188,7 @@ func serverArgs(engine runtimeEngine, modelPath string, port, threads int, ident
 		"--port", fmt.Sprint(port),
 		"--threads", fmt.Sprint(threads),
 		"--inference-path", "/v1/audio/transcriptions",
+		"--request-path", requestPath,
 	}
 	if identity != nil {
 		args = append(args, "--public", identity.publicArg)

@@ -57,8 +57,9 @@ type ConfigOptions struct {
 	// EventLogEnabled mirrors records to the product's Windows Event Log
 	// source (productid DisplayName). No-op on non-Windows.
 	EventLogEnabled bool
-	// OTLPEndpoint is the host:port of the OTLP HTTP log receiver. Empty
-	// disables the OTLP sink.
+	// OTLPEndpoint is the host:port or URL of the OTLP log receiver. TLS
+	// is the default; plaintext requires an explicit http:// loopback URL.
+	// Empty disables the OTLP sink.
 	OTLPEndpoint string
 	// OTLPCertFile and OTLPKeyFile enable mTLS for the OTLP sink when both
 	// are non-empty. OTLPCAFile is optional and adds to the root CA pool.

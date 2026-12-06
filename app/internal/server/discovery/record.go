@@ -2,6 +2,10 @@ package discovery
 
 import (
 	"net"
+	"net/url"
+	"unicode"
+
+	"github.com/kombifyio/SpeechKit/pkg/speechkit/netsec"
 	"strconv"
 	"strings"
 
@@ -44,8 +48,8 @@ func ParseTXT(instanceName string, lines []string) (Record, bool) {
 		}
 		attrs[key] = line[eq+1:]
 	}
-	url := strings.TrimSpace(attrs["url"])
-	if url == "" {
+	serverURL := attrs["url"]
+	if !validDiscoveryURL(serverURL) {
 		return Record{}, false
 	}
 	var modes []string
@@ -60,7 +64,7 @@ func ParseTXT(instanceName string, lines []string) (Record, bool) {
 	}
 	return Record{
 		InstanceName: instanceName,
-		URL:          url,
+		URL:          serverURL,
 		Modes:        modes,
 		Version:      strings.TrimSpace(attrs["version"]),
 		ID:           id,
@@ -75,6 +79,14 @@ func recordFromEntry(e *mdns.ServiceEntry) (Record, bool) {
 	if rec, ok := ParseTXT(name, e.InfoFields); ok {
 		return rec, true
 	}
+	// A malformed advertisement must not bypass TXT validation via the
+	// address fallback. Only entries without a URL may use it.
+	for _, line := range e.InfoFields {
+		key, _, ok := strings.Cut(line, "=")
+		if ok && strings.EqualFold(strings.TrimSpace(key), "url") {
+			return Record{}, false
+		}
+	}
 	host := ""
 	if e.AddrV4 != nil && !e.AddrV4.IsUnspecified() {
 		host = e.AddrV4.String()
@@ -84,10 +96,9 @@ func recordFromEntry(e *mdns.ServiceEntry) (Record, bool) {
 	if host == "" || e.Port <= 0 {
 		return Record{}, false
 	}
-	return Record{
-		InstanceName: name,
-		URL:          "http://" + net.JoinHostPort(host, strconv.Itoa(e.Port)),
-	}, true
+	lines := append([]string(nil), e.InfoFields...)
+	lines = append(lines, "url=http://"+net.JoinHostPort(host, strconv.Itoa(e.Port)))
+	return ParseTXT(name, lines)
 }
 
 func instanceName(fqdn string) string {
@@ -100,4 +111,54 @@ func instanceName(fqdn string) string {
 		return fqdn
 	}
 	return name
+}
+
+// Discovery is a LAN source, so HTTP and private hosts are intentional.
+// Dial-time scope enforcement remains the client's responsibility.
+func validDiscoveryURL(raw string) bool {
+	if raw != strings.TrimSpace(raw) || strings.Contains(raw, "#") {
+		return false
+	}
+	decoded, err := url.PathUnescape(raw)
+	if err != nil || strings.ContainsFunc(decoded, unicode.IsControl) {
+		return false
+	}
+	if err := netsec.ValidateProviderURL(raw, netsec.ValidationOptions{AllowHTTP: true, AllowLoopback: true, AllowPrivate: true}); err != nil {
+		return false
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Opaque != "" {
+		return false
+	}
+	if strings.HasSuffix(u.Host, ":") {
+		return false
+	}
+	if port := u.Port(); port != "" {
+		n, err := strconv.Atoi(port)
+		if err != nil || n < 1 || n > 65535 {
+			return false
+		}
+	}
+	host := u.Hostname()
+	if ip := net.ParseIP(host); ip != nil {
+		return !ip.IsUnspecified() && !ip.IsMulticast()
+	}
+	if strings.HasPrefix(u.Host, "[") || (strings.Contains(u.Host, ":") && u.Port() == "") {
+		return false
+	}
+	host = strings.TrimSuffix(host, ".")
+	if len(host) == 0 || len(host) > 253 {
+		return false
+	}
+	for _, label := range strings.Split(host, ".") {
+		if len(label) == 0 || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
+			return false
+		}
+		for _, c := range label {
+			if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-') {
+				return false
+			}
+		}
+	}
+	return true
 }

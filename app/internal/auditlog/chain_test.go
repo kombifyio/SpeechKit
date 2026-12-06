@@ -2,8 +2,12 @@ package auditlog
 
 import (
 	"context"
+	"encoding/pem"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -152,5 +156,135 @@ func TestChain_KeylessStillChains(t *testing.T) {
 	recs := readChain(t, dir)
 	if idx, err := VerifyChain(recs, nil, ""); idx != -1 {
 		t.Fatalf("keyless chain should verify with a nil key: %d %v", idx, err)
+	}
+}
+
+func TestOTLPVerifiedTLSWithoutClientCertificate(t *testing.T) {
+	requests := make(chan *http.Request, 4)
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests <- r
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
+	caFile := filepath.Join(t.TempDir(), "ca.pem")
+	if err := os.WriteFile(caFile, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: server.Certificate().Raw}), 0600); err != nil {
+		t.Fatal(err)
+	}
+	// Environment configuration must not downgrade an explicitly configured sink.
+	t.Setenv("OTEL_EXPORTER_OTLP_ENDPOINT", "http://127.0.0.1:4318")
+	t.Setenv("OTEL_EXPORTER_OTLP_LOGS_ENDPOINT", "http://127.0.0.1:4318")
+	for _, tc := range []struct {
+		name, endpoint, ca string
+		allowed            bool
+	}{
+		{"trusted TLS default", strings.TrimPrefix(server.URL, "https://"), caFile, true},
+		{"untrusted server", strings.TrimPrefix(server.URL, "https://"), "", false},
+		{"wrong hostname", strings.Replace(server.URL, "127.0.0.1", "localhost", 1), caFile, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := ConfigureOTLP(tc.endpoint, "", "", tc.ca); err != nil {
+				t.Fatal(err)
+			}
+			defer ShutdownOTLP()
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			err := otlpSink().Forward(ctx, Record{Event: EventProviderSelected, Outcome: OutcomeSuccess})
+			if tc.allowed {
+				if err != nil {
+					t.Fatal(err)
+				}
+				select {
+				case req := <-requests:
+					if req.TLS == nil || req.URL.Path != "/v1/logs" {
+						t.Fatalf("unexpected export: TLS=%v path=%s", req.TLS != nil, req.URL.Path)
+					}
+				default:
+					t.Fatal("no audit record received")
+				}
+			} else {
+				if err == nil {
+					t.Fatal("unverified TLS server accepted audit record")
+				}
+				select {
+				case <-requests:
+					t.Fatal("audit record leaked to unverified server")
+				default:
+				}
+			}
+		})
+	}
+}
+
+func TestOTLPPlaintextRequiresExplicitLoopbackEndpoint(t *testing.T) {
+	requests := make(chan struct{}, 2)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests <- struct{}{}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
+	for _, tc := range []struct {
+		name, endpoint string
+		allowed        bool
+	}{
+		{"implicit loopback uses TLS", strings.TrimPrefix(server.URL, "http://"), false},
+		{"explicit loopback HTTP", server.URL, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := ConfigureOTLP(tc.endpoint, "", "", ""); err != nil {
+				t.Fatal(err)
+			}
+			defer ShutdownOTLP()
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			err := otlpSink().Forward(ctx, Record{Event: EventProviderSelected, Outcome: OutcomeSuccess})
+			if (err == nil) != tc.allowed {
+				t.Fatalf("export = %v, allowed = %v", err, tc.allowed)
+			}
+			select {
+			case <-requests:
+				if !tc.allowed {
+					t.Fatal("implicit plaintext export")
+				}
+			default:
+				if tc.allowed {
+					t.Fatal("explicit loopback export missing")
+				}
+			}
+		})
+	}
+	for _, endpoint := range []string{"http://example.com:4318", "http://192.168.1.1:4318", "http://[::]:4318", "ftp://127.0.0.1:4318", "https://user:pass@example.com"} {
+		if err := ConfigureOTLP(endpoint, "", "", ""); err == nil {
+			t.Errorf("unsafe endpoint accepted: %s", endpoint)
+		}
+	}
+	if err := ConfigureOTLP("localhost:4318", "cert.pem", "", ""); err == nil {
+		t.Fatal("partial mTLS configuration accepted")
+	}
+	if err := ConfigureOTLP(server.URL, "", "", "ca.pem"); err == nil {
+		t.Fatal("TLS configuration accepted with plaintext")
+	}
+}
+
+func TestOTLPDoesNotFollowCollectorRedirects(t *testing.T) {
+	received := make(chan struct{}, 1)
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { received <- struct{}{} }))
+	defer target.Close()
+	collector := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, target.URL, http.StatusTemporaryRedirect)
+	}))
+	defer collector.Close()
+	if err := ConfigureOTLP(collector.URL, "", "", ""); err != nil {
+		t.Fatal(err)
+	}
+	defer ShutdownOTLP()
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if err := otlpSink().Forward(ctx, Record{Event: EventProviderSelected}); err == nil {
+		t.Fatal("redirect reported as accepted export")
+	}
+	select {
+	case <-received:
+		t.Fatal("audit record followed redirect")
+	default:
 	}
 }

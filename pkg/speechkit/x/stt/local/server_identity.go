@@ -102,11 +102,11 @@ func newServerIdentity() (*serverIdentity, error) {
 	return id, nil
 }
 
-// confirm checks that baseURL serves this start's nonce. A nil identity (the
-// platform could not set one up) confirms nothing and accepts.
+// confirm checks that baseURL serves this start's nonce. A missing identity
+// cannot prove ownership of the listener and must fail closed.
 func (id *serverIdentity) confirm(ctx context.Context, client *http.Client, baseURL string) error {
 	if id == nil {
-		return nil
+		return errForeignListener
 	}
 	probeCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()

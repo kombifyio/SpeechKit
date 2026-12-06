@@ -301,6 +301,7 @@ func serverMiddlewareChain(ctx context.Context, cfg *config.Config, app *App) (f
 			// in-process hosts, future helper binaries).
 			RequireAuthenticatedMode: !security.IsLoopbackListenAddr(cfg.Server.ListenAddr),
 			TrustedProxyCIDRs:        cfg.Server.TrustedProxyCIDRs,
+			PublicURLProvider:        func() string { return serverPublicURL(app) },
 			OIDCVerifier:             oidcVerifier,
 			DeviceTokenVerifier:      deviceTokenVerifier,
 		}),

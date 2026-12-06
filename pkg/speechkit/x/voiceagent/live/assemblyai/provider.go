@@ -13,6 +13,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/kombifyio/SpeechKit/pkg/speechkit/internal/pcmresample"
 	"github.com/kombifyio/SpeechKit/pkg/speechkit/provideropts"
 	"github.com/kombifyio/SpeechKit/pkg/speechkit/voiceagent/live"
 	"io"
@@ -124,11 +125,11 @@ func (p *Provider) SendAudio(chunk []byte) error {
 	if p.snapshotSessionID() == "" {
 		return fmt.Errorf("assemblyai agent: %w", live.ErrSessionNotReady)
 	}
-	encoded := base64.StdEncoding.EncodeToString(live.UpsampleMicPCM16Mono(chunk))
-	return p.sendJSON(context.Background(), conn, map[string]any{
-		"type":  "input.audio",
-		"audio": encoded,
-	})
+	body, err := pcmresample.AudioAppendEvent("input.audio", chunk, true)
+	if err != nil {
+		return fmt.Errorf("assemblyai agent: marshal frame: %w", err)
+	}
+	return p.writeFrame(context.Background(), conn, body)
 }
 
 // SendAudioStreamEnd is a no-op: the Voice Agent detects turn ends
@@ -453,6 +454,10 @@ func (p *Provider) sendJSON(ctx context.Context, conn *websocket.Conn, v any) er
 	if err != nil {
 		return fmt.Errorf("assemblyai agent: marshal frame: %w", err)
 	}
+	return p.writeFrame(ctx, conn, body)
+}
+
+func (p *Provider) writeFrame(ctx context.Context, conn *websocket.Conn, body []byte) error {
 	writeCtx, cancel := context.WithTimeout(ctx, assemblyAIAgentWriteTimeout)
 	defer cancel()
 	return conn.Write(writeCtx, websocket.MessageText, body)

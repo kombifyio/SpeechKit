@@ -26,8 +26,8 @@ type dataBlob struct {
 // ever lands on disk.
 func newDefaultStore() secretBackend {
 	return &fileStore{
-		protect:   protectWithDPAPI,
-		unprotect: unprotectWithDPAPI,
+		protect:   func(_ string, data []byte) ([]byte, error) { return protectWithDPAPI(data) },
+		unprotect: func(_ string, data []byte) ([]byte, error) { return unprotectWithDPAPI(data) },
 	}
 }
 

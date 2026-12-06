@@ -49,7 +49,7 @@ func newDefaultStore() secretBackend {
 func newKeychainFileStore(service, account string) *fileStore {
 	master := &keychainMasterKey{service: service, account: account}
 	return &fileStore{
-		protect: func(plain []byte) ([]byte, error) {
+		protect: func(name string, plain []byte) ([]byte, error) {
 			// An empty payload seals to an empty blob, so it needs no key and
 			// must not cost a Keychain prompt.
 			if len(plain) == 0 {
@@ -59,9 +59,9 @@ func newKeychainFileStore(service, account string) *fileStore {
 			if err != nil {
 				return nil, err
 			}
-			return sealSecret(key, plain)
+			return sealSecret(name, key, plain)
 		},
-		unprotect: func(envelope []byte) ([]byte, error) {
+		unprotect: func(name string, envelope []byte) ([]byte, error) {
 			if len(envelope) == 0 {
 				return nil, nil
 			}
@@ -69,7 +69,7 @@ func newKeychainFileStore(service, account string) *fileStore {
 			if err != nil {
 				return nil, err
 			}
-			return openSecret(key, envelope)
+			return openSecret(name, key, envelope)
 		},
 	}
 }

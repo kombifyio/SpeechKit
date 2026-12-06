@@ -208,8 +208,9 @@ func usageRetryable(err error) bool {
 var errUsageTransport = errors.New("voiceagent usage transport failed")
 
 type HTTPUsageReporter struct {
-	Endpoint string
-	Client   *http.Client
+	Endpoint         string
+	Client           *http.Client
+	CreditSettlement bool
 }
 
 func NewHTTPUsageReporter(endpoint string) *HTTPUsageReporter {
@@ -256,6 +257,12 @@ func (r *HTTPUsageReporter) report(ctx context.Context, usage VoiceUsage, author
 		if usage.ReceiptToken != "" {
 			event["reservation_receipt"] = usage.ReceiptToken
 		}
+	}
+	if r.CreditSettlement {
+		if usage.ReservationID == "" || !strings.HasPrefix(usage.ReceiptToken, "vc1.") {
+			return errors.New("voiceagent credit settlement requires a reservation receipt")
+		}
+		event = map[string]any{"reservation_id": usage.ReservationID, "reservation_receipt": usage.ReceiptToken, "actual_minutes": usage.Duration.Minutes()}
 	}
 	payload, err := json.Marshal(event)
 	if err != nil {

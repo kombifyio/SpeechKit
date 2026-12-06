@@ -43,6 +43,12 @@ type Provider struct {
 	resume     *live.ResumeHandle // live.Session resumption handle: DPAPI-at-rest on Windows, TTL-bounded everywhere.
 	lastConfig *live.LiveConfig   // Stored for reconnection
 
+	// Streaming transcript state tracked on the single Receive loop: Gemini Live
+	// streams partial InputTranscription/OutputTranscription deltas that often
+	// omit Finished=true and instead close at ModelTurn/TurnComplete/Interrupted.
+	inputTranscriptOpen  bool
+	outputTranscriptOpen bool
+
 	// Logger receives this provider's diagnostics. Nil falls back to
 	// slog.Default() at log time.
 	Logger *slog.Logger
@@ -108,6 +114,8 @@ func (g *Provider) Connect(ctx context.Context, cfg live.LiveConfig) error {
 			g.mu.Lock()
 			g.session = session
 			g.lastConfig = &connectedCfg
+			g.inputTranscriptOpen = false
+			g.outputTranscriptOpen = false
 			g.mu.Unlock()
 			if i == 0 {
 				g.log().Info("Gemini Live connected",
@@ -213,19 +221,44 @@ func (g *Provider) Receive(ctx context.Context) (*live.LiveMessage, error) {
 		if resp.ServerContent.InputTranscription != nil {
 			msg.InputTranscript = resp.ServerContent.InputTranscription.Text
 			msg.InputTranscriptDone = resp.ServerContent.InputTranscription.Finished
+			if msg.InputTranscript != "" {
+				g.inputTranscriptOpen = !msg.InputTranscriptDone
+			} else if msg.InputTranscriptDone {
+				g.inputTranscriptOpen = false
+			}
 		}
 		if resp.ServerContent.OutputTranscription != nil {
 			msg.OutputTranscript = resp.ServerContent.OutputTranscription.Text
 			msg.OutputTranscriptDone = resp.ServerContent.OutputTranscription.Finished
+			if msg.OutputTranscript != "" {
+				g.outputTranscriptOpen = !msg.OutputTranscriptDone
+			} else if msg.OutputTranscriptDone {
+				g.outputTranscriptOpen = false
+			}
 		}
 
 		// Barge-in: user interrupted model.
 		if resp.ServerContent.Interrupted {
 			msg.Interrupted = true
 		}
+
+		// Synthesize missing Finished markers when the turn transitions so
+		// server turn accounting and clients never glue consecutive turns.
+		if g.inputTranscriptOpen && (resp.ServerContent.ModelTurn != nil || resp.ServerContent.OutputTranscription != nil || resp.ServerContent.TurnComplete || resp.ServerContent.Interrupted) {
+			msg.InputTranscriptDone = true
+			g.inputTranscriptOpen = false
+		}
+		if g.outputTranscriptOpen && (resp.ServerContent.TurnComplete || resp.ServerContent.Interrupted) {
+			msg.OutputTranscriptDone = true
+			g.outputTranscriptOpen = false
+		}
 	}
 
 	if resp.ToolCall != nil {
+		if g.inputTranscriptOpen {
+			msg.InputTranscriptDone = true
+			g.inputTranscriptOpen = false
+		}
 		for _, call := range resp.ToolCall.FunctionCalls {
 			if call == nil {
 				continue

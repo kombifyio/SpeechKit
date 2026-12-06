@@ -12,6 +12,7 @@ import (
 
 	"github.com/coder/websocket"
 
+	"github.com/kombifyio/SpeechKit/pkg/speechkit/internal/pcmresample"
 	"github.com/kombifyio/SpeechKit/pkg/speechkit/voiceagent/live"
 )
 
@@ -26,10 +27,11 @@ func (p *Provider) SendAudio(chunk []byte) error {
 	if err != nil {
 		return err
 	}
-	return writeJSON(context.Background(), conn, map[string]any{
-		"type":  "session.input_audio.append",
-		"audio": base64.StdEncoding.EncodeToString(live.UpsampleMicPCM16Mono(chunk)),
-	})
+	body, err := pcmresample.AudioAppendEvent("session.input_audio.append", chunk, true)
+	if err != nil {
+		return fmt.Errorf("openai live: marshal frame: %w", err)
+	}
+	return conn.Write(context.Background(), websocket.MessageText, body)
 }
 
 // SendAudioStreamEnd is a no-op: GPT-Live is full duplex and has no buffer

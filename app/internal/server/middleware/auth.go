@@ -46,6 +46,7 @@ type authRuntime struct {
 	htmlUnauthorizedSet       map[string]struct{}
 	htmlUnauthorizedRoutes    []PublicRoute
 	trustedProxies            httpx.TrustedProxies
+	publicURLProvider         func() string
 }
 
 func newAuthRuntime(opts AuthOptions) authRuntime {
@@ -86,6 +87,10 @@ func newAuthRuntime(opts AuthOptions) authRuntime {
 		smokeTokenProvider = func() string { return "" }
 	}
 	trustedProxies, _ := httpx.NewTrustedProxies(opts.TrustedProxyCIDRs)
+	publicURLProvider := opts.PublicURLProvider
+	if publicURLProvider == nil {
+		publicURLProvider = func() string { return "" }
+	}
 	profileMode := strings.TrimSpace(opts.DataProfileMode)
 	if profileMode == "" {
 		profileMode = strings.TrimSpace(os.Getenv(profileModeEnv))
@@ -134,6 +139,7 @@ func newAuthRuntime(opts AuthOptions) authRuntime {
 		htmlUnauthorizedSet:       htmlUnauthorizedSet,
 		htmlUnauthorizedRoutes:    opts.HTMLUnauthorizedRoutes,
 		trustedProxies:            trustedProxies,
+		publicURLProvider:         publicURLProvider,
 	}
 }
 
@@ -172,6 +178,10 @@ func (a authRuntime) serveHTTP(w http.ResponseWriter, r *http.Request, next http
 		}
 	}
 	a.writeUnauthorized(w, r, adminUsername, adminPasswordHash)
+}
+
+func (a authRuntime) fromOwnOrigin(r *http.Request) bool {
+	return AdminRequestFromOwnOrigin(r, a.publicURLProvider())
 }
 
 func (a authRuntime) publicAllowed(r *http.Request) bool {
@@ -254,9 +264,17 @@ func (a authRuntime) serveAuthenticated(ctx context.Context, next http.Handler, 
 		writeAuthError(w)
 		return
 	}
-	if id.Source == "basic" {
-		username, passwordHash := a.adminCredentials()
-		a.setAdminSessionCookie(w, r, username, passwordHash)
+	// Basic credentials authenticate this one request and never mint a
+	// session cookie: a browser with cached Basic credentials would
+	// otherwise get an admin session from any cross-site GET (an <img> or a
+	// link). Sessions start only at an explicit, same-origin login POST.
+	//
+	// The browser attaches the session cookie and cached Basic credentials
+	// to cross-site requests too, so a state change that relies on them
+	// must come from this server's own origin.
+	if ambientCredentialSource(id.Source) && !a.fromOwnOrigin(r) {
+		writeCrossOriginDenied(w)
+		return
 	}
 	profileContext, ok := a.withDataProfile(ctx, w, r, id)
 	if !ok {

@@ -2,12 +2,12 @@ package openai
 
 import (
 	"context"
-	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"strings"
 
 	"github.com/coder/websocket"
+	"github.com/kombifyio/SpeechKit/pkg/speechkit/internal/pcmresample"
 	"github.com/kombifyio/SpeechKit/pkg/speechkit/voiceagent/live"
 )
 
@@ -39,12 +39,11 @@ func (p *Provider) SendAudio(chunk []byte) error {
 	if conn == nil {
 		return fmt.Errorf("openai realtime: %w", live.ErrNotConnected)
 	}
-	upsampled := live.UpsampleMicPCM16Mono(chunk)
-	encoded := base64.StdEncoding.EncodeToString(upsampled)
-	return p.sendJSON(conn, map[string]any{
-		"type":  "input_audio_buffer.append",
-		"audio": encoded,
-	})
+	body, err := pcmresample.AudioAppendEvent("input_audio_buffer.append", chunk, true)
+	if err != nil {
+		return fmt.Errorf("openai realtime: marshal frame: %w", err)
+	}
+	return conn.Write(context.Background(), websocket.MessageText, body)
 }
 
 // SendAudioStreamEnd flushes the input audio buffer and triggers a model

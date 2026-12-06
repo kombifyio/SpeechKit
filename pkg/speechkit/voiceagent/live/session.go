@@ -46,6 +46,12 @@ type Session struct {
 	loopDone chan struct{} // closed when the current receiveLoop exits
 	stopDone chan struct{} // non-nil while a Shutdown is in progress
 	stopErr  error         // result of the last completed Shutdown
+
+	// Track streaming transcript turns on the single receive-loop goroutine so
+	// providers that end a turn with Done/Audio/Interrupted instead of an
+	// explicit Finished flag still close the previous turn cleanly.
+	inputTranscriptOpen  bool
+	outputTranscriptOpen bool
 }
 
 // SetLogger routes this session's diagnostics to l. Nil restores the
@@ -74,6 +80,8 @@ func (s *Session) Start(ctx context.Context, cfg LiveConfig, idleCfg IdleConfig)
 	}
 	s.setState(StateConnecting)
 	s.locale = cfg.Locale
+	s.inputTranscriptOpen = false
+	s.outputTranscriptOpen = false
 
 	sessionCtx, cancel := context.WithCancel(ctx)
 	s.cancelFn = cancel
@@ -512,6 +520,8 @@ func (s *Session) handleLiveMessage(ctx context.Context, msg *LiveMessage, sched
 		return s.handleGoAway(ctx)
 	}
 	if msg.Done {
+		s.closeOpenInputTranscript()
+		s.closeOpenOutputTranscript()
 		stopSpeakingSettleTimer()
 		if s.setListeningIfActive() {
 			s.resetIdleTimer()
@@ -531,6 +541,8 @@ func (s *Session) handleLiveMessage(ctx context.Context, msg *LiveMessage, sched
 }
 
 func (s *Session) handleInterruption(stopSpeakingSettleTimer func()) {
+	s.closeOpenInputTranscript()
+	s.closeOpenOutputTranscript()
 	stopSpeakingSettleTimer()
 	s.setListeningIfActive()
 	if s.callbacks.OnInterrupted != nil {
@@ -538,9 +550,37 @@ func (s *Session) handleInterruption(stopSpeakingSettleTimer func()) {
 	}
 }
 
-func (s *Session) handleInputTranscript(ctx context.Context, msg *LiveMessage) {
-	if msg.InputTranscript == "" {
+func (s *Session) closeOpenInputTranscript() {
+	if !s.inputTranscriptOpen {
 		return
+	}
+	s.inputTranscriptOpen = false
+	if s.callbacks.OnInputTranscript != nil {
+		s.callbacks.OnInputTranscript("", true)
+	}
+}
+
+func (s *Session) closeOpenOutputTranscript() {
+	if !s.outputTranscriptOpen {
+		return
+	}
+	s.outputTranscriptOpen = false
+	if s.callbacks.OnOutputTranscript != nil {
+		s.callbacks.OnOutputTranscript("", true)
+	}
+}
+
+func (s *Session) handleInputTranscript(ctx context.Context, msg *LiveMessage) {
+	if msg.InputTranscript == "" && !msg.InputTranscriptDone {
+		return
+	}
+	if msg.InputTranscript != "" {
+		s.inputTranscriptOpen = !msg.InputTranscriptDone
+	} else if msg.InputTranscriptDone {
+		if !s.inputTranscriptOpen {
+			return
+		}
+		s.inputTranscriptOpen = false
 	}
 	if s.callbacks.OnInputTranscript != nil {
 		s.callbacks.OnInputTranscript(msg.InputTranscript, msg.InputTranscriptDone)
@@ -554,8 +594,17 @@ func (s *Session) handleInputTranscript(ctx context.Context, msg *LiveMessage) {
 }
 
 func (s *Session) handleOutputTranscript(msg *LiveMessage) {
-	if msg.OutputTranscript == "" {
+	if msg.OutputTranscript == "" && !msg.OutputTranscriptDone {
 		return
+	}
+	if msg.OutputTranscript != "" {
+		s.closeOpenInputTranscript()
+		s.outputTranscriptOpen = !msg.OutputTranscriptDone
+	} else if msg.OutputTranscriptDone {
+		if !s.outputTranscriptOpen {
+			return
+		}
+		s.outputTranscriptOpen = false
 	}
 	if s.callbacks.OnOutputTranscript != nil {
 		s.callbacks.OnOutputTranscript(msg.OutputTranscript, msg.OutputTranscriptDone)

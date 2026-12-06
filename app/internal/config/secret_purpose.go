@@ -4,7 +4,6 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
-	"os"
 	"regexp"
 	"strings"
 )
@@ -19,8 +18,8 @@ const (
 	// CloudBearerSecretName is the credential name the kombify Cloud server
 	// target resolves its bearer from.
 	CloudBearerSecretName = "KOMBIFY_CLOUD_TOKEN"
-	// CloudServerURLEnv overrides the kombify Cloud server URL (staging or a
-	// local Gateway); CloudDefaultServerURL is the production value.
+	// CloudServerURLEnv is the retired endpoint override name. It is not
+	// trusted to authorize a destination for saved cloud credentials.
 	CloudServerURLEnv      = "SPEECHKIT_CLOUD_SERVER_URL"
 	CloudDefaultServerURL  = "https://api.kombify.io/v1/speechkit"
 	CloudDefaultAuthDomain = "login.kombify.io"
@@ -89,44 +88,18 @@ func IsInternalSecretName(name string) bool {
 		strings.HasSuffix(n, "_CLIENT_SECRET")
 }
 
-// IsKombifyCloudURL reports whether raw is an https URL on a kombify Cloud
-// host: the production hosts, or the host of the sign-in's server URL (which
-// SPEECHKIT_CLOUD_SERVER_URL can point at a staging Gateway). The host is
-// compared exactly, never by substring.
+// IsKombifyCloudURL accepts only the fixed HTTPS cloud origins. Environment
+// variables cannot add a destination for saved cloud credentials.
 func IsKombifyCloudURL(raw string) bool {
-	if host, ok := httpsHost(raw); ok && (host == "api.kombify.io" || host == "speechkit.kombify.io") {
-		return true
-	}
-	// A staging or local Gateway configured for the sign-in (environment,
-	// not control plane) is matched on its exact scheme, host and port.
-	return sameOrigin(raw, cloudServerURL())
-}
-
-// cloudServerURL is the kombify Cloud server URL the sign-in uses: the
-// environment override, else production.
-func cloudServerURL() string {
-	if v := strings.TrimSpace(os.Getenv(CloudServerURLEnv)); v != "" {
-		return v
-	}
-	return CloudDefaultServerURL
-}
-
-func sameOrigin(a, b string) bool {
-	ua, errA := url.Parse(strings.TrimSpace(a))
-	ub, errB := url.Parse(strings.TrimSpace(b))
-	if errA != nil || errB != nil || ua.Host == "" || ua.User != nil {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || !strings.EqualFold(u.Scheme, "https") || u.User != nil || u.Fragment != "" {
 		return false
 	}
-	return strings.EqualFold(ua.Scheme, ub.Scheme) && strings.EqualFold(ua.Host, ub.Host)
-}
-
-func httpsHost(raw string) (string, bool) {
-	u, err := url.Parse(strings.TrimSpace(raw))
-	if err != nil || !strings.EqualFold(u.Scheme, "https") || u.User != nil {
-		return "", false
+	if port := u.Port(); port != "" && port != "443" {
+		return false
 	}
 	host := strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
-	return host, host != ""
+	return host == "api.kombify.io" || host == "speechkit.kombify.io"
 }
 
 // CheckSecretBinding applies the rules every credential name obeys, however

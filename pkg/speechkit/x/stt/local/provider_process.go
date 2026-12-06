@@ -47,27 +47,32 @@ func (p *Provider) StartServer(ctx context.Context) error {
 		return err
 	}
 
-	// The child listens on a private ephemeral port; the keyed proxy owns the
-	// provider's own port (see authProxy).
+	// An ephemeral port is discoverable. whisper.cpp's API, including /load,
+	// must also require an unguessable path when reached without the proxy.
+	var requestPath string
+	if engine == engineWhisper {
+		key, err := newProxyKey()
+		if err != nil {
+			return err
+		}
+		requestPath = "/" + key
+	}
 	port, err := chooseServerPort(ctx, 0)
 	if err != nil {
 		return err
 	}
-	proxy, err := startAuthProxy(ctx, p.Port, port)
+	proxy, err := startAuthProxy(ctx, p.Port, port, requestPath)
 	if err != nil {
 		return fmt.Errorf("start %s: %w", name, err)
 	}
 	identity, err := newServerIdentity()
 	if err != nil {
-		if netsec.FullLocal() {
-			proxy.close()
-			return fmt.Errorf("native STT identity: %w", err)
-		}
-		p.log().Warn("local STT server identity check unavailable", "server", name, "error", err)
+		proxy.close()
+		return fmt.Errorf("native STT identity: %w", err)
 	}
 
 	threads := defaultWhisperThreads()
-	args, workDir := serverArgs(engine, p.ModelPath, port, threads, identity, p.GPU)
+	args, workDir := serverArgs(engine, p.ModelPath, port, threads, identity, p.GPU, requestPath)
 
 	cmd := exec.CommandContext(ctx, binaryPath, args...) // #nosec G204 -- binaryPath is resolved by findBinary from bundle/managed locations or explicit dev opt-in.
 	// The child runs from its own directory unless the model argument needs
@@ -97,7 +102,7 @@ func (p *Provider) StartServer(ctx context.Context) error {
 	// audio length). whisper-server's own startup banner on stderr names the
 	// backend it actually initialised — check it when latency looks CPU-bound.
 	// speechkit-stt-sherpa always runs on the CPU.
-	p.log().Info("starting local STT server", "server", name, "binary", binaryPath, "args", args, "dir", workDir, "threads", threads, "gpu_mode", p.GPU)
+	p.log().Info("starting local STT server", "server", name, "binary", binaryPath, "dir", workDir, "threads", threads, "gpu_mode", p.GPU)
 	if engine == engineWhisper && args[1] == p.ModelPath && !isASCII(p.ModelPath) {
 		p.log().Warn("whisper-server model path contains non-ASCII characters that cannot be passed through argv safely; move the model to an ASCII-only path if startup fails", "model", p.ModelPath)
 	}

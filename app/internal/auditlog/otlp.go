@@ -6,6 +6,7 @@ import (
 	"crypto/x509"
 	"fmt"
 	"net/http"
+	"net/url"
 	"os"
 	"strings"
 	"sync"
@@ -47,10 +48,9 @@ func otlpLoggerName() (string, error) {
 // mTLS. Returns nil when endpoint is empty (sink disabled). Idempotent:
 // re-calling shuts down the previous provider and starts a new one.
 //
-// Endpoint format: hostname:port (e.g. "loki.internal.example:4318").
-// HTTPS with mTLS is used when certFile + keyFile are provided.
-// Plain HTTP (no TLS) is used when no cert files are present — suitable
-// for dev/test deployments behind an authenticating proxy.
+// Endpoint format: hostname:port or an HTTPS URL. TLS verifies the server
+// using system roots, with optional mTLS when certFile + keyFile are provided.
+// Plaintext requires an explicit http:// loopback URL for local development.
 //
 // caFile is optional; when non-empty its PEM certificate(s) are added to
 // the root CA pool for server-certificate verification.
@@ -65,45 +65,62 @@ func ConfigureOTLP(endpoint, certFile, keyFile, caFile string) error {
 		return nil
 	}
 
-	opts := []otlploghttp.Option{
-		otlploghttp.WithEndpoint(endpoint),
+	endpointURL := strings.TrimSpace(endpoint)
+	if !strings.Contains(endpointURL, "://") {
+		endpointURL = "https://" + endpointURL
 	}
-	var tlsConfig *tls.Config
-
-	if certFile != "" && keyFile != "" {
+	validation := netsec.ValidationOptions{AllowLoopback: true, AllowPrivate: true}
+	u, err := url.Parse(endpointURL)
+	if err != nil {
+		return fmt.Errorf("invalid OTLP endpoint")
+	}
+	if u.Path == "" {
+		u.Path = "/v1/logs"
+	}
+	endpointURL = u.String()
+	if u.Scheme == "http" {
+		validation = netsec.ValidationOptions{AllowLoopback: true, RequireLocal: true}
+		if certFile != "" || keyFile != "" || caFile != "" {
+			return fmt.Errorf("OTLP TLS certificates require an HTTPS endpoint")
+		}
+	}
+	if err := netsec.ValidateProviderURL(endpointURL, validation); err != nil {
+		return fmt.Errorf("invalid OTLP endpoint: %w", err)
+	}
+	if (certFile == "") != (keyFile == "") {
+		return fmt.Errorf("OTLP mTLS requires both a client certificate and key")
+	}
+	tlsConfig := &tls.Config{MinVersion: tls.VersionTLS12}
+	if certFile != "" {
 		cert, err := tls.LoadX509KeyPair(certFile, keyFile)
 		if err != nil {
 			return fmt.Errorf("load mtls client cert: %w", err)
 		}
-		tlsCfg := &tls.Config{
-			Certificates: []tls.Certificate{cert},
-			MinVersion:   tls.VersionTLS12,
-		}
-		if caFile != "" {
-			caData, err := os.ReadFile(caFile) // #nosec G304 -- caFile is an operator-controlled OTLP TLS config path.
-			if err != nil {
-				return fmt.Errorf("read ca file: %w", err)
-			}
-			pool := x509.NewCertPool()
-			if !pool.AppendCertsFromPEM(caData) {
-				return fmt.Errorf("ca file %q contained no parseable PEM certs", caFile)
-			}
-			tlsCfg.RootCAs = pool
-		}
-		opts = append(opts, otlploghttp.WithTLSClientConfig(tlsCfg))
-		tlsConfig = tlsCfg
-	} else {
-		// Plain HTTP — no TLS. Suitable for dev deployments and environments
-		// where TLS termination is handled by a sidecar or proxy.
-		opts = append(opts, otlploghttp.WithInsecure())
+		tlsConfig.Certificates = []tls.Certificate{cert}
 	}
-	if netsec.FullLocal() {
-		// WithHTTPClient overrides the exporter's TLS option, so carry the
-		// operator's mTLS configuration on the guarded transport itself.
-		transport := &http.Transport{TLSClientConfig: tlsConfig, TLSHandshakeTimeout: 10 * time.Second}
-		opts = append(opts, otlploghttp.WithHTTPClient(netsec.NewClient(netsec.ClientOptions{
-			Timeout: 10 * time.Second, InnerTransport: transport,
-		})))
+	if caFile != "" {
+		caData, err := os.ReadFile(caFile) // #nosec G304 -- caFile is an operator-controlled OTLP TLS config path.
+		if err != nil {
+			return fmt.Errorf("read ca file: %w", err)
+		}
+		pool, err := x509.SystemCertPool()
+		if err != nil {
+			return fmt.Errorf("load system root CAs: %w", err)
+		}
+		if !pool.AppendCertsFromPEM(caData) {
+			return fmt.Errorf("ca file %q contained no parseable PEM certs", caFile)
+		}
+		tlsConfig.RootCAs = pool
+	}
+	client := netsec.NewClient(netsec.ClientOptions{
+		Timeout: 10 * time.Second, TLSConfig: tlsConfig, DialValidation: &validation,
+	})
+	// A collector redirect must not forward audit records to another endpoint.
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	opts := []otlploghttp.Option{
+		// An explicit scheme also overrides insecure OTEL environment defaults.
+		otlploghttp.WithEndpointURL(endpointURL),
+		otlploghttp.WithHTTPClient(client),
 	}
 
 	exp, err := otlploghttp.New(context.Background(), opts...)

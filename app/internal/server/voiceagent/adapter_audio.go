@@ -72,15 +72,15 @@ func (q *providerOutputQueue) enqueue(msg *LiveMessage, epoch uint64) bool {
 	for _, event := range msg.EventTypes {
 		retained += len(event)
 	}
-	metadata, err := json.Marshal(msg.ProviderMetadata)
-	if err != nil {
+	metadata, ok := encodedMetadataLen(msg.ProviderMetadata)
+	if !ok {
 		return false
 	}
-	calls, err := json.Marshal(msg.ToolCalls)
-	if err != nil {
+	calls, ok := encodedToolCallsLen(msg.ToolCalls)
+	if !ok {
 		return false
 	}
-	retained += len(metadata) + len(calls)
+	retained += metadata + calls
 	if len(msg.Audio) > maxPendingOutputBytes || retained > maxPendingControlBytes {
 		return false
 	}
@@ -95,6 +95,34 @@ func (q *providerOutputQueue) enqueue(msg *LiveMessage, epoch uint64) bool {
 	}
 	q.admitWaiting()
 	return true
+}
+
+// encodedMetadataLen is len(json.Marshal(metadata)); ok is false when it does
+// not marshal. Audio messages mostly carry no metadata, so the nil ("null") and
+// empty ("{}") maps are sized without marshaling.
+func encodedMetadataLen(metadata map[string]any) (int, bool) {
+	switch {
+	case metadata == nil:
+		return len("null"), true
+	case len(metadata) == 0:
+		return len("{}"), true
+	}
+	encoded, err := json.Marshal(metadata)
+	return len(encoded), err == nil
+}
+
+// encodedToolCallsLen is len(json.Marshal(calls)); ok is false when it does
+// not marshal. The nil ("null") and empty ("[]") slices are sized without
+// marshaling.
+func encodedToolCallsLen(calls []ToolCall) (int, bool) {
+	switch {
+	case calls == nil:
+		return len("null"), true
+	case len(calls) == 0:
+		return len("[]"), true
+	}
+	encoded, err := json.Marshal(calls)
+	return len(encoded), err == nil
 }
 
 func (q *providerOutputQueue) admitWaiting() {

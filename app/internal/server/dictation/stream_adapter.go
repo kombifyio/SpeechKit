@@ -100,6 +100,13 @@ type streamSegment struct {
 	// bytesPerSecond of the negotiated PCM format, for the audio budget.
 	bytesPerSecond int64
 	replacements   []speechcustomize.Replacement
+	// applier is replacements compiled once, on the segment's first final
+	// transcript, instead of once per final; applierErr keeps a compile
+	// failure so every later final skips customization the same way. Only
+	// the receive goroutine reads or writes either field.
+	applier    *internalcustomize.CompiledApplier
+	applierErr error
+	compiled   bool
 
 	// flushTimer is armed by the read pump (finalize) and stopped by the
 	// receive goroutine's teardown — two goroutines, hence the mutex. Once
@@ -550,10 +557,14 @@ func (a *StreamAdapter) receiveSegment(ctx context.Context, seg *streamSegment) 
 			return
 		}
 		if event.IsFinal && len(seg.replacements) > 0 {
-			applied, applyErr := internalcustomize.Apply(event.Text, seg.replacements, speechcustomize.StagePostSTT)
-			if applyErr != nil {
-				slog.Debug("dictation stream: customization skipped", "err", applyErr)
+			if !seg.compiled {
+				seg.applier, seg.applierErr = internalcustomize.CompileApplier(seg.replacements, speechcustomize.Context{Stage: speechcustomize.StagePostSTT})
+				seg.compiled = true
+			}
+			if seg.applierErr != nil {
+				slog.Debug("dictation stream: customization skipped", "err", seg.applierErr)
 			} else {
+				applied := seg.applier.Apply(event.Text)
 				event.Text = applied.Text
 				a.Customization.recordCustomizationUsage(ctx, seg.replacements, applied.Matches, event.Language)
 			}

@@ -23,12 +23,11 @@ import (
 // authentication and serves open CORS, so it is never reached directly.
 var ErrAuthProxyUnavailable = errors.New("local whisper-server: authenticated loopback proxy unavailable")
 
-// authProxy is the only door to a whisper-server child. whisper.cpp has no
-// API key flag (and answers every origin with permissive CORS), so the child
-// listens on a private ephemeral loopback port and this proxy listens on the
-// provider's port: it requires the per-start key as a bearer token, refuses
-// browser-origin and foreign-host requests, and strips CORS headers from
-// responses.
+// authProxy is the provider's authenticated entry point to its STT child.
+// whisper.cpp also requires a separate random request path on the child
+// port: an ephemeral loopback port alone is not private. The proxy requires
+// its own per-start bearer, refuses browser-origin and foreign-host requests,
+// and strips CORS headers from responses.
 type authProxy struct {
 	key      string
 	baseURL  string
@@ -47,7 +46,7 @@ func newProxyKey() (string, error) {
 
 // startAuthProxy listens on 127.0.0.1:listenPort (0 picks a free port) and
 // forwards authorised requests to the child on 127.0.0.1:upstreamPort.
-func startAuthProxy(ctx context.Context, listenPort, upstreamPort int) (*authProxy, error) {
+func startAuthProxy(ctx context.Context, listenPort, upstreamPort int, requestPath string) (*authProxy, error) {
 	key, err := newProxyKey()
 	if err != nil {
 		return nil, err
@@ -82,7 +81,7 @@ func startAuthProxy(ctx context.Context, listenPort, upstreamPort int) (*authPro
 
 	p := &authProxy{key: key, upstream: transport, baseURL: "http://" + net.JoinHostPort("127.0.0.1", strconv.Itoa(addr.Port))}
 	p.srv = &http.Server{
-		Handler:           p.guard(forwardToChild(client, upstreamAddr)),
+		Handler:           p.guard(forwardToChild(client, upstreamAddr, requestPath)),
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       60 * time.Second,
 	}
@@ -130,13 +129,19 @@ func proxyRouteAllowed(method, path string) bool {
 // forwardToChild relays one allowed call to the child on loopback and returns
 // its bounded answer. It buffers the answer instead of streaming it, so no
 // file-sized body can pass through.
-func forwardToChild(client *http.Client, upstreamAddr string) http.Handler {
+func forwardToChild(client *http.Client, upstreamAddr, requestPath string) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !proxyRouteAllowed(r.Method, r.URL.Path) {
 			http.Error(w, "not found", http.StatusNotFound)
 			return
 		}
-		target := "http://" + upstreamAddr + r.URL.Path
+		path := r.URL.Path
+		// whisper.cpp prefixes its API routes, but --public files remain at
+		// the root. Only the random identity file is allowed through there.
+		if !proxyIdentityPath.MatchString(path) {
+			path = requestPath + path
+		}
+		target := "http://" + upstreamAddr + path
 		if r.URL.RawQuery != "" {
 			target += "?" + r.URL.RawQuery
 		}

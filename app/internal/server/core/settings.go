@@ -187,17 +187,10 @@ func handleServerSettingsPatch(w http.ResponseWriter, r *http.Request, app *App)
 		}
 	}
 	if strings.TrimSpace(patch.AdminAuth.PasswordValue) != "" {
-		now := time.Now()
-		secure := serverCookieIsSecure(app, r)
-		if cookie, err := middleware.NewAdminSessionCookie(app.Cfg.Server.AdminUsername, app.Cfg.Server.AdminPasswordHash, secure, now); err == nil && cookie != nil {
-			http.SetCookie(w, cookie)
-			// Audit S-13: pair the session cookie with the CSRF
-			// double-submit cookie so the SPA can immediately make
-			// state-changing admin calls without a separate roundtrip.
-			if csrf := middleware.NewAdminCSRFCookie(cookie.Value, secure, now); csrf != nil {
-				http.SetCookie(w, csrf)
-			}
-		}
+		// Audit S-13: the session cookie comes with its CSRF
+		// double-submit cookie so the SPA can make state-changing admin
+		// calls at once. A failure only skips the convenience session.
+		_ = middleware.SetAdminSessionCookies(w, app.Cfg.Server.AdminUsername, app.Cfg.Server.AdminPasswordHash, serverCookieIsSecure(app, r), time.Now())
 	}
 	w.WriteHeader(http.StatusOK)
 	_ = json.NewEncoder(w).Encode(response)

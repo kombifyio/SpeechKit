@@ -388,7 +388,7 @@ func (a *Adapter) admitProviderOutput(ctx context.Context, result providerReceiv
 // Interrupted/error/GoAway are interpreted immediately at receipt instead.
 func (a *Adapter) forwardProviderOutput(ctx context.Context, msg *LiveMessage, standalone string) {
 	expectsReply := a.trackReplyFollowUp(msg)
-	if msg.InputTranscript != "" {
+	if msg.InputTranscript != "" || msg.InputTranscriptDone {
 		eventType := EventInputPartial
 		if msg.InputTranscriptDone {
 			eventType = EventInputFinal
@@ -406,7 +406,9 @@ func (a *Adapter) forwardProviderOutput(ctx context.Context, msg *LiveMessage, s
 		if msg.InputTranscriptDone {
 			a.noteUserFinal()
 			a.recordUserTurn(ctx)
-			a.routeByTranscript(ctx, msg.InputTranscript)
+			if msg.InputTranscript != "" {
+				a.routeByTranscript(ctx, msg.InputTranscript)
+			}
 		}
 	}
 	if msg.OutputTranscript != "" || msg.OutputTranscriptDone {

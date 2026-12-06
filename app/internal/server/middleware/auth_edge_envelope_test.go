@@ -186,6 +186,8 @@ func TestEdgeEnvelopeVoiceBudgetReceiptBinding(t *testing.T) {
 		want        int
 	}{
 		{name: "v2 accepted", want: http.StatusOK},
+		{name: "AI credit receipt accepted", signReceipt: true, want: http.StatusOK, mutate: func(r *http.Request, _ *Identity) { r.Header.Set(VoiceBudgetReceiptHeader, "vc1."+receipt) }},
+		{name: "AI receipt prefix tampered", mutate: func(r *http.Request, _ *Identity) { r.Header.Set(VoiceBudgetReceiptHeader, "vc1."+receipt) }},
 		{name: "tampered receipt", mutate: func(r *http.Request, _ *Identity) {
 			r.Header.Set(VoiceBudgetReceiptHeader, "B"+receipt[1:])
 		}},
@@ -233,7 +235,7 @@ func TestEdgeEnvelopeVoiceBudgetReceiptBinding(t *testing.T) {
 			h := envelopeAuth(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				called = true
 				budget := VoiceBudgetFromContext(r.Context())
-				if budget.ReceiptToken != receipt || budget.ReservationID != "reservation-1" || strconv.FormatInt(budget.ExpiresAt, 10) != expiry {
+				if budget.ReceiptToken != r.Header.Get(VoiceBudgetReceiptHeader) || budget.ReservationID != "reservation-1" || strconv.FormatInt(budget.ExpiresAt, 10) != expiry {
 					t.Error("verified reservation capability was not retained")
 				}
 				public, err := json.Marshal(budget)

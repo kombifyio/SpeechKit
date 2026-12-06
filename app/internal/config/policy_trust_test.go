@@ -2,9 +2,11 @@ package config
 
 import (
 	"errors"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/kombifyio/SpeechKit/app/internal/productid"
@@ -206,5 +208,35 @@ func writePlist(t *testing.T, path, entries string) {
 `
 	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestCloudCredentialOriginsIgnoreEnvironmentOverride(t *testing.T) {
+	t.Setenv(CloudServerURLEnv, "https://attacker.example")
+	parsed, err := url.Parse(CloudDefaultServerURL)
+	if err != nil || parsed.Hostname() == "" {
+		t.Fatalf("parse CloudDefaultServerURL %q: %v", CloudDefaultServerURL, err)
+	}
+	apiHost := parsed.Hostname()
+	speechkitHost := strings.Replace(apiHost, "api.", "speechkit.", 1)
+	for _, raw := range []string{
+		"https://attacker.example",
+		"http://" + apiHost,
+		"https://" + apiHost + ":8443",
+		"https://user@" + apiHost,
+		"https://" + apiHost + "/#fragment",
+	} {
+		if IsKombifyCloudURL(raw) {
+			t.Fatalf("untrusted cloud origin accepted: %s", raw)
+		}
+	}
+	for _, raw := range []string{
+		"https://" + apiHost + "/v1/speechkit",
+		"https://" + strings.ToUpper(apiHost) + ":443/",
+		"https://" + speechkitHost,
+	} {
+		if !IsKombifyCloudURL(raw) {
+			t.Fatalf("cloud origin rejected: %s", raw)
+		}
 	}
 }

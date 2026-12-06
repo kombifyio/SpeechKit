@@ -307,3 +307,261 @@ func TestAuth_AdminSessionEndpointClearsCookie(t *testing.T) {
 		t.Fatalf("logout did not clear both cookies: session=%v csrf=%v (cookies=%+v)", seenSession, seenCSRF, cookies)
 	}
 }
+
+func adminAuthTestHandler(t *testing.T, next http.HandlerFunc) http.Handler {
+	t.Helper()
+	hash, err := bcrypt.GenerateFromPassword([]byte("correct-password"), bcrypt.MinCost)
+	if err != nil {
+		t.Fatalf("hash password: %v", err)
+	}
+	return Auth(AuthOptions{
+		Mode:                      "bearer",
+		BearerTokenProvider:       func() string { return "api-token" },
+		AdminUsernameProvider:     func() string { return "admin" },
+		AdminPasswordHashProvider: func() string { return string(hash) },
+	})(next)
+}
+
+func adminBasicHeader() string {
+	return "Basic " + base64.StdEncoding.EncodeToString([]byte("admin:correct-password"))
+}
+
+func TestAuth_BasicAuthRequestNeverMintsSessionCookie(t *testing.T) {
+	handler := adminAuthTestHandler(t, func(w http.ResponseWriter, r *http.Request) {
+		if id := IdentityFromContext(r.Context()); id.Source != "basic" || id.Role != "admin" {
+			t.Fatalf("identity = %+v, want basic admin", id)
+		}
+		w.WriteHeader(http.StatusOK)
+	})
+
+	for _, method := range []string{http.MethodGet, http.MethodHead, http.MethodPost} {
+		req := httptest.NewRequest(method, "/setup", nil)
+		req.Header.Set("Authorization", adminBasicHeader())
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s with Basic got %d body=%s", method, rec.Code, rec.Body.String())
+		}
+		if cookies := rec.Result().Cookies(); len(cookies) != 0 {
+			t.Fatalf("%s with Basic set cookies %+v, want none", method, cookies)
+		}
+	}
+}
+
+func TestAuth_AdminSessionLoginRefusesCrossOriginBrowser(t *testing.T) {
+	handler := adminAuthTestHandler(t, func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})
+	cases := []struct {
+		name    string
+		headers map[string]string
+	}{
+		{name: "sec-fetch-site cross-site", headers: map[string]string{"Sec-Fetch-Site": "cross-site"}},
+		{name: "sec-fetch-site same-site", headers: map[string]string{"Sec-Fetch-Site": "same-site"}},
+		{name: "foreign origin", headers: map[string]string{"Origin": "https://attacker.example"}},
+		{name: "null origin", headers: map[string]string{"Origin": "null"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, method := range []string{http.MethodPost, http.MethodDelete} {
+				req := httptest.NewRequest(method, "http://speechkit.lan:8080/v1/admin/session", nil)
+				req.Header.Set("Authorization", adminBasicHeader())
+				for name, value := range tc.headers {
+					req.Header.Set(name, value)
+				}
+				rec := httptest.NewRecorder()
+				handler.ServeHTTP(rec, req)
+				if rec.Code != http.StatusForbidden {
+					t.Fatalf("%s got %d, want 403", method, rec.Code)
+				}
+				if cookies := rec.Result().Cookies(); len(cookies) != 0 {
+					t.Fatalf("%s refused login set cookies %+v", method, cookies)
+				}
+			}
+		})
+	}
+}
+
+func TestAuth_AdminSessionLoginAcceptsSameOriginPlainHTTP(t *testing.T) {
+	handler := adminAuthTestHandler(t, func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})
+	cases := []struct {
+		name    string
+		target  string
+		headers map[string]string
+	}{
+		{name: "docker localhost", target: "http://localhost:8080/v1/admin/session", headers: map[string]string{"Origin": "http://localhost:8080", "Sec-Fetch-Site": "same-origin"}},
+		{name: "lan origin without fetch metadata", target: "http://192.168.1.20:8080/api/v1/admin/session", headers: map[string]string{"Origin": "http://192.168.1.20:8080"}},
+		{name: "cli without browser headers", target: "http://speechkit.lan:8080/v1/admin/session"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPost, tc.target, nil)
+			req.Header.Set("Authorization", adminBasicHeader())
+			for name, value := range tc.headers {
+				req.Header.Set(name, value)
+			}
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, req)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("same-origin login got %d body=%s", rec.Code, rec.Body.String())
+			}
+			var session, csrf *http.Cookie
+			for _, c := range rec.Result().Cookies() {
+				switch c.Name {
+				case adminSessionCookieName:
+					session = c
+				case adminCSRFCookieName:
+					csrf = c
+				}
+			}
+			if session == nil || csrf == nil {
+				t.Fatalf("login cookies = %+v, want session and csrf", rec.Result().Cookies())
+			}
+			if session.Secure || csrf.Secure {
+				t.Fatal("plain-HTTP login must not force Secure cookies")
+			}
+			if csrf.Value != csrfTokenFor(session.Value) {
+				t.Fatal("CSRF cookie is not bound to the session cookie")
+			}
+		})
+	}
+}
+
+func TestAuth_AmbientAdminCredentialsRefuseCrossOriginStateChange(t *testing.T) {
+	handler := adminAuthTestHandler(t, func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})
+	loginReq := httptest.NewRequest(http.MethodPost, "/v1/admin/session", nil)
+	loginReq.Header.Set("Authorization", adminBasicHeader())
+	loginRec := httptest.NewRecorder()
+	handler.ServeHTTP(loginRec, loginReq)
+	var session *http.Cookie
+	for _, c := range loginRec.Result().Cookies() {
+		if c.Name == adminSessionCookieName {
+			session = c
+		}
+	}
+	if session == nil {
+		t.Fatalf("login did not issue a session cookie: %d", loginRec.Code)
+	}
+
+	withSession := func(r *http.Request) { r.AddCookie(session) }
+	withBasic := func(r *http.Request) { r.Header.Set("Authorization", adminBasicHeader()) }
+	withBearer := func(r *http.Request) { r.Header.Set("Authorization", "Bearer api-token") }
+	cases := []struct {
+		name   string
+		method string
+		auth   func(*http.Request)
+		site   string
+		origin string
+		want   int
+	}{
+		{name: "session cross-site post", method: http.MethodPost, auth: withSession, site: "cross-site", want: http.StatusForbidden},
+		{name: "session same-site delete", method: http.MethodDelete, auth: withSession, site: "same-site", want: http.StatusForbidden},
+		{name: "basic cross-site patch", method: http.MethodPatch, auth: withBasic, site: "cross-site", want: http.StatusForbidden},
+		{name: "session foreign origin without fetch metadata", method: http.MethodPost, auth: withSession, origin: "http://attacker.lan:8080", want: http.StatusForbidden},
+		{name: "basic null origin", method: http.MethodPost, auth: withBasic, origin: "null", want: http.StatusForbidden},
+		{name: "session same-origin post", method: http.MethodPost, auth: withSession, site: "same-origin", want: http.StatusOK},
+		{name: "session own origin without fetch metadata", method: http.MethodPost, auth: withSession, origin: "http://speechkit.lan:8080", want: http.StatusOK},
+		{name: "session cross-site get", method: http.MethodGet, auth: withSession, site: "cross-site", want: http.StatusOK},
+		{name: "basic cli post", method: http.MethodPost, auth: withBasic, want: http.StatusOK},
+		{name: "bearer cross-site post", method: http.MethodPost, auth: withBearer, site: "cross-site", want: http.StatusOK},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(tc.method, "http://speechkit.lan:8080/v1/assist/process", nil)
+			tc.auth(req)
+			if tc.site != "" {
+				req.Header.Set("Sec-Fetch-Site", tc.site)
+			}
+			if tc.origin != "" {
+				req.Header.Set("Origin", tc.origin)
+			}
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, req)
+			if rec.Code != tc.want {
+				t.Fatalf("got %d, want %d body=%s", rec.Code, tc.want, rec.Body.String())
+			}
+		})
+	}
+}
+
+func TestAuth_PublicURLOriginCountsAsOwnBehindHostRewritingProxy(t *testing.T) {
+	hash, err := bcrypt.GenerateFromPassword([]byte("correct-password"), bcrypt.MinCost)
+	if err != nil {
+		t.Fatalf("hash password: %v", err)
+	}
+	handler := Auth(AuthOptions{
+		Mode:                      "bearer",
+		BearerTokenProvider:       func() string { return "api-token" },
+		AdminUsernameProvider:     func() string { return "admin" },
+		AdminPasswordHashProvider: func() string { return string(hash) },
+		PublicURLProvider:         func() string { return "http://speechkit.lan/api" },
+	})(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+
+	// A plain-HTTP LAN page sends no Sec-Fetch-Site, and the proxy rewrote
+	// Host to the upstream name, so only public_url identifies the origin.
+	for origin, want := range map[string]int{
+		"http://speechkit.lan":    http.StatusOK,
+		"https://speechkit.lan":   http.StatusForbidden,
+		"http://attacker.lan":     http.StatusForbidden,
+		"http://speechkit.lan:81": http.StatusForbidden,
+	} {
+		req := httptest.NewRequest(http.MethodPost, "http://speechkit-server:8080/v1/admin/session", nil)
+		req.Header.Set("Authorization", adminBasicHeader())
+		req.Header.Set("Origin", origin)
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != want {
+			t.Fatalf("login from %s got %d, want %d", origin, rec.Code, want)
+		}
+	}
+}
+
+func TestSetAdminSessionCookies_WritesPairThatPassesCSRF(t *testing.T) {
+	hash, err := bcrypt.GenerateFromPassword([]byte("correct-password"), bcrypt.MinCost)
+	if err != nil {
+		t.Fatalf("hash password: %v", err)
+	}
+	rec := httptest.NewRecorder()
+	if err := SetAdminSessionCookies(rec, "admin", string(hash), false, time.Now()); err != nil {
+		t.Fatalf("SetAdminSessionCookies: %v", err)
+	}
+	var session, csrf *http.Cookie
+	for _, c := range rec.Result().Cookies() {
+		switch c.Name {
+		case adminSessionCookieName:
+			session = c
+		case adminCSRFCookieName:
+			csrf = c
+		}
+	}
+	if session == nil || csrf == nil {
+		t.Fatalf("cookies = %+v, want session and csrf", rec.Result().Cookies())
+	}
+	if !session.HttpOnly || csrf.HttpOnly {
+		t.Fatal("session cookie must be HttpOnly and the CSRF cookie JS-readable")
+	}
+	if session.Secure || csrf.Secure {
+		t.Fatal("secure=false must not set Secure")
+	}
+
+	write := httptest.NewRequest(http.MethodPatch, "/v1/server/settings", nil)
+	write.AddCookie(session)
+	write.AddCookie(csrf)
+	if ValidateAdminCSRF(write) {
+		t.Fatal("CSRF check passed without the X-CSRF-Token header")
+	}
+	write.Header.Set(adminCSRFHeaderName, csrf.Value)
+	if !ValidateAdminCSRF(write) {
+		t.Fatal("CSRF check refused the cookie pair SetAdminSessionCookies wrote")
+	}
+
+	if err := SetAdminSessionCookies(httptest.NewRecorder(), "", "", false, time.Now()); err == nil {
+		t.Fatal("SetAdminSessionCookies must refuse missing admin credentials")
+	}
+}

@@ -582,6 +582,24 @@ applies to admin-session cookie `Secure` flags and generated WebSocket URL
 schemes. Set this list to the CIDR ranges of the reverse proxy or ingress that
 terminates TLS in front of SpeechKit.
 
+The browser admin session starts only at an explicit login POST
+(`/v1/admin/session` with Basic credentials, or `/v1/server/admin/session`
+with a JSON body) from the server's own origin; saving a new admin password
+through `PATCH /v1/server/settings` also starts one for the caller. Each of
+these sets the HttpOnly
+`speechkit_admin_session` cookie and the JS-readable `speechkit_admin_csrf`
+cookie that the setup and test pages echo as `X-CSRF-Token`. HTTP Basic
+credentials on any other request authenticate that request only and never set
+a cookie, so API and CLI clients keep using Basic without a session. A
+state-changing request that relies on the session cookie or on Basic
+credentials is refused with `403 cross_origin_request` when the browser marks
+it as cross-origin (`Sec-Fetch-Site`, or an `Origin` that does not match the
+`Host`); clients that send neither header are unaffected. Plain-HTTP LAN and
+`http://localhost:8080` setups work unchanged, since the setup page runs on
+the same origin it calls. Browsers send no `Sec-Fetch-Site` to plain-HTTP LAN
+origins, so a reverse proxy that rewrites `Host` needs `[server].public_url`:
+its origin counts as the server's own.
+
 Server resource limits default to bounded production values: `read_header_timeout_sec = 15`,
 `read_timeout_sec = 120`, `idle_timeout_sec = 120`, `max_header_bytes = 1048576`,
 and `max_decoded_audio_seconds = 600`. Zero values fall back to these defaults;

@@ -605,6 +605,18 @@
         }
         opts = Object.assign({}, opts, { headers: headers });
       }
+      // An admin session cookie wins over the smoke token on the server, so
+      // state changes echo the speechkit_admin_csrf cookie as X-CSRF-Token
+      // whenever it exists; handlers without a session ignore the header.
+      const method = String(opts.method || "GET").toUpperCase();
+      if (method !== "GET" && method !== "HEAD" && method !== "OPTIONS") {
+        const csrfHeaders = new Headers(opts.headers || {});
+        const csrfMatch = document.cookie.match(/(?:^|;\s*)speechkit_admin_csrf=([^;]+)/);
+        if (csrfMatch && !csrfHeaders.has("X-CSRF-Token")) {
+          csrfHeaders.set("X-CSRF-Token", decodeURIComponent(csrfMatch[1]));
+          opts = Object.assign({}, opts, { headers: csrfHeaders });
+        }
+      }
       const response = await fetch(path, opts);
       const text = await response.text();
       let body = text;

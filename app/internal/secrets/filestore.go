@@ -18,8 +18,8 @@ import (
 // are identical on both so a secret written by one backend is only ever
 // readable by the same backend on the same machine.
 type fileStore struct {
-	protect   func([]byte) ([]byte, error)
-	unprotect func([]byte) ([]byte, error)
+	protect   func(string, []byte) ([]byte, error)
+	unprotect func(string, []byte) ([]byte, error)
 }
 
 func (s *fileStore) Load(name string) (string, bool, error) {
@@ -34,7 +34,7 @@ func (s *fileStore) Load(name string) (string, bool, error) {
 		}
 		return "", false, err
 	}
-	plain, err := s.unprotect(data)
+	plain, err := s.unprotect(strings.TrimSpace(name), data)
 	if err != nil {
 		return "", false, err
 	}
@@ -49,7 +49,7 @@ func (s *fileStore) Store(name, value string) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return err
 	}
-	protected, err := s.protect([]byte(value))
+	protected, err := s.protect(strings.TrimSpace(name), []byte(value))
 	if err != nil {
 		return err
 	}

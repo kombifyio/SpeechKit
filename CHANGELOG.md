@@ -38,6 +38,27 @@ IDs, source paths, and other maintainer-only vocabulary.
 
 ### Fixed
 
+- The Windows Companion Voice Agent dock now uses the SpeechKit Voice UI Kit
+  Opal visual (`variant="opal"`), shows complete agent responses without
+  truncating after two lines, keeps turn boundaries cleanly separated, fixes
+  clipped dock card shadows, adds a clear connecting animation on both the card
+  and pill, lets you choose transcript visibility (You & Agent, Agent only, or
+  Off) in the Voice Agent menu, and stops overriding your speech language with
+  the Windows UI language.
+
+- Deepgram Voice Agent sessions now default to multilingual recognition
+  (`auto`) when no specific speech language is configured, so German and other
+  supported languages are recognized reliably instead of being biased toward
+  English.
+
+- Voice Agent sessions consistently finalize user and agent turns across
+  providers (including Gemini Live), preventing consecutive answers from
+  running together without separation.
+
+- The Windows Companion reuses its background-warmed agent harness manifest
+  when starting Voice Agent and Assist Mode sessions, removing a multi-second
+  connecting delay on every start.
+
 - Deepgram Voice Agent sessions with Companion tools now connect reliably
   instead of failing at session start with a Settings schema error.
 
@@ -148,6 +169,33 @@ Developers can use the stable SDK independently of experimental integrations.
 Experimental integrations use a separate module. Voice agents now recognize
 their adapter names when resolving supported options. Command-line and MCP
 behavior is unchanged.
+
+## 0.82.12 (2026-12-06)
+
+### Features
+
+* **speechkit:** enforce versioned vc1 AI-credit receipts and settle via Gateway broker
+
+### Bug Fixes
+
+* **speechkit:** admin session only from a same-origin login; Basic auth mints no cookie; test-UI login pairs the CSRF cookie
+* **speechkit:** default hosted voice agent to auto locale and finalize streaming turns
+* **speechkit:** eliminate publish-oss script injection, bind release HEAD SHA and enable production build tag
+* **speechkit:** enforce local-volume Codex binary admission & Foundry credential endpoint binding
+* **speechkit:** enforce Postgres verify-full, OTLP verified TLS & Piper voice_dir confinement
+* **speechkit:** enforce server delegate policy, block credential URL retargeting & verify update manifests before selection
+* **speechkit:** harden model path containment (SC-2), name-bound filecrypt AAD (SEC-3) & discovery/server-token origin binding (CP-2)
+* **speechkit:** harden WebView2 signer verification and control-plane origin/runtime guards
+* **speechkit:** harden whisper-server loopback path secret & identity fail-closed and reconcile 2026-10-02 security review
+* **speechkit:** strip credential headers on cross-origin redirects and scrub DSNs/passwords in procguard
+* **speechkit:** use exclusive temp file for installer downloads and bound HTTP model byte budgets
+
+### Performance Improvements
+
+* **ci:** remove duplicate Windows release handoff
+* **speechkit:** share Gateway TLS pool (22x), drop wake/binding regex compiles & cache segment dictionary
+* **speechkit:** single-alloc audio frames (2-3.5x), int64 RMS, regex cache & zero-alloc queue sizing
+* **speechkit:** split Website & dashboard bundles with AST Paraglide tree-shaking
 
 ## 0.82.11 (2026-12-03)
 

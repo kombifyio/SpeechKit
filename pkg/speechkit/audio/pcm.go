@@ -62,8 +62,15 @@ func PCMLevel(pcm []byte) float64 {
 		return 0
 	}
 
-	var sumSquares float64
-	for i := 0; i+1 < len(pcm); i += BytesPerSample {
+	// Every normalized square is s²/2³⁰ with s² <= 2³⁰, so the float64 running
+	// sum stays exact while the integer sum of s² stays within 2⁵³, which
+	// exactSquareSumSamples samples cannot exceed. Summing those samples as
+	// integers therefore gives the bit-identical sum without a serial float
+	// dependency per sample; any later samples continue in float64 exactly as
+	// before, from that same exact value.
+	exact := min(sampleCount, exactSquareSumSamples)
+	sumSquares := float64(sumSquaresS16LE(pcm[:exact*BytesPerSample])) / (1 << 30)
+	for i := exact * BytesPerSample; i+1 < len(pcm); i += BytesPerSample {
 		sample := int16(binary.LittleEndian.Uint16(pcm[i : i+2])) // #nosec G115 -- PCM S16LE decoding reinterprets identical-width sample bits.
 		normalized := float64(sample) / 32768.0
 		sumSquares += normalized * normalized
@@ -77,4 +84,32 @@ func PCMLevel(pcm []byte) float64 {
 		return 1
 	}
 	return level
+}
+
+// exactSquareSumSamples is the most S16 samples whose squares (each at most
+// 2³⁰) sum to at most 2⁵³, the range where float64 holds every integer.
+const exactSquareSumSamples = 1 << 23
+
+// sumSquaresS16LE returns the exact sum of the squared S16LE samples in pcm
+// (len(pcm) even, at most exactSquareSumSamples samples). Four independent
+// accumulators keep the loop free of a single carried dependency.
+func sumSquaresS16LE(pcm []byte) int64 {
+	var a, b, c, d int64
+	for len(pcm) >= 8 {
+		s0 := int64(int16(binary.LittleEndian.Uint16(pcm[0:2]))) // #nosec G115 -- PCM S16LE decoding reinterprets identical-width sample bits.
+		s1 := int64(int16(binary.LittleEndian.Uint16(pcm[2:4]))) // #nosec G115 -- PCM S16LE decoding reinterprets identical-width sample bits.
+		s2 := int64(int16(binary.LittleEndian.Uint16(pcm[4:6]))) // #nosec G115 -- PCM S16LE decoding reinterprets identical-width sample bits.
+		s3 := int64(int16(binary.LittleEndian.Uint16(pcm[6:8]))) // #nosec G115 -- PCM S16LE decoding reinterprets identical-width sample bits.
+		a += s0 * s0
+		b += s1 * s1
+		c += s2 * s2
+		d += s3 * s3
+		pcm = pcm[8:]
+	}
+	for len(pcm) >= 2 {
+		s0 := int64(int16(binary.LittleEndian.Uint16(pcm[0:2]))) // #nosec G115 -- PCM S16LE decoding reinterprets identical-width sample bits.
+		a += s0 * s0
+		pcm = pcm[2:]
+	}
+	return a + b + c + d
 }

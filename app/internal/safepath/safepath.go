@@ -61,6 +61,22 @@ func LocalAbsolute(path string) error {
 	return nil
 }
 
+// LocalPath resolves a local absolute path, including any existing symlink
+// prefix when the final directories have not been created yet.
+func LocalPath(path string) (string, error) {
+	if err := LocalAbsolute(path); err != nil {
+		return "", err
+	}
+	resolved, err := resolveExistingPrefix(filepath.Clean(strings.TrimSpace(path)))
+	if err != nil {
+		return "", err
+	}
+	if err := LocalAbsolute(resolved); err != nil {
+		return "", err
+	}
+	return resolved, nil
+}
+
 // Executable checks a configured executable path: absolute, local, an
 // existing regular file (after following symlinks), and a base name equal to
 // one of names, compared case-insensitively ("piper", "piper.exe").
@@ -116,9 +132,8 @@ func nameAllowed(base string, names []string) bool {
 
 // Contained resolves path (made absolute, symlinks followed) and returns
 // the resolved form when it lies strictly inside one of roots. A path that
-// no longer exists is resolved through its parent directory, so a caller
-// deleting an already-removed file still gets a containment answer; the
-// returned error then wraps fs.ErrNotExist only when the parent is gone too.
+// does not exist yet is resolved through its nearest existing ancestor.
+// A dangling symlink or an inaccessible prefix fails closed.
 func Contained(path string, roots ...string) (string, error) {
 	p := strings.TrimSpace(path)
 	if p == "" {
@@ -149,8 +164,9 @@ func Contained(path string, roots ...string) (string, error) {
 		if err != nil {
 			continue
 		}
-		if r, err := filepath.EvalSymlinks(rootAbs); err == nil {
-			rootAbs = r
+		rootAbs, err = LocalPath(rootAbs)
+		if err != nil {
+			continue
 		}
 		if within(resolved, rootAbs) {
 			return resolved, nil
@@ -162,8 +178,8 @@ func Contained(path string, roots ...string) (string, error) {
 	return "", fmt.Errorf("%w: %q", ErrOutsideAllowed, p)
 }
 
-// resolveExistingPrefix follows symlinks for path, or for its parent when
-// path itself does not exist (yet or any more).
+// resolveExistingPrefix follows symlinks through the nearest existing
+// ancestor when the final path does not exist yet.
 func resolveExistingPrefix(path string) (string, error) {
 	resolved, err := filepath.EvalSymlinks(path)
 	if err == nil {
@@ -172,7 +188,15 @@ func resolveExistingPrefix(path string) (string, error) {
 	if !errors.Is(err, fs.ErrNotExist) {
 		return "", err
 	}
-	parent, perr := filepath.EvalSymlinks(filepath.Dir(path))
+	// A dangling symlink is an existing entry, not a missing path suffix.
+	// Do not turn a failed symlink resolution back into an unchecked path.
+	if _, lerr := os.Lstat(path); lerr == nil || !errors.Is(lerr, fs.ErrNotExist) {
+		return "", err
+	}
+	if filepath.Dir(path) == path {
+		return "", err
+	}
+	parent, perr := resolveExistingPrefix(filepath.Dir(path))
 	if perr != nil {
 		return "", perr
 	}

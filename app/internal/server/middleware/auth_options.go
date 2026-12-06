@@ -88,6 +88,10 @@ type AuthOptions struct {
 	// available — only the implicit anonymous identity is suppressed.
 	RequireAuthenticatedMode bool
 	TrustedProxyCIDRs        []string
+	// PublicURLProvider returns [server].public_url. Its origin counts as
+	// this server's own when admin browser requests are checked for
+	// cross-origin use (see AdminRequestFromOwnOrigin). Nil means none.
+	PublicURLProvider func() string
 	// OIDCVerifier validates a request's Bearer JWT and maps its claims to an
 	// Identity. Set by bootstrap only when AuthMode is "oidc"; nil otherwise.
 	OIDCVerifier func(*http.Request) (Identity, bool)

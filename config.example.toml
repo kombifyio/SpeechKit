@@ -270,7 +270,8 @@ max_files = 30                # keep at most N rotated logs (older are pruned)
 enabled = false
 retention_days = 90           # 0 disables automatic pruning
 event_log_enabled = false      # mirror to Windows Event Log
-# otlp_endpoint = "..."        # OTLP exporter target; blank disables OTLP
+# otlp_endpoint = "collector.example:4318" # Verified HTTPS by default; blank disables OTLP
+# Use an explicit http://127.0.0.1:4318 URL only for a local development collector.
 
 [feedback]
 save_audio = true         # Legacy compat only; [store] is the preferred config surface

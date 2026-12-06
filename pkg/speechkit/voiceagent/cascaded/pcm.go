@@ -1,36 +1,11 @@
 package cascaded
 
-import (
-	"encoding/binary"
-	"math"
-)
+import "github.com/kombifyio/SpeechKit/pkg/speechkit/audio"
 
-// ChunkRMS computes the RMS level (0.0-1.0) of an S16LE PCM buffer.
-// Matches the formula in app/internal/audio/pcm.PCMLevel; duplicated here to
-// avoid pulling app/internal/audio into this package's import set.
+// ChunkRMS computes the RMS level (0.0-1.0) of an S16LE PCM buffer. It is
+// [audio.PCMLevel]: one implementation of the formula for every caller.
 func ChunkRMS(pcm []byte) float64 {
-	if len(pcm) < 2 {
-		return 0
-	}
-	samples := len(pcm) / 2
-	var sumSq float64
-	for i := 0; i+1 < len(pcm); i += 2 {
-		// #nosec G115 -- bit-pattern reinterpretation of an S16LE PCM
-		// sample (uint16 -> int16). The encoding-binary.Uint16 path is
-		// the only stdlib way to read a little-endian 16-bit value;
-		// the cast preserves the bit pattern, which is what we want.
-		s := int16(binary.LittleEndian.Uint16(pcm[i : i+2]))
-		v := float64(s) / 32768.0
-		sumSq += v * v
-	}
-	level := math.Sqrt(sumSq / float64(samples))
-	if level < 0 {
-		return 0
-	}
-	if level > 1 {
-		return 1
-	}
-	return level
+	return audio.PCMLevel(pcm)
 }
 
 // PCMDurationMs returns the duration of a 16 kHz S16 mono PCM buffer in

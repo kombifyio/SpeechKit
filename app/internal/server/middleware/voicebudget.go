@@ -67,8 +67,9 @@ func verifiedVoiceBudgetFromRequest(r *http.Request, id Identity, secret string)
 	// budget overlay is independent of registered-agent credentials.
 	parts := []string{"speechkit.voice_budget.v1", id.UserID, id.OrgID, reservation, expiry}
 	if len(r.Header.Values(VoiceBudgetReceiptHeader)) > 0 {
-		decoded, decodeErr := base64.RawURLEncoding.Strict().DecodeString(receipt)
-		if decodeErr != nil || len(decoded) != 32 || len(receipt) != 43 || len(r.Header.Values(VoiceBudgetReceiptHeader)) != 1 {
+		encodedReceipt := strings.TrimPrefix(receipt, "vc1.")
+		decoded, decodeErr := base64.RawURLEncoding.Strict().DecodeString(encodedReceipt)
+		if decodeErr != nil || len(decoded) != 32 || len(encodedReceipt) != 43 || len(r.Header.Values(VoiceBudgetReceiptHeader)) != 1 {
 			return VoiceBudget{}, true, errors.New("invalid voice reservation receipt")
 		}
 		parts[0] = "speechkit.voice_budget.v2"

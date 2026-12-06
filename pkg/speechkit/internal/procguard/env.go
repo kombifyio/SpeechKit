@@ -1,7 +1,9 @@
 package procguard
 
 import (
+	"net/url"
 	"os"
+	"regexp"
 	"strings"
 	"sync"
 )
@@ -12,8 +14,8 @@ import (
 // every provider API key in the user's environment, and LLAMA_ARG_* settings
 // that switch llama-server endpoints on behind the host's back.
 
-// sidecarEnvKeep are names a sidecar always receives, whatever the deny
-// rules below say: the process cannot start or find its temp dir without them.
+// sidecarEnvKeep exempts OS basics from name-based deny rules so the child
+// can start and find its temp dir. Credential-bearing values are still denied.
 var sidecarEnvKeep = map[string]bool{
 	"PATH": true, "PATHEXT": true,
 	"SYSTEMROOT": true, "SYSTEMDRIVE": true, "WINDIR": true,
@@ -33,7 +35,33 @@ var sidecarEnvDropPrefixes = []string{
 // sidecarEnvDropSuffixes catch credentials by their conventional names
 // (OPENAI_API_KEY, HF_TOKEN, CLOUDFLARE_API_TOKEN, …).
 var sidecarEnvDropSuffixes = []string{
-	"_API_KEY", "_APIKEY", "_KEY", "_TOKEN", "_SECRET", "_PASSWORD", "_CREDENTIALS",
+	"_API_KEY", "_APIKEY", "_KEY", "_TOKEN", "_SECRET", "_PASSWORD", "_PASS", "_PWD", "_CREDENTIALS",
+}
+
+// Match URL userinfo (including malformed escapes), MySQL driver DSNs and
+// keyword connection strings without parsing or logging credential values.
+var credentialDSN = regexp.MustCompile(`(?i)` +
+	`[a-z][a-z0-9+.-]*://[^/?#\s]*@|` +
+	`^[^\s:/@]+:[^\s@]*@(?:[a-z][a-z0-9+.-]*\(|/)|` +
+	`(?:^|[\s;?&])(?:password|passwd|pass|pwd|token|secret|api_key)\s*=`)
+
+func credentialConnectionString(value string) bool {
+	value = strings.TrimSpace(value)
+	if credentialDSN.MatchString(value) {
+		return true
+	}
+	// Query parameter names may be percent-encoded in connection URLs.
+	u, err := url.Parse(value)
+	if err != nil || u.Scheme == "" {
+		return false
+	}
+	for name := range u.Query() {
+		switch strings.ToLower(name) {
+		case "password", "passwd", "pass", "pwd", "token", "secret", "api_key":
+			return true
+		}
+	}
+	return false
 }
 
 var (
@@ -71,6 +99,7 @@ func HostSidecarEnv() []string {
 // above and every name in drop; it keeps the operating-system basics (PATH,
 // SystemRoot, TEMP/TMP, HOME/USERPROFILE, LANG and LC_*) and everything else,
 // GPU runtime variables (CUDA_*, HIP_*, VULKAN_*, GGML_*, METAL_*) included.
+// Credential-bearing connection strings are dropped regardless of the name.
 // Names compare case-insensitively, as Windows does.
 func SidecarEnv(environ []string, drop ...string) []string {
 	dropNames := make(map[string]bool, len(drop))
@@ -81,10 +110,10 @@ func SidecarEnv(environ []string, drop ...string) []string {
 	}
 	out := make([]string, 0, len(environ))
 	for _, entry := range environ {
-		name, _, _ := strings.Cut(entry, "=")
+		name, value, _ := strings.Cut(entry, "=")
 		// Windows keeps per-drive working directories as "=C:=C:\…" entries;
 		// they have no name and carry nothing secret.
-		if name == "" || sidecarEnvAllowed(strings.ToUpper(name), dropNames) {
+		if name == "" || (sidecarEnvAllowed(strings.ToUpper(name), dropNames) && !credentialConnectionString(value)) {
 			out = append(out, entry)
 		}
 	}
@@ -92,10 +121,10 @@ func SidecarEnv(environ []string, drop ...string) []string {
 }
 
 func sidecarEnvAllowed(name string, dropNames map[string]bool) bool {
-	if sidecarEnvKeep[name] || strings.HasPrefix(name, "LC_") {
+	if sidecarEnvKeep[name] {
 		return true
 	}
-	if dropNames[name] {
+	if dropNames[name] || name == "PGPASSWORD" {
 		return false
 	}
 	for _, prefix := range sidecarEnvDropPrefixes {
