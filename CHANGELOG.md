@@ -170,6 +170,12 @@ Experimental integrations use a separate module. Voice agents now recognize
 their adapter names when resolving supported options. Command-line and MCP
 behavior is unchanged.
 
+## 0.82.14 (2026-12-07)
+
+### Features
+
+* **speechkit-web:** move the technical getting-started, standards and prompt pages into the message catalogs, German values for review
+
 ## 0.82.13 (2026-12-06)
 
 ### Bug Fixes
