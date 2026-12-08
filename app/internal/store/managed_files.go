@@ -133,13 +133,13 @@ func ContainedFile(st any, path string) (string, error) {
 // record a row deletion left for it (subject_erasure_pending_files, written by
 // the delete triggers in the same transaction) is dropped; a file that stays
 // keeps its record, so an erasure still sees it.
-func (s *sqlStore) removeManagedFile(path string) error {
+func (s *sqlStore) removeManagedFile(ctx context.Context, path string) error {
 	gone, _, err := safepath.RemoveExact(path, s.managedRemovalRoots(path)...)
 	if err != nil {
 		return err
 	}
 	if gone {
-		_, err = s.db.ExecContext(context.Background(), s.dialect.rebind(`DELETE FROM subject_erasure_pending_files WHERE kind = 'managed' AND path = ?`), path)
+		_, err = s.db.ExecContext(context.WithoutCancel(ctx), s.dialect.rebind(`DELETE FROM subject_erasure_pending_files WHERE kind = 'managed' AND path = ?`), path)
 	}
 	return err
 }
@@ -148,12 +148,14 @@ func (s *sqlStore) removeManagedFile(path string) error {
 // name and only inside st's own directories, and drops the deletion record it
 // left once the file is positively gone (removeManagedFile). It reports
 // whether the file is gone. A store without managed files removes nothing.
-func RemoveManagedFile(st any, path string) (bool, error) {
-	remover, ok := st.(interface{ removeManagedFile(string) error })
+func RemoveManagedFile(ctx context.Context, st any, path string) (bool, error) {
+	remover, ok := st.(interface {
+		removeManagedFile(context.Context, string) error
+	})
 	if !ok {
 		return false, safepath.ErrNoAllowedRoots
 	}
-	if err := remover.removeManagedFile(path); err != nil {
+	if err := remover.removeManagedFile(ctx, path); err != nil {
 		return false, err
 	}
 	return true, nil

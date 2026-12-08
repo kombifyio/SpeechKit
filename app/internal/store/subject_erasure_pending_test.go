@@ -493,7 +493,7 @@ func TestEveryFileDeletionIsRecordedSQLite(t *testing.T) {
 	}
 	// A later removal through the store's remover drops the record once the
 	// file is gone.
-	if err := s.removeManagedFile(file); err != nil {
+	if err := s.removeManagedFile(ctx, file); err != nil {
 		t.Fatal(err)
 	}
 	if n := countRows(t, s, `SELECT COUNT(*) FROM subject_erasure_pending_files WHERE path = ?`, file); n != 0 {
@@ -631,7 +631,7 @@ func TestScopeDeleteThenStoreRemoverLeavesNoRecord(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, p := range result.AudioFilePaths {
-		if gone, err := RemoveManagedFile(s, p); err != nil || !gone {
+		if gone, err := RemoveManagedFile(ctx, s, p); err != nil || !gone {
 			t.Fatalf("remove %v %v", gone, err)
 		}
 	}

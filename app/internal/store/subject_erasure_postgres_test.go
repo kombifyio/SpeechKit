@@ -799,7 +799,7 @@ func TestPostgresRuntimeRoleMinimalErasureGrants(t *testing.T) {
 	if _, err := db.ExecContext(ctx, `INSERT INTO subject_erasure_pending_files (subject_ref, kind, path, created_at) VALUES ('sr1_x', 'managed', $1, 0)`, file); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.removeManagedFile(file); err != nil {
+	if err := s.removeManagedFile(ctx, file); err != nil {
 		t.Fatalf("the store's remover in the deploy window: %v", err)
 	}
 	var left int

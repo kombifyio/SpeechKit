@@ -38,6 +38,11 @@ IDs, source paths, and other maintainer-only vocabulary.
 
 ### Fixed
 
+- The Windows Companion no longer accepts Ctrl plus a single letter (such as
+  Ctrl+S or Ctrl+Z) as one of its shortcuts, and does not bind one that is
+  already saved. Saving or undoing in another program started a voice mode
+  each time.
+
 - The Windows Companion Voice Agent dock now uses the SpeechKit Voice UI Kit
   Opal visual (`variant="opal"`), shows complete agent responses without
   truncating after two lines, keeps turn boundaries cleanly separated, fixes
@@ -169,6 +174,13 @@ Developers can use the stable SDK independently of experimental integrations.
 Experimental integrations use a separate module. Voice agents now recognize
 their adapter names when resolving supported options. Command-line and MCP
 behavior is unchanged.
+
+## 0.82.16 (2026-12-08)
+
+### Bug Fixes
+
+* **ci:** resolve SpeechKit go-quality golangci-lint, egress client, and sign-input failures
+* **speechkit:** enforce SERVICE_AUTH_REQUIRE_ED25519 in voiceagent, remotevoice, and render-deploy
 
 ## 0.82.15 (2026-12-08)
 

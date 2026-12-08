@@ -707,7 +707,7 @@ func TestSQLiteStorage3LegacyDirectFileRejectsSymlinkIntoOtherInstall(t *testing
 	if _, err := ContainedFile(s, link); err == nil {
 		t.Fatal("symlink into another install was contained")
 	}
-	if err := s.removeManagedFile(link); err == nil {
+	if err := s.removeManagedFile(context.Background(), link); err == nil {
 		t.Fatal("escaping legacy symlink was treated as this install's file")
 	}
 	if _, err := os.Stat(secret); err != nil {

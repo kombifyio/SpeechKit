@@ -242,7 +242,7 @@ func (s *sqlStore) DeleteRecordingSession(ctx context.Context, id int64) error {
 	if rows == 0 {
 		return sql.ErrNoRows
 	}
-	s.removeSnapshotFiles(snapshotFiles)
+	s.removeSnapshotFiles(ctx, snapshotFiles)
 	return nil
 }
 
@@ -299,7 +299,7 @@ func (s *sqlStore) enforceMeetingRetention() {
 		return
 	}
 	if removed, _ := result.RowsAffected(); removed > 0 {
-		s.removeSnapshotFiles(snapshotFiles)
+		s.removeSnapshotFiles(ctx, snapshotFiles)
 		slog.Info("store: meetings discarded by retention", "count", removed, "days", days)
 	}
 }

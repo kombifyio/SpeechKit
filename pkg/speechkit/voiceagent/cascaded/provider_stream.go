@@ -162,12 +162,11 @@ func (p *Provider) runStreamedTurn(ctx context.Context, agent StreamingAgent, us
 	mu.Unlock()
 	timing.mark("agent_ms")
 	close(segments)
+	// Wait for anything already handed to the speaker to finish playing out.
+	playErr := <-played
 	if agentErr != nil {
-		// What was already handed to the speaker still plays out.
-		<-played
 		return fmt.Errorf("agent: %w", agentErr)
 	}
-	playErr := <-played
 	if err := ctx.Err(); err != nil {
 		return err
 	}

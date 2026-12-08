@@ -28,6 +28,7 @@ import (
 	"time"
 
 	"github.com/kombifyio/SpeechKit/app/internal/runtimepath"
+	"github.com/kombifyio/SpeechKit/pkg/speechkit/netsec"
 )
 
 // pin describes one installable release for one platform.
@@ -268,12 +269,15 @@ func run(ctx context.Context, p pin, progress func(done, total int64)) (err erro
 		}
 	}
 
-	client := &http.Client{CheckRedirect: func(req *http.Request, _ []*http.Request) error {
+	client := netsec.NewClient(netsec.ClientOptions{SetupTraffic: true})
+	client.Timeout = 0
+	baseRedirect := client.CheckRedirect
+	client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
 		if req.URL.Scheme != "https" {
 			return errors.New("refusing a redirect to a non-https URL")
 		}
-		return nil
-	}}
+		return baseRedirect(req, via)
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, p.URL, http.NoBody)
 	if err != nil {
 		return fmt.Errorf("build request: %w", err)

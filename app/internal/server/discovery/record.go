@@ -147,18 +147,22 @@ func validDiscoveryURL(raw string) bool {
 		return false
 	}
 	host = strings.TrimSuffix(host, ".")
-	if len(host) == 0 || len(host) > 253 {
+	if host == "" || len(host) > 253 {
 		return false
 	}
 	for _, label := range strings.Split(host, ".") {
-		if len(label) == 0 || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
+		if label == "" || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
 			return false
 		}
 		for _, c := range label {
-			if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-') {
+			if !isDNSLabelChar(c) {
 				return false
 			}
 		}
 	}
 	return true
+}
+
+func isDNSLabelChar(c rune) bool {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-'
 }

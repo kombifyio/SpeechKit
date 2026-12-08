@@ -46,7 +46,7 @@ func (s *sqlStore) SaveQuickNote(ctx context.Context, text, language, provider s
 		return 0, err
 	}
 	committed := false
-	defer func() { s.discardUncommittedAudio(audioPath, committed) }()
+	defer func() { s.discardUncommittedAudio(ctx, audioPath, committed) }()
 
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -261,7 +261,7 @@ func (s *sqlStore) UpdateQuickNoteCapture(ctx context.Context, id int64, text, p
 	}
 	committed = true
 	if currentAudioPath != "" && currentAudioPath != nextAudioPath {
-		_ = s.removeManagedFile(currentAudioPath)
+		_ = s.removeManagedFile(ctx, currentAudioPath)
 	}
 
 	s.scheduleMaintenance() //nolint:contextcheck // maintenance goroutines must not be bound to request context
@@ -328,7 +328,7 @@ func (s *sqlStore) DeleteQuickNote(ctx context.Context, id int64) error {
 	}
 	committed = true
 	if audioPath != "" {
-		_ = s.removeManagedFile(audioPath)
+		_ = s.removeManagedFile(ctx, audioPath)
 	}
 	return nil
 }

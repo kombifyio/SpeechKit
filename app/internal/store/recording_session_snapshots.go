@@ -160,7 +160,7 @@ func (s *sqlStore) DeleteRecordingSessionSnapshot(ctx context.Context, id int64)
 		`DELETE FROM recording_session_snapshots WHERE id = ?`), id); err != nil {
 		return fmt.Errorf("delete recording session snapshot: %w", err)
 	}
-	s.removeSnapshotFiles([]string{path})
+	s.removeSnapshotFiles(ctx, []string{path})
 	return nil
 }
 
@@ -227,12 +227,12 @@ func (s *sqlStore) snapshotFilesForSessionDelete(ctx context.Context, where stri
 // removeSnapshotFiles deletes image files best-effort: the database row is
 // already gone, so a failed remove must not fail the operation. Only files
 // inside the store's own directories are removed (removeManagedFile).
-func (s *sqlStore) removeSnapshotFiles(paths []string) {
+func (s *sqlStore) removeSnapshotFiles(ctx context.Context, paths []string) {
 	for _, path := range paths {
 		if path == "" {
 			continue
 		}
-		if err := s.removeManagedFile(path); err != nil {
+		if err := s.removeManagedFile(ctx, path); err != nil {
 			slog.Warn("store: snapshot file not removed", "err", err)
 		}
 	}
@@ -270,7 +270,7 @@ func (s *sqlStore) sweepOrphanedSnapshots(now time.Time) int {
 		if err != nil || now.Sub(info.ModTime()) < orphanAudioMinAge {
 			continue
 		}
-		if err := s.removeManagedFile(filepath.Join(s.snapshotDir, name)); err != nil {
+		if err := s.removeManagedFile(context.Background(), filepath.Join(s.snapshotDir, name)); err != nil {
 			slog.Warn("store: orphaned snapshot not removed", "err", err)
 			continue
 		}

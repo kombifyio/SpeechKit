@@ -77,7 +77,7 @@ func (s *sqlStore) insertTranscription(ctx context.Context, text, language, prov
 		return 0, fmt.Errorf("%s: persist transcription audio: %w", s.dialect.name, err)
 	}
 	committed := false
-	defer func() { s.discardUncommittedAudio(audioPath, committed) }()
+	defer func() { s.discardUncommittedAudio(ctx, audioPath, committed) }()
 	if strings.TrimSpace(model) == "" {
 		model = s.transcriptionModelHint(provider)
 	}

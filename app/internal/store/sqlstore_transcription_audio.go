@@ -26,7 +26,7 @@ func (s *sqlStore) UpdateTranscriptionAudio(ctx context.Context, id, durationMs 
 		}
 	}
 	committed := false
-	defer func() { s.discardUncommittedAudio(persisted, committed) }()
+	defer func() { s.discardUncommittedAudio(ctx, persisted, committed) }()
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err

@@ -221,10 +221,7 @@ func (s *SQLiteStore) Compact(ctx context.Context) error {
 	if _, err := s.db.ExecContext(ctx, `VACUUM`); err != nil {
 		return fmt.Errorf("sqlite vacuum: %w", err)
 	}
-	if err := walCheckpointTruncate(ctx, s.db); err != nil {
-		return err
-	}
-	return nil
+	return walCheckpointTruncate(ctx, s.db)
 }
 
 // sqliteJournalSizeLimit is 4 MiB. Without it a checkpoint that cannot
@@ -288,7 +285,7 @@ func restrictSQLiteDirectory(dir string) {
 	if info.Mode().Perm()&0o077 == 0 {
 		return
 	}
-	if err := os.Chmod(dir, 0o700); err != nil {
+	if err := os.Chmod(dir, 0o700); err != nil { // #nosec G302 -- directory requires owner execute bit (0700) for traversal
 		slog.Warn("store: sqlite directory mode", "err", err)
 	}
 }
@@ -303,7 +300,13 @@ func restrictSQLiteFile(path string, create bool) {
 		return
 	}
 	if create {
-		file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+		root, err := os.OpenRoot(filepath.Dir(path))
+		if err != nil {
+			slog.Warn("store: sqlite file create", "err", err)
+			return
+		}
+		defer root.Close() //nolint:errcheck // best-effort cleanup of directory handle
+		file, err := root.OpenFile(filepath.Base(path), os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 		if err == nil {
 			_ = file.Chmod(0o600)
 			_ = file.Close()

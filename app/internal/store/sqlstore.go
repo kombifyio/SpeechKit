@@ -168,11 +168,11 @@ func (s *sqlStore) persistAudio(audio AudioAssetInput, prefix string) (string, e
 // was never committed. Without it a failed insert (SQLITE_BUSY, a cancelled
 // request) left a recording on disk that no row, retention pass or erasure
 // would ever find again.
-func (s *sqlStore) discardUncommittedAudio(path string, committed bool) {
+func (s *sqlStore) discardUncommittedAudio(ctx context.Context, path string, committed bool) {
 	if committed || path == "" {
 		return
 	}
-	if err := s.removeManagedFile(path); err != nil {
+	if err := s.removeManagedFile(ctx, path); err != nil {
 		slog.Warn("store: uncommitted audio not removed", "err", err)
 	}
 }

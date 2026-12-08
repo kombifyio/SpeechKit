@@ -12,7 +12,10 @@ import (
 	"github.com/golang-jwt/jwt/v5"
 )
 
-const speechKitServiceAuthKeyEnv = "SPEECHKIT_SERVICE_AUTH_ED25519_PRIVATE_KEY"
+const (
+	speechKitServiceAuthKeyEnv   = "SPEECHKIT_SERVICE_AUTH_ED25519_PRIVATE_KEY"
+	serviceAuthRequireEd25519Env = "SERVICE_AUTH_REQUIRE_ED25519"
+)
 
 func serviceTokenPrivateKeyFromEnv() string {
 	if key := os.Getenv(speechKitServiceAuthKeyEnv); key != "" {
@@ -21,8 +24,30 @@ func serviceTokenPrivateKeyFromEnv() string {
 	return os.Getenv("SERVICE_AUTH_ED25519_PRIVATE_KEY")
 }
 
+func parseServiceAuthRequireEd25519(raw string) (bool, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", "0", "f", "false", "no", "n", "off":
+		return false, nil
+	case "1", "t", "true", "yes", "y", "on":
+		return true, nil
+	default:
+		return false, errors.New("invalid " + serviceAuthRequireEd25519Env + " value")
+	}
+}
+
 func ServiceTokenSignerFromEnv() (*ServiceTokenSigner, error) {
-	return NewServiceTokenSigner(os.Getenv("SERVICE_AUTH_SECRET"), serviceTokenPrivateKeyFromEnv())
+	requireEd25519, err := parseServiceAuthRequireEd25519(os.Getenv(serviceAuthRequireEd25519Env))
+	if err != nil {
+		return nil, err
+	}
+	encodedPrivateKey := serviceTokenPrivateKeyFromEnv()
+	if requireEd25519 {
+		if encodedPrivateKey == "" {
+			return nil, errors.New("service auth Ed25519 private key is required when " + serviceAuthRequireEd25519Env + " is enabled")
+		}
+		return NewServiceTokenSigner("", encodedPrivateKey)
+	}
+	return NewServiceTokenSigner(os.Getenv("SERVICE_AUTH_SECRET"), encodedPrivateKey)
 }
 
 // ServiceTokenSigner selects the configured service identity without changing

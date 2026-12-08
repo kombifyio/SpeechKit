@@ -20,6 +20,7 @@ import (
 
 	"github.com/kombifyio/SpeechKit/pkg/speechkit/internal/logutil"
 	"github.com/kombifyio/SpeechKit/pkg/speechkit/internal/procguard"
+	"github.com/kombifyio/SpeechKit/pkg/speechkit/netsec"
 	"github.com/kombifyio/SpeechKit/pkg/speechkit/provideropts"
 )
 
@@ -98,7 +99,7 @@ func NewSherpaPiper(opts SherpaPiperOpts) (*SherpaPiper, error) {
 		binary:    binaryPath,
 		voicesDir: voices,
 		timeout:   timeout,
-		client:    &http.Client{Timeout: timeout},
+		client:    netsec.NewClient(netsec.ClientOptions{Timeout: timeout}),
 	}, nil
 }
 

@@ -20,6 +20,7 @@ import (
 
 	"github.com/kombifyio/SpeechKit/app/internal/config"
 	"github.com/kombifyio/SpeechKit/app/internal/server/pairing"
+	"github.com/kombifyio/SpeechKit/pkg/speechkit/netsec"
 )
 
 const pairingUsage = `usage: speechkit-server pairing <command> [flags]
@@ -188,7 +189,9 @@ func newPairingClient(configPath, serverURL string) (*pairingClient, error) {
 	if token == "" {
 		return nil, fmt.Errorf("no server bearer in $%s; device pairing is managed with the server bearer", envName)
 	}
-	return &pairingClient{base: base, token: token, http: &http.Client{Timeout: 10 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}, nil
+	httpClient := netsec.NewClient(netsec.ClientOptions{Timeout: 10 * time.Second})
+	httpClient.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	return &pairingClient{base: base, token: token, http: httpClient}, nil
 }
 
 func (c *pairingClient) do(ctx context.Context, method, path string, body any) ([]byte, int, error) {

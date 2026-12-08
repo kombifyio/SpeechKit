@@ -237,7 +237,11 @@ func sqliteImmediateTx(ctx context.Context, db *sql.DB, fn func(*sql.Conn) error
 	if err != nil {
 		return err
 	}
-	defer conn.Close()
+	defer func() {
+		if closeErr := conn.Close(); closeErr != nil && err == nil {
+			err = closeErr
+		}
+	}()
 	if _, err := conn.ExecContext(ctx, `BEGIN IMMEDIATE`); err != nil {
 		return err
 	}
@@ -246,7 +250,8 @@ func sqliteImmediateTx(ctx context.Context, db *sql.DB, fn func(*sql.Conn) error
 			_, _ = conn.ExecContext(context.WithoutCancel(ctx), `ROLLBACK`)
 		}
 	}()
-	if err = fn(conn); err != nil {
+	err = fn(conn)
+	if err != nil {
 		return err
 	}
 	_, err = conn.ExecContext(ctx, `COMMIT`)

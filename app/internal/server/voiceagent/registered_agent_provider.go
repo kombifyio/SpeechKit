@@ -151,10 +151,13 @@ func gatewayPolicyWarmer(ctx context.Context, agentEndpoint string, agentClient 
 		return nil
 	}
 	target := (&url.URL{Scheme: "https", Host: parsed.Host, Path: "/v1/speechkit/healthz", RawQuery: "warm=agents"}).String()
-	client := &http.Client{}
+	var client *http.Client
 	if agentClient != nil {
-		// The agent client's transport, and with it the connection the turn reuses.
-		client.Transport = agentClient.Transport
+		// Reuse the agent client's transport, and with it the connection the turn reuses.
+		copied := *agentClient
+		client = &copied
+	} else {
+		client = netsec.NewClient(netsec.ClientOptions{Timeout: 4 * time.Second})
 	}
 	client.Timeout = 4 * time.Second
 	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }

@@ -250,7 +250,7 @@ func (s *sqlStore) sweepSessionRawMaterial(ctx context.Context, sessionID int64,
 	if err := tx.Commit(); err != nil {
 		return RetentionSweep{}, fmt.Errorf("commit retention sweep: %w", err)
 	}
-	sweep.SnapshotFiles = s.removeFilesCounted(snapshotPaths)
+	sweep.SnapshotFiles = s.removeFilesCounted(ctx, snapshotPaths)
 	return sweep, nil
 }
 
@@ -275,13 +275,13 @@ func (s *sqlStore) runSweepSteps(ctx context.Context, tx execContexter, steps []
 	return nil
 }
 
-func (s *sqlStore) removeFilesCounted(paths []string) int64 {
+func (s *sqlStore) removeFilesCounted(ctx context.Context, paths []string) int64 {
 	var removed int64
 	for _, path := range paths {
 		if path == "" {
 			continue
 		}
-		if err := s.removeManagedFile(path); err != nil {
+		if err := s.removeManagedFile(ctx, path); err != nil {
 			slog.Warn("store: file not removed by retention", "err", err)
 			continue
 		}
@@ -509,7 +509,7 @@ func (s *sqlStore) removeAudioCreatedBefore(cutoff time.Time) int64 {
 	}
 	var removed int64
 	for _, a := range assets {
-		if err := s.removeManagedFile(a.path); err != nil {
+		if err := s.removeManagedFile(ctx, a.path); err != nil {
 			slog.Warn("store: remove retained audio", "err", err)
 			continue
 		}
@@ -597,9 +597,9 @@ func (s *sqlStore) discardHistoryOlderThan(ctx context.Context, cutoff time.Time
 	if err := tx.Commit(); err != nil {
 		return RetentionSweep{}, fmt.Errorf("commit history ttl: %w", err)
 	}
-	sweep.AudioFiles = s.removeFilesCounted(audioPaths)
+	sweep.AudioFiles = s.removeFilesCounted(ctx, audioPaths)
 	if sweep.Sessions > 0 {
-		sweep.SnapshotFiles = s.removeFilesCounted(snapshotFiles)
+		sweep.SnapshotFiles = s.removeFilesCounted(ctx, snapshotFiles)
 	}
 	return sweep, nil
 }

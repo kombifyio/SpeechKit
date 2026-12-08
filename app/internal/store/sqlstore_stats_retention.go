@@ -134,7 +134,7 @@ func (s *sqlStore) enforceStorageLimit() {
 		return
 	}
 	for _, e := range chosen {
-		if err := s.removeManagedFile(e.path); err != nil {
+		if err := s.removeManagedFile(context.Background(), e.path); err != nil {
 			slog.Warn("store: remove audio", "err", err)
 		}
 	}

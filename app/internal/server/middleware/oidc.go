@@ -143,7 +143,7 @@ func (v *OIDCValidator) VerifyWithError(r *http.Request) (Identity, error) {
 	}
 	tok, err := jwt.ParseSigned(raw, oidcAllowedAlgorithms)
 	if err != nil || len(tok.Headers) == 0 {
-		return Identity{}, nil
+		return Identity{}, nil //nolint:nilerr // malformed JWT is a definite 401 rejection, not a 503 outage
 	}
 
 	key, err := v.keyForToken(r.Context(), tok.Headers[0].KeyID)
@@ -157,7 +157,7 @@ func (v *OIDCValidator) VerifyWithError(r *http.Request) (Identity, error) {
 	var registered jwt.Claims
 	all := map[string]any{}
 	if err := tok.Claims(key, &registered, &all); err != nil {
-		return Identity{}, nil
+		return Identity{}, nil //nolint:nilerr // invalid JWT signature is a definite 401 rejection, not a 503 outage
 	}
 	// The tenant claim is read from the signature-verified claim set, so a
 	// forged tenant cannot steer the expected issuer.
@@ -170,7 +170,7 @@ func (v *OIDCValidator) VerifyWithError(r *http.Request) (Identity, error) {
 		AnyAudience: jwt.Audience{v.cfg.Audience},
 		Time:        v.now(),
 	}, v.leeway); err != nil {
-		return Identity{}, nil
+		return Identity{}, nil //nolint:nilerr // expired or mismatched JWT claims are a definite 401 rejection, not a 503 outage
 	}
 	if strings.TrimSpace(registered.Subject) == "" {
 		return Identity{}, nil

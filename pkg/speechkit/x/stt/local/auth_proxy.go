@@ -15,6 +15,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/kombifyio/SpeechKit/pkg/speechkit/netsec"
 )
 
 // ErrAuthProxyUnavailable is returned when the keyed loopback proxy in front
@@ -72,12 +74,11 @@ func startAuthProxy(ctx context.Context, listenPort, upstreamPort int, requestPa
 		MaxIdleConns:    4,
 		IdleConnTimeout: 30 * time.Second,
 	}
-	client := &http.Client{
-		Transport: transport,
-		// A redirect from the child is never followed: the answer goes back to
-		// the caller unchanged and the caller decides.
-		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
-	}
+	client := netsec.NewClient(netsec.ClientOptions{InnerTransport: transport})
+	client.Timeout = 0
+	// A redirect from the child is never followed: the answer goes back to
+	// the caller unchanged and the caller decides.
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 
 	p := &authProxy{key: key, upstream: transport, baseURL: "http://" + net.JoinHostPort("127.0.0.1", strconv.Itoa(addr.Port))}
 	p.srv = &http.Server{

@@ -84,7 +84,7 @@ func (s *sqlStore) DeleteTranscription(ctx context.Context, id int64) error {
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("commit transcription delete: %w", err)
 	}
-	s.removeAudioFiles(paths)
+	s.removeAudioFiles(ctx, paths)
 	return nil
 }
 
@@ -235,9 +235,9 @@ func (s *sqlStore) enforceTranscriptRetention() {
 		slog.Warn("store: commit transcript retention", "err", err)
 		return
 	}
-	s.removeAudioFiles(audioPaths)
+	s.removeAudioFiles(ctx, audioPaths)
 	if removed["dictation_sessions"] > 0 {
-		s.removeSnapshotFiles(snapshotFiles)
+		s.removeSnapshotFiles(ctx, snapshotFiles)
 	}
 	if removed["transcripts"]+removed["voice_agent_sessions"]+removed["dictation_sessions"] > 0 {
 		slog.Info("store: history discarded by retention",
@@ -279,7 +279,7 @@ func (s *sqlStore) sweepOrphanedAudio(now time.Time) int {
 		if err != nil || now.Sub(info.ModTime()) < orphanAudioMinAge {
 			continue
 		}
-		if err := s.removeManagedFile(filepath.Join(s.audioDir, name)); err != nil {
+		if err := s.removeManagedFile(context.Background(), filepath.Join(s.audioDir, name)); err != nil {
 			slog.Warn("store: orphaned audio not removed", "err", err)
 			continue
 		}
@@ -291,9 +291,9 @@ func (s *sqlStore) sweepOrphanedAudio(now time.Time) int {
 	return removed
 }
 
-func (s *sqlStore) removeAudioFiles(paths []string) {
+func (s *sqlStore) removeAudioFiles(ctx context.Context, paths []string) {
 	for _, path := range paths {
-		if err := s.removeManagedFile(path); err != nil {
+		if err := s.removeManagedFile(ctx, path); err != nil {
 			slog.Warn("store: audio file not removed", "err", err)
 		}
 	}

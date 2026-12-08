@@ -150,8 +150,11 @@ func runDialogue(ctx context.Context, session *client.VoiceAgentSession) error {
 	defer stopCancel()
 	_ = session.SendStop(stopCtx)
 	_ = session.Close()
-	<-errCh
+	second := <-errCh
 	wg.Wait()
+	if first == nil {
+		first = second
+	}
 
 	if errors.Is(first, context.Canceled) || errors.Is(first, context.DeadlineExceeded) {
 		return nil
