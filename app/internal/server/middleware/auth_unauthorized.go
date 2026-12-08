@@ -37,6 +37,21 @@ func writeAuthError(w http.ResponseWriter) {
 	})
 }
 
+func writeAuthDependencyUnavailable(w http.ResponseWriter) {
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Retry-After", "2")
+	w.WriteHeader(http.StatusServiceUnavailable)
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"error": map[string]any{
+			"code":    "auth_dependency_unavailable",
+			"message": "identity verification temporarily unavailable",
+		},
+		"error_code": "auth_dependency_unavailable",
+		"retryable":  true,
+	})
+}
+
 // adminAuthErrorStyleCSS and adminAuthErrorScriptJS hold the exact inline
 // <style>/<script> bodies of the admin sign-in page. They are kept as named
 // constants so their sha256 hashes can be pinned in the page's

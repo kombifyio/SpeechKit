@@ -62,20 +62,17 @@ func (s *sqlStore) SaveRecordingSession(ctx context.Context, session RecordingSe
 }
 
 func (s *sqlStore) UpdateRecordingSessionSummary(ctx context.Context, id int64, summary string) error {
-	scopeID, err := s.scopeID(ctx)
+	scopes, err := s.scopes(ctx)
 	if err != nil {
 		return err
 	}
+	inScope, scopeArgs := scopes.where("scope_id")
 	now := time.Now().UTC()
 	result, err := s.db.ExecContext(ctx, s.dialect.rebind(fmt.Sprintf(
 		`UPDATE recording_sessions
 		 SET summary = ?, summary_status = ?, summary_error = '', summary_updated_at = ?, updated_at = %s
-		 WHERE id = ? AND scope_id = ?`, s.dialect.now())),
-		strings.TrimSpace(summary),
-		string(RecordingSessionSummaryReady),
-		now,
-		id,
-		scopeID,
+		 WHERE id = ? AND `, s.dialect.now())+inScope),
+		scopedArgs(scopeArgs, strings.TrimSpace(summary), string(RecordingSessionSummaryReady), now, id)...,
 	)
 	if err != nil {
 		return fmt.Errorf("update recording session summary: %w", err)
@@ -88,10 +85,11 @@ func (s *sqlStore) UpdateRecordingSessionSummary(ctx context.Context, id int64, 
 }
 
 func (s *sqlStore) UpdateRecordingSessionCaptureStatus(ctx context.Context, id int64, status RecordingSessionCaptureStatus, at time.Time) error {
-	scopeID, err := s.scopeID(ctx)
+	scopes, err := s.scopes(ctx)
 	if err != nil {
 		return err
 	}
+	inScope, scopeArgs := scopes.where("scope_id")
 	status = normalizeRecordingSessionCaptureStatus(status)
 	if at.IsZero() {
 		at = time.Now().UTC()
@@ -121,11 +119,12 @@ func (s *sqlStore) UpdateRecordingSessionCaptureStatus(ctx context.Context, id i
 		)
 	}
 	query := fmt.Sprintf(
-		`UPDATE recording_sessions SET %s, updated_at = %s WHERE id = ? AND scope_id = ?`,
+		`UPDATE recording_sessions SET %s, updated_at = %s WHERE id = ? AND `,
 		strings.Join(setParts, ", "),
 		s.dialect.now(),
-	)
-	args = append(args, id, scopeID)
+	) + inScope
+	args = append(args, id)
+	args = append(args, scopeArgs...)
 	result, err := s.db.ExecContext(ctx, s.dialect.rebind(query), args...)
 	if err != nil {
 		return fmt.Errorf("update recording session capture status: %w", err)
@@ -138,10 +137,11 @@ func (s *sqlStore) UpdateRecordingSessionCaptureStatus(ctx context.Context, id i
 }
 
 func (s *sqlStore) UpdateRecordingSessionSummaryStatus(ctx context.Context, id int64, status RecordingSessionSummaryStatus, message string, at time.Time) error {
-	scopeID, err := s.scopeID(ctx)
+	scopes, err := s.scopes(ctx)
 	if err != nil {
 		return err
 	}
+	inScope, scopeArgs := scopes.where("scope_id")
 	status = normalizeRecordingSessionSummaryStatus(status)
 	if at.IsZero() {
 		at = time.Now().UTC()
@@ -151,12 +151,8 @@ func (s *sqlStore) UpdateRecordingSessionSummaryStatus(ctx context.Context, id i
 	result, err := s.db.ExecContext(ctx, s.dialect.rebind(fmt.Sprintf(
 		`UPDATE recording_sessions
 		 SET summary_status = ?, summary_error = ?, summary_updated_at = ?, updated_at = %s
-		 WHERE id = ? AND scope_id = ?`, s.dialect.now())),
-		string(status),
-		strings.TrimSpace(message),
-		at,
-		id,
-		scopeID,
+		 WHERE id = ? AND `, s.dialect.now())+inScope),
+		scopedArgs(scopeArgs, string(status), strings.TrimSpace(message), at, id)...,
 	)
 	if err != nil {
 		return fmt.Errorf("update recording session summary status: %w", err)
@@ -169,10 +165,11 @@ func (s *sqlStore) UpdateRecordingSessionSummaryStatus(ctx context.Context, id i
 }
 
 func (s *sqlStore) FinishRecordingSession(ctx context.Context, id int64, summary string, endedAt time.Time) error {
-	scopeID, err := s.scopeID(ctx)
+	scopes, err := s.scopes(ctx)
 	if err != nil {
 		return err
 	}
+	inScope, scopeArgs := scopes.where("scope_id")
 	if endedAt.IsZero() {
 		endedAt = time.Now().UTC()
 	}
@@ -191,13 +188,14 @@ func (s *sqlStore) FinishRecordingSession(ctx context.Context, id int64, summary
 			`UPDATE recording_sessions
 			 SET status = ?, capture_status = ?, capture_stopped_at = COALESCE(capture_stopped_at, ?),
 			     ended_at = ?, updated_at = %s
-			 WHERE id = ? AND scope_id = ?`, s.dialect.now())),
-			string(RecordingSessionStatusFinished),
-			string(RecordingSessionCaptureStopped),
-			endedAt.UTC(),
-			endedAt.UTC(),
-			id,
-			scopeID,
+			 WHERE id = ? AND `, s.dialect.now())+inScope),
+			scopedArgs(scopeArgs,
+				string(RecordingSessionStatusFinished),
+				string(RecordingSessionCaptureStopped),
+				endedAt.UTC(),
+				endedAt.UTC(),
+				id,
+			)...,
 		)
 	} else {
 		result, err2 = s.db.ExecContext(ctx, s.dialect.rebind(fmt.Sprintf(
@@ -205,16 +203,17 @@ func (s *sqlStore) FinishRecordingSession(ctx context.Context, id int64, summary
 			 SET status = ?, capture_status = ?, capture_stopped_at = COALESCE(capture_stopped_at, ?),
 			     summary = ?, summary_status = ?, summary_error = '', summary_updated_at = ?,
 			     ended_at = ?, updated_at = %s
-			 WHERE id = ? AND scope_id = ?`, s.dialect.now())),
-			string(RecordingSessionStatusFinished),
-			string(RecordingSessionCaptureStopped),
-			endedAt.UTC(),
-			summary,
-			string(RecordingSessionSummaryReady),
-			endedAt.UTC(),
-			endedAt.UTC(),
-			id,
-			scopeID,
+			 WHERE id = ? AND `, s.dialect.now())+inScope),
+			scopedArgs(scopeArgs,
+				string(RecordingSessionStatusFinished),
+				string(RecordingSessionCaptureStopped),
+				endedAt.UTC(),
+				summary,
+				string(RecordingSessionSummaryReady),
+				endedAt.UTC(),
+				endedAt.UTC(),
+				id,
+			)...,
 		)
 	}
 	if err2 != nil {
@@ -228,12 +227,14 @@ func (s *sqlStore) FinishRecordingSession(ctx context.Context, id int64, summary
 }
 
 func (s *sqlStore) DeleteRecordingSession(ctx context.Context, id int64) error {
-	scopeID, err := s.scopeID(ctx)
+	scopes, err := s.scopes(ctx)
 	if err != nil {
 		return err
 	}
-	snapshotFiles := s.snapshotFilesForSessionDelete(ctx, `rs.id = ? AND rs.scope_id = ?`, id, scopeID)
-	result, err := s.db.ExecContext(ctx, s.dialect.rebind(`DELETE FROM recording_sessions WHERE id = ? AND scope_id = ?`), id, scopeID)
+	inScope, scopeArgs := scopes.where("scope_id")
+	rsScope, rsArgs := scopes.where("rs.scope_id")
+	snapshotFiles := s.snapshotFilesForSessionDelete(ctx, `rs.id = ? AND `+rsScope, scopedArgs(rsArgs, id)...)
+	result, err := s.db.ExecContext(ctx, s.dialect.rebind(`DELETE FROM recording_sessions WHERE id = ? AND `+inScope), scopedArgs(scopeArgs, id)...)
 	if err != nil {
 		return fmt.Errorf("delete recording session: %w", err)
 	}
@@ -258,24 +259,40 @@ func (s *sqlStore) DeleteRecordingSession(ctx context.Context, id int64) error {
 // image files live outside the database, so their paths are collected before
 // the rows cascade away and the files are removed afterwards.
 func (s *sqlStore) enforceMeetingRetention() {
-	if s.meetingRetentionDays <= 0 {
+	days := s.policySnapshot().meetingRetentionDays
+	if days <= 0 {
 		return
 	}
-	cutoff := s.dialect.timeArg(time.Now().Add(-time.Duration(s.meetingRetentionDays) * 24 * time.Hour))
-	snapshotFiles := s.snapshotFilesForSessionDelete(context.Background(), //nolint:contextcheck // background goroutine should not be bound to a request context
-		`rs.kind = ? AND rs.status = ? AND rs.retention_pinned = ? AND rs.ended_at IS NOT NULL AND rs.ended_at < ?`,
-		string(RecordingSessionKindMeeting),
-		string(RecordingSessionStatusFinished),
-		false,
-		cutoff,
+	ctx := context.Background()
+	scopeSQL, scopeArgs, err := s.installScopeSQL(ctx, "scope_id")
+	if err != nil {
+		slog.Warn("store: meeting retention scope", "err", err)
+		return
+	}
+	rsScopeSQL, rsScopeArgs, err := s.installScopeSQL(ctx, "rs.scope_id")
+	if err != nil {
+		slog.Warn("store: meeting retention scope", "err", err)
+		return
+	}
+	cutoff := s.dialect.timeArg(time.Now().Add(-time.Duration(days) * 24 * time.Hour))
+	snapshotFiles := s.snapshotFilesForSessionDelete(ctx, //nolint:contextcheck // background goroutine should not be bound to a request context
+		`rs.kind = ? AND rs.status = ? AND rs.retention_pinned = ? AND rs.ended_at IS NOT NULL AND rs.ended_at < ?`+rsScopeSQL,
+		append([]any{
+			string(RecordingSessionKindMeeting),
+			string(RecordingSessionStatusFinished),
+			false,
+			cutoff,
+		}, rsScopeArgs...)...,
 	)
-	result, err := s.db.ExecContext(context.Background(), s.dialect.rebind( //nolint:contextcheck // background goroutine should not be bound to a request context
+	result, err := s.db.ExecContext(ctx, s.dialect.rebind( //nolint:contextcheck // background goroutine should not be bound to a request context
 		`DELETE FROM recording_sessions
-		 WHERE kind = ? AND status = ? AND retention_pinned = ? AND ended_at IS NOT NULL AND ended_at < ?`),
-		string(RecordingSessionKindMeeting),
-		string(RecordingSessionStatusFinished),
-		false,
-		cutoff,
+		 WHERE kind = ? AND status = ? AND retention_pinned = ? AND ended_at IS NOT NULL AND ended_at < ?`+scopeSQL),
+		append([]any{
+			string(RecordingSessionKindMeeting),
+			string(RecordingSessionStatusFinished),
+			false,
+			cutoff,
+		}, scopeArgs...)...,
 	)
 	if err != nil {
 		slog.Warn("store: meeting retention sweep", "err", err)
@@ -283,22 +300,21 @@ func (s *sqlStore) enforceMeetingRetention() {
 	}
 	if removed, _ := result.RowsAffected(); removed > 0 {
 		s.removeSnapshotFiles(snapshotFiles)
-		slog.Info("store: meetings discarded by retention", "count", removed, "days", s.meetingRetentionDays)
+		slog.Info("store: meetings discarded by retention", "count", removed, "days", days)
 	}
 }
 
 // SetRecordingSessionPinned keeps one meeting out of the retention sweep.
 func (s *sqlStore) SetRecordingSessionPinned(ctx context.Context, id int64, pinned bool) error {
-	scopeID, err := s.scopeID(ctx)
+	scopes, err := s.scopes(ctx)
 	if err != nil {
 		return err
 	}
+	inScope, scopeArgs := scopes.where("scope_id")
 	result, err := s.db.ExecContext(ctx, s.dialect.rebind(fmt.Sprintf(
-		`UPDATE recording_sessions SET retention_pinned = ?, updated_at = %s WHERE id = ? AND scope_id = ?`,
-		s.dialect.now())),
-		pinned,
-		id,
-		scopeID,
+		`UPDATE recording_sessions SET retention_pinned = ?, updated_at = %s WHERE id = ? AND `,
+		s.dialect.now())+inScope),
+		scopedArgs(scopeArgs, pinned, id)...,
 	)
 	if err != nil {
 		return fmt.Errorf("pin recording session: %w", err)

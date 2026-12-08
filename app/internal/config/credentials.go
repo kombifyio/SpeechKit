@@ -4,8 +4,10 @@ import (
 	"os"
 	"os/exec"
 	"strings"
+	"sync/atomic"
 
 	"github.com/kombifyio/SpeechKit/app/internal/secrets"
+	framework "github.com/kombifyio/SpeechKit/pkg/speechkit"
 	"github.com/kombifyio/SpeechKit/pkg/speechkit/netsec"
 )
 
@@ -29,6 +31,22 @@ var (
 	managedDopplerDefaultProject string
 	managedDopplerDefaultConfig  string
 )
+
+// secretSourceScopeRestricted records whether the most recently loaded or
+// saved config confines the network scope. Secret lookups take no config, so
+// Load and Save note it here (noteSecretSourceNetworkScope).
+var secretSourceScopeRestricted atomic.Bool
+
+// noteSecretSourceNetworkScope remembers whether cfg allows the developer
+// secret-source CLI's internet round trip: only the open scope does, after
+// the machine policy cap.
+func noteSecretSourceNetworkScope(cfg *Config) {
+	if cfg == nil {
+		secretSourceScopeRestricted.Store(true)
+		return
+	}
+	secretSourceScopeRestricted.Store(cfg.NetworkScope() != framework.NetworkScopeOpen)
+}
 
 // ResolveSecret resolves a secret by name. Checks environment first, then Doppler CLI
 // using either explicit DOPPLER_PROJECT/DOPPLER_CONFIG env vars or build-embedded
@@ -294,8 +312,14 @@ func googleSTTKeyEnvCandidates(cfg *Config) []string {
 	return out
 }
 
-// dopplerGet tries to resolve a secret via `doppler secrets get` CLI.
+// dopplerGet tries to resolve a secret via `doppler secrets get` CLI. It is a
+// developer secret source: a release desktop build never runs it
+// (dopplerAllowedInBuild), and no build runs it while the network scope is
+// restricted, because the CLI calls the Doppler API on the internet.
 func dopplerGet(key string) string {
+	if !developerSecretSourceCLIAllowed || secretSourceScopeRestricted.Load() {
+		return ""
+	}
 	// An external CLI owns its own sockets and is outside the Go guard.
 	// Local env/token-store resolution remains available without cloud access.
 	if netsec.FullLocal() {
@@ -464,6 +488,35 @@ func CloudCredentialEnvNames(cfg *Config) []string {
 		ProviderCredentialEnvName(cfg, "foundry"),
 		strings.TrimSpace(cfg.VoiceAgent.DeepgramThinkAPIKeyEnv),
 	)
+	return uniqueEnvNames(names)
+}
+
+// ChildEnvDropNames is CloudCredentialEnvNames plus the other secrets whose
+// environment variable name the config chooses: the Home Assistant token,
+// server-connection bearer and beta-install secrets, local TTS key, and
+// wake-word training upload token. A configured name matches no naming
+// convention, so the child-process environment scrub
+// (procguard.SetSidecarEnvDrop) needs it spelled out. It is not a local-only
+// list: these credentials reach local or self-hosted services.
+func ChildEnvDropNames(cfg *Config) []string {
+	if cfg == nil {
+		cfg = &Config{}
+	}
+	names := CloudCredentialEnvNames(cfg)
+	names = append(names,
+		cfg.Assist.HomeAssistant.TokenEnv,
+		cfg.ServerConnection.BearerTokenEnv,
+		cfg.ServerConnection.BetaInstallSecretEnv,
+		cfg.TTS.Local.APIKeyEnv,
+		cfg.Wakeword.TrainingData.UploadTokenEnv,
+	)
+	for _, target := range cfg.ServerConnection.Targets {
+		names = append(names, target.BearerTokenEnv, target.BetaInstallSecretEnv)
+	}
+	return uniqueEnvNames(names)
+}
+
+func uniqueEnvNames(names []string) []string {
 	out := make([]string, 0, len(names))
 	seen := map[string]bool{}
 	for _, name := range names {

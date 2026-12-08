@@ -70,7 +70,7 @@ func (s *sqlStore) SaveVoiceAgentSession(ctx context.Context, session VoiceAgent
 }
 
 func (s *sqlStore) ListVoiceAgentSessions(ctx context.Context, opts ListOpts) ([]VoiceAgentSession, error) {
-	scopeID, err := s.scopeID(ctx)
+	scopes, err := s.scopes(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -83,8 +83,8 @@ func (s *sqlStore) ListVoiceAgentSessions(ctx context.Context, opts ListOpts) ([
 	query := `SELECT id, title, summary, ` + transcriptSelect + `, language, provider_profile_id, runtime_kind, started_at, ended_at, created_at,
 			COALESCE(owner_user_id, ''), COALESCE(owner_org_id, ''), COALESCE(owner_source, '')
 		 FROM voice_agent_sessions`
-	args := []any{scopeID}
-	clauses := []string{"scope_id = ?"}
+	inScope, args := scopes.where("scope_id")
+	clauses := []string{inScope}
 	clauses, args = appendNormalizedLanguageFilter(clauses, args, opts.Language)
 	clauses, args = appendOwnerFilter(clauses, args, opts)
 	if !opts.After.IsZero() {
@@ -107,15 +107,16 @@ func (s *sqlStore) ListVoiceAgentSessions(ctx context.Context, opts ListOpts) ([
 }
 
 func (s *sqlStore) GetVoiceAgentSession(ctx context.Context, id int64) (*VoiceAgentSession, error) {
-	scopeID, err := s.scopeID(ctx)
+	scopes, err := s.scopes(ctx)
 	if err != nil {
 		return nil, err
 	}
+	inScope, scopeArgs := scopes.where("scope_id")
 	row := s.db.QueryRowContext(ctx, s.dialect.rebind(
 		`SELECT id, title, summary, raw_summary, transcript, language, provider_profile_id, runtime_kind, started_at, ended_at, created_at,
 			COALESCE(owner_user_id, ''), COALESCE(owner_org_id, ''), COALESCE(owner_source, '')
-		 FROM voice_agent_sessions WHERE id = ? AND scope_id = ?`),
-		id, scopeID,
+		 FROM voice_agent_sessions WHERE id = ? AND `+inScope),
+		scopedArgs(scopeArgs, id)...,
 	)
 	session, err := scanVoiceAgentSessionDetailRow(row)
 	if err != nil {

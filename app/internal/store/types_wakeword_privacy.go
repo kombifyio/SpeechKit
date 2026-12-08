@@ -43,6 +43,13 @@ type WakewordActivationStore interface {
 	// store itself does not touch the filesystem.
 	DeleteWakewordActivation(ctx context.Context, id, ownerUserID, ownerOrgID string) (audioPath string, err error)
 
+	// ClearWakewordFileRecord drops the record the owner's delete left for
+	// the clip at audioPath (subject_erasure_pending_files: the owner's
+	// reference and the clip's FileHandle, nothing else). Call it only after
+	// the clip is positively gone from disk; while it is not, the record keeps
+	// an erasure of the owner from claiming completion.
+	ClearWakewordFileRecord(ctx context.Context, ownerUserID, audioPath string) error
+
 	// CountWakewordActivationsForUser returns the row count for one
 	// owner. Used by quota enforcement (per_user_quota_bytes) and
 	// the admin dashboard.
@@ -107,6 +114,10 @@ type DeleteResult struct {
 	// scope. They are pictures of the user's desktop, so an erasure that
 	// dropped only the rows would leave the most sensitive artifact on disk.
 	SnapshotFilePaths []string `json:"snapshot_file_paths"`
+	// SharedScopeKeys names scopes besides the requested one that this
+	// erasure also covered. On an install-scoped desktop that is the legacy
+	// shared scope every install used before it had an id of its own.
+	SharedScopeKeys []string `json:"shared_scope_keys,omitempty"`
 }
 
 // ScopePrivacyStore is an optional extension for backends that implement
@@ -146,6 +157,9 @@ type ScopeExport struct {
 	// screen captures, listed like AudioAssetPaths so the caller can bundle
 	// them; the JSON never embeds the pixels.
 	SnapshotFilePaths []string `json:"snapshot_file_paths"`
+	// SharedScopeKeys names scopes besides Scope that this export also
+	// included. See DeleteResult.SharedScopeKeys.
+	SharedScopeKeys []string `json:"shared_scope_keys,omitempty"`
 }
 
 // SemanticCapabilityProvider is an optional extension for stores that can

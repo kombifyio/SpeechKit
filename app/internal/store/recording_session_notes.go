@@ -17,11 +17,11 @@ var _ RecordingSessionNotesStore = (*PostgresStore)(nil)
 // autosaved as the user types, so this is an upsert on the session rather than
 // an append.
 func (s *sqlStore) SaveRecordingSessionNotes(ctx context.Context, sessionID int64, notes RecordingSessionNotes) error {
-	scopeID, err := s.scopeID(ctx)
+	scopes, err := s.scopes(ctx)
 	if err != nil {
 		return err
 	}
-	if err := s.ensureRecordingSessionInScope(ctx, sessionID, scopeID); err != nil {
+	if err := s.ensureRecordingSessionInScope(ctx, sessionID, scopes.own); err != nil {
 		return err
 	}
 	notes = normalizeRecordingSessionNotes(notes)
@@ -44,10 +44,10 @@ func (s *sqlStore) SaveRecordingSessionNotes(ctx context.Context, sessionID int6
 	); err != nil {
 		return fmt.Errorf("save recording session notes: %w", err)
 	}
+	inScope, scopeArgs := scopes.where("scope_id")
 	_, _ = s.db.ExecContext(ctx, s.dialect.rebind(fmt.Sprintf(
-		`UPDATE recording_sessions SET updated_at = %s WHERE id = ? AND scope_id = ?`, s.dialect.now())),
-		sessionID,
-		scopeID,
+		`UPDATE recording_sessions SET updated_at = %s WHERE id = ? AND `, s.dialect.now())+inScope),
+		scopedArgs(scopeArgs, sessionID)...,
 	)
 	return nil
 }
@@ -56,11 +56,11 @@ func (s *sqlStore) SaveRecordingSessionNotes(ctx context.Context, sessionID int6
 // into has empty notes rather than none, so callers do not need to distinguish
 // "not written yet" from "written and cleared".
 func (s *sqlStore) GetRecordingSessionNotes(ctx context.Context, sessionID int64) (*RecordingSessionNotes, error) {
-	scopeID, err := s.scopeID(ctx)
+	scopes, err := s.scopes(ctx)
 	if err != nil {
 		return nil, err
 	}
-	if err := s.ensureRecordingSessionInScope(ctx, sessionID, scopeID); err != nil {
+	if err := s.ensureRecordingSessionInScope(ctx, sessionID, scopes.own); err != nil {
 		return nil, err
 	}
 	return s.loadRecordingSessionNotes(ctx, sessionID)

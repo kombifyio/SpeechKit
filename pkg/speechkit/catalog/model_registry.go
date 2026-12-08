@@ -109,9 +109,14 @@ const (
 	// modelOpenAIRealtime2 is the Realtime model 2.1 replaced. Retired: configs
 	// carrying it migrate to modelOpenAIRealtime21.
 	modelOpenAIRealtime2 = "gpt-realtime-2"
-	// modelOpenAIGPTLive1 is OpenAI's full-duplex GPT-Live voice model (API
-	// launch 2026-09-10), served by the "gpt-live" adapter.
+	// modelOpenAIGPTLive1 is OpenAI's first full-duplex GPT-Live voice model
+	// (API launch 2026-09-10); superseded on OpenAI by modelOpenAIGPTLive11.
 	modelOpenAIGPTLive1 = "gpt-live-1"
+	// modelOpenAIGPTLive11 is OpenAI's full-duplex GPT-Live 1.1 voice model
+	// (API created 2026-11-18), served by the "gpt-live" adapter on the same
+	// /v1/live/sessions WebSocket protocol with higher transcription accuracy
+	// and multilingual accent consistency.
+	modelOpenAIGPTLive11 = "gpt-live-1.1"
 	// modelXAIGrokVoice3 is xAI's flagship Grok Voice speech-to-speech model
 	// (alias grok-voice-latest; grok-voice-2.0 is deprecated), served by the
 	// "xai" adapter.
@@ -193,7 +198,14 @@ const ModelFreshnessSLA = 7 * 24 * time.Hour
 // Extended Thinking is now listed as stable, so its row moves from preview to
 // GA. xAI's speech-to-speech page lists grok-voice-3.0 as the flagship Grok
 // Voice model (grok-voice-latest aliases it, grok-voice-2.0 is deprecated).
-const modelRegistryVerifiedAt = "2026-10-15"
+// 2026-12-07 pass against live vendor model lists (OpenAI /v1/models, Deepgram
+// /v1/models, xAI /v1/models) and vendor docs (each row's SourceURL returned
+// HTTP 200): AssemblyAI STT 3.7 / 3.7-Realtime / Voice Agent API, Deepgram Flux
+// General Multi / EN / Nova-3, OpenAI gpt-transcribe / gpt-live-transcribe /
+// gpt-realtime-2.1(-mini), and xAI grok-voice-3.0 remain current; OpenAI
+// gpt-live adopts successor gpt-live-1.1 (created 2026-11-18) on the same
+// /v1/live/sessions protocol and retires gpt-live-1 in RetiredModels.
+const modelRegistryVerifiedAt = "2026-12-07"
 
 // foundryRegistryVerifiedAt is the day the Microsoft Foundry rows were checked
 // against MS Learn model-availability docs (separate vendor-doc pass).
@@ -209,19 +221,24 @@ const modelRegistryVerifiedAt = "2026-10-15"
 // deprecated, not used here), and Voice Live still offers gpt-realtime-2.1,
 // gpt-realtime-2.1-mini, gpt-5.6-terra, gpt-5.6-luna, azure-realtime and
 // phi4-mm-realtime (preview).
-const foundryRegistryVerifiedAt = "2026-10-15"
+//
+// 2026-12-07 pass against MS Learn docs (realtime-2, gpt-live, mai-transcribe,
+// voice-live): gpt-realtime-2.1(-mini), gpt-live-1, MAI-Transcribe-2 and Voice
+// Live native brains remain current.
+const foundryRegistryVerifiedAt = "2026-12-07"
 
 // xaiRegistryVerifiedAt is the day the xAI speech-to-text and Assist rows were
 // checked against docs.x.ai and the live GET /v1/language-models list:
-// grok-voice-transcribe-2.0 is the only transcription model, and grok-4.7 and
-// grok-4.3 are both listed and not deprecated.
-const xaiRegistryVerifiedAt = "2026-10-16"
+// 2026-12-07 pass: grok-voice-transcribe-2.0 remains the documented STT model,
+// and live GET /v1/models and /v1/language-models still list grok-4.7 and
+// grok-4.3 without deprecation.
+const xaiRegistryVerifiedAt = "2026-12-07"
 
 // geminiLiveRegistryVerifiedAt is the day the Gemini 4 Live rows were checked
-// against Google's Gemini Live API release (2026-12-02): gemini-4-live unifies
-// fast dialogue and optional thinking_level reasoning on one endpoint, and
-// gemini-4-live-translate graduates live speech-to-speech translation to GA.
-const geminiLiveRegistryVerifiedAt = "2026-12-02"
+// against Google's Gemini Live API release (2026-12-02) and live GET
+// /v1beta/models (2026-12-07): gemini-4-live and gemini-4-live-translate are
+// both listed as active GA models.
+const geminiLiveRegistryVerifiedAt = "2026-12-07"
 
 // MissingFreshnessReports lists default/recommended registry rows that still
 // lack LastVerifiedAt.
@@ -441,14 +458,14 @@ func DefaultModelRegistry() []ProviderModelDescriptor {
 		},
 		{
 			Provider:             "gpt-live",
-			ModelID:              modelOpenAIGPTLive1,
+			ModelID:              modelOpenAIGPTLive11,
 			ProfileID:            "realtime.openai.gpt-live-1",
 			Mode:                 speechkit.ModeVoiceAgent,
-			Name:                 "GPT-Live 1",
+			Name:                 "GPT-Live 1.1",
 			Lifecycle:            speechkit.ModelLifecyclePreview,
 			Default:              true,
-			SourceURL:            "https://developers.openai.com/api/docs/models/gpt-live-1",
-			ReleasedAt:           "2026-09-10",
+			SourceURL:            "https://developers.openai.com/api/docs/models/gpt-live-1.1",
+			ReleasedAt:           "2026-11-18",
 			LastVerifiedAt:       modelRegistryVerifiedAt,
 			MultilanguageCapable: true,
 		},

@@ -21,6 +21,11 @@ type dataBlob struct {
 	pbData *byte
 }
 
+// dpapiFlags is CRYPTPROTECT_UI_FORBIDDEN: SpeechKit protects data for the
+// user it runs as and never wants DPAPI to show a prompt; where one would be
+// needed the call fails instead of blocking on a dialog.
+const dpapiFlags = windows.CRYPTPROTECT_UI_FORBIDDEN
+
 // newDefaultStore wraps the shared file store (filestore.go) in DPAPI: the
 // blobs are sealed to the current Windows user account, so no key material
 // ever lands on disk.
@@ -48,7 +53,7 @@ func protectWithDPAPI(data []byte) ([]byte, error) {
 		0,
 		0,
 		0,
-		0,
+		dpapiFlags,
 		uintptr(unsafe.Pointer(&output)), //nolint:gosec // Windows API requires unsafe.Pointer
 	)
 	if result == 0 {
@@ -79,7 +84,7 @@ func unprotectWithDPAPI(data []byte) ([]byte, error) {
 		0,
 		0,
 		0,
-		0,
+		dpapiFlags,
 		uintptr(unsafe.Pointer(&output)), //nolint:gosec // Windows API requires unsafe.Pointer
 	)
 	if result == 0 {
@@ -90,5 +95,8 @@ func unprotectWithDPAPI(data []byte) ([]byte, error) {
 	plain := unsafe.Slice(output.pbData, output.cbData) //nolint:gosec // G103: DPAPI output buffer, audited
 	clone := make([]byte, len(plain))
 	copy(clone, plain)
+	// LocalFree does not wipe: clear the plaintext DPAPI handed back before
+	// the heap block is released (the deferred free runs after this).
+	clear(plain)
 	return clone, nil
 }

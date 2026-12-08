@@ -25,24 +25,40 @@ var (
 //   - Read-only; never modifies data.
 func (s *sqlStore) ExportScope(ctx context.Context, scope speechstorage.Scope) (*ScopeExport, error) {
 	scope = speechstorage.NormalizeScope(scope)
-	scopeID, err := s.scopeIDForScope(ctx, scope)
+	set, err := s.scopesFor(ctx, scope)
 	if err != nil {
 		return nil, err
 	}
 
-	export := &ScopeExport{Scope: scope, SnapshotFilePaths: []string{}}
+	export := &ScopeExport{Scope: scope, SnapshotFilePaths: []string{}, SharedScopeKeys: sharedScopeKeys(set)}
 
-	if export.Transcriptions, err = s.listTranscriptionsByScopeID(ctx, scopeID); err != nil {
-		return nil, err
+	for _, scopeID := range set.ids {
+		part, err := s.listTranscriptionsByScopeID(ctx, scopeID)
+		if err != nil {
+			return nil, err
+		}
+		export.Transcriptions = append(export.Transcriptions, part...)
 	}
-	if export.QuickNotes, err = s.listQuickNotesByScopeID(ctx, scopeID); err != nil {
-		return nil, err
+	for _, scopeID := range set.ids {
+		part, err := s.listQuickNotesByScopeID(ctx, scopeID)
+		if err != nil {
+			return nil, err
+		}
+		export.QuickNotes = append(export.QuickNotes, part...)
 	}
-	if export.VoiceAgentSessions, err = s.listVoiceAgentSessionsByScopeID(ctx, scopeID); err != nil {
-		return nil, err
+	for _, scopeID := range set.ids {
+		part, err := s.listVoiceAgentSessionsByScopeID(ctx, scopeID)
+		if err != nil {
+			return nil, err
+		}
+		export.VoiceAgentSessions = append(export.VoiceAgentSessions, part...)
 	}
-	if export.RecordingSessions, err = s.listRecordingSessionsByScopeID(ctx, scopeID); err != nil {
-		return nil, err
+	for _, scopeID := range set.ids {
+		part, err := s.listRecordingSessionsByScopeID(ctx, scopeID)
+		if err != nil {
+			return nil, err
+		}
+		export.RecordingSessions = append(export.RecordingSessions, part...)
 	}
 	// The notes a user typed during a meeting are their own words, so a subject
 	// export that shipped only the transcript would be incomplete. The same
@@ -80,14 +96,38 @@ func (s *sqlStore) ExportScope(ctx context.Context, scope speechstorage.Scope) (
 			return nil, err
 		}
 	}
-	if export.Notebooks, err = s.listNotebooksByScopeID(ctx, scopeID); err != nil {
-		return nil, err
+	for _, scopeID := range set.ids {
+		part, err := s.listNotebooksByScopeID(ctx, scopeID)
+		if err != nil {
+			return nil, err
+		}
+		export.Notebooks = append(export.Notebooks, part...)
 	}
-	if export.DictionaryEntries, err = s.listUserDictionaryEntriesByScopeID(ctx, scopeID); err != nil {
-		return nil, err
+	for _, scopeID := range set.ids {
+		part, err := s.listUserDictionaryEntriesByScopeID(ctx, scopeID)
+		if err != nil {
+			return nil, err
+		}
+		export.DictionaryEntries = append(export.DictionaryEntries, part...)
 	}
-	if export.AudioAssetPaths, err = s.listAudioAssetPathsByScopeID(ctx, scopeID); err != nil {
-		return nil, err
+	for _, scopeID := range set.ids {
+		part, err := s.listAudioAssetPathsByScopeID(ctx, scopeID)
+		if err != nil {
+			return nil, err
+		}
+		export.AudioAssetPaths = append(export.AudioAssetPaths, part...)
+	}
+	if export.Transcriptions == nil {
+		export.Transcriptions = []Transcription{}
+	}
+	if export.QuickNotes == nil {
+		export.QuickNotes = []QuickNote{}
+	}
+	if export.VoiceAgentSessions == nil {
+		export.VoiceAgentSessions = []VoiceAgentSession{}
+	}
+	if export.RecordingSessions == nil {
+		export.RecordingSessions = []RecordingSession{}
 	}
 	return export, nil
 }
@@ -98,7 +138,8 @@ func (s *sqlStore) ExportScope(ctx context.Context, scope speechstorage.Scope) (
 // (GDPR Art. 17).
 //
 // Deletion order respects foreign-key constraints:
-//  1. Collect audio and snapshot file paths (before rows are gone)
+//  1. Audio and snapshot rows, their file paths returned by the deleting
+//     statement itself (DELETE ... RETURNING)
 //  2. Link tables (transcription_audio_assets, quick_note_audio_assets)
 //  3. audio_assets
 //  4. voice_agent_session_turns, voice_agent_session_summary_items
@@ -121,7 +162,7 @@ func (s *sqlStore) ExportScope(ctx context.Context, scope speechstorage.Scope) (
 // DeleteResult and is responsible for unlinking them.
 func (s *sqlStore) DeleteScope(ctx context.Context, scope speechstorage.Scope) (DeleteResult, error) {
 	scope = speechstorage.NormalizeScope(scope)
-	scopeID, err := s.scopeIDForScope(ctx, scope)
+	set, err := s.scopesFor(ctx, scope)
 	if err != nil {
 		return DeleteResult{}, err
 	}
@@ -132,26 +173,90 @@ func (s *sqlStore) DeleteScope(ctx context.Context, scope speechstorage.Scope) (
 	}
 	defer tx.Rollback() //nolint:errcheck // rollback after commit is harmless
 
-	// 1. Capture file paths BEFORE deletion so the rows still exist to query.
-	audioPaths, err := s.collectAudioPathsForScopeInTx(ctx, tx, scopeID)
-	if err != nil {
-		return DeleteResult{}, fmt.Errorf("collect audio paths: %w", err)
-	}
-	snapshotPaths, err := s.collectSnapshotPathsForScopeInTx(ctx, tx, scopeID)
-	if err != nil {
-		return DeleteResult{}, fmt.Errorf("collect snapshot paths: %w", err)
-	}
-
+	audioPaths, snapshotPaths := []string{}, []string{}
+	seen := map[string]bool{}
 	total := 0
+	for _, scopeID := range set.ids {
+		n, err := s.deleteScopeInTx(ctx, tx, scopeID, func(kind scopeFileKind, path string) {
+			if strings.TrimSpace(path) == "" || seen[path] {
+				return
+			}
+			seen[path] = true
+			if kind == scopeSnapshotFile {
+				snapshotPaths = append(snapshotPaths, path)
+			} else {
+				audioPaths = append(audioPaths, path)
+			}
+		})
+		if err != nil {
+			return DeleteResult{}, err
+		}
+		total += n
+	}
+	if err := tx.Commit(); err != nil {
+		return DeleteResult{}, err
+	}
+	return DeleteResult{
+		RowsDeleted:       total,
+		AudioFilePaths:    audioPaths,
+		SnapshotFilePaths: snapshotPaths,
+		SharedScopeKeys:   sharedScopeKeys(set),
+	}, nil
+}
 
-	deletes := []string{
-		// 2. Link tables for audio assets
+// scopeFileKind tells which kind of file a deleted scope row named.
+type scopeFileKind int
+
+const (
+	scopeAudioFile scopeFileKind = iota
+	scopeSnapshotFile
+)
+
+// deleteScopeInTx deletes every row of one scope inside tx (order in DeleteScope's
+// comment) and hands each file path a deleted row named to file, taken from the
+// deleting statement itself (DELETE ... RETURNING), so a row inserted after a
+// separate read can never be deleted without its path. It returns the number
+// of rows deleted.
+func (s *sqlStore) deleteScopeInTx(ctx context.Context, tx *sql.Tx, scopeID int64, file func(scopeFileKind, string)) (int, error) {
+	total := 0
+	// 1. Audio and snapshot rows, returning their paths. The audio link
+	// tables go first (foreign keys).
+	for _, q := range []string{
 		`DELETE FROM transcription_audio_assets
 		 WHERE transcription_id IN (SELECT id FROM transcriptions WHERE scope_id = ?)`,
 		`DELETE FROM quick_note_audio_assets
 		 WHERE quick_note_id IN (SELECT id FROM quick_notes WHERE scope_id = ?)`,
-		// 3. Audio asset rows
-		`DELETE FROM audio_assets WHERE scope_id = ?`,
+	} {
+		res, err := tx.ExecContext(ctx, s.dialect.rebind(q), scopeID)
+		if err != nil {
+			return 0, err
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return 0, err
+		}
+		total += int(n)
+	}
+	for _, r := range []struct {
+		kind scopeFileKind
+		q    string
+	}{
+		{scopeAudioFile, `DELETE FROM audio_assets WHERE scope_id = ? RETURNING path`},
+		{scopeSnapshotFile, `DELETE FROM recording_session_snapshots
+		 WHERE session_id IN (SELECT id FROM recording_sessions WHERE scope_id = ?) RETURNING path`},
+	} {
+		paths, err := deleteReturningInTx(ctx, tx, s.dialect.rebind(r.q), scopeID)
+		if err != nil {
+			return 0, err
+		}
+		total += len(paths)
+		for _, p := range paths {
+			file(r.kind, p)
+		}
+	}
+
+	deletes := []string{
+		// 3. Audio asset rows: returned (scopeAudioFile) by deleteScopeInTx.
 		// 4. Voice agent children
 		`DELETE FROM voice_agent_session_turns
 		 WHERE session_id IN (SELECT id FROM voice_agent_sessions WHERE scope_id = ?)`,
@@ -165,8 +270,7 @@ func (s *sqlStore) DeleteScope(ctx context.Context, scope speechstorage.Scope) (
 		 WHERE session_id IN (SELECT id FROM recording_sessions WHERE scope_id = ?)`,
 		`DELETE FROM recording_session_notes
 		 WHERE session_id IN (SELECT id FROM recording_sessions WHERE scope_id = ?)`,
-		`DELETE FROM recording_session_snapshots
-		 WHERE session_id IN (SELECT id FROM recording_sessions WHERE scope_id = ?)`,
+		// Snapshots: returned (scopeSnapshotFile) by deleteScopeInTx.
 		`DELETE FROM recording_session_enhancements
 		 WHERE session_id IN (SELECT id FROM recording_sessions WHERE scope_id = ?)`,
 		`DELETE FROM meeting_summary_batches
@@ -194,11 +298,11 @@ func (s *sqlStore) DeleteScope(ctx context.Context, scope speechstorage.Scope) (
 	for _, q := range deletes {
 		res, err := tx.ExecContext(ctx, s.dialect.rebind(q), scopeID)
 		if err != nil {
-			return DeleteResult{}, err
+			return 0, err
 		}
 		n, err := res.RowsAffected()
 		if err != nil {
-			return DeleteResult{}, err
+			return 0, err
 		}
 		total += int(n)
 	}
@@ -213,73 +317,9 @@ func (s *sqlStore) DeleteScope(ctx context.Context, scope speechstorage.Scope) (
 			total_latency_ms        = 0,
 			latency_count           = 0
 		 WHERE scope_id = ?`), scopeID); err != nil {
-		return DeleteResult{}, err
+		return 0, err
 	}
-
-	if err := tx.Commit(); err != nil {
-		return DeleteResult{}, err
-	}
-	return DeleteResult{
-		RowsDeleted:       total,
-		AudioFilePaths:    audioPaths,
-		SnapshotFilePaths: snapshotPaths,
-	}, nil
-}
-
-// collectSnapshotPathsForScopeInTx returns the distinct non-empty image paths
-// of every meeting screen capture in the scope. Must be called before the rows
-// are deleted, in the same transaction, so the read sees them.
-func (s *sqlStore) collectSnapshotPathsForScopeInTx(ctx context.Context, tx *sql.Tx, scopeID int64) ([]string, error) {
-	rows, err := tx.QueryContext(ctx, s.dialect.rebind(
-		`SELECT rss.path FROM recording_session_snapshots rss
-		 JOIN recording_sessions rs ON rs.id = rss.session_id
-		 WHERE rs.scope_id = ? AND rss.path != ''
-		 GROUP BY rss.path
-		 ORDER BY rss.path ASC`), scopeID)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close() //nolint:errcheck // deferred rows close, error not actionable
-
-	var paths []string
-	for rows.Next() {
-		var p string
-		if err := rows.Scan(&p); err != nil {
-			return nil, err
-		}
-		if strings.TrimSpace(p) != "" {
-			paths = append(paths, p)
-		}
-	}
-	return paths, rows.Err()
-}
-
-// collectAudioPathsForScopeInTx returns the distinct non-empty file paths from
-// audio_assets rows belonging to the given scopeID. Must be called before the
-// audio_assets rows are deleted (within the same transaction so the read sees
-// the pre-delete snapshot under SQLite's default serializable isolation).
-func (s *sqlStore) collectAudioPathsForScopeInTx(ctx context.Context, tx *sql.Tx, scopeID int64) ([]string, error) {
-	rows, err := tx.QueryContext(ctx, s.dialect.rebind(
-		`SELECT path FROM audio_assets
-		 WHERE scope_id = ? AND path != ''
-		 GROUP BY path
-		 ORDER BY MIN(created_at) ASC, path ASC`), scopeID)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close() //nolint:errcheck // deferred rows close, error not actionable
-
-	var paths []string
-	for rows.Next() {
-		var p string
-		if err := rows.Scan(&p); err != nil {
-			return nil, err
-		}
-		if strings.TrimSpace(p) != "" {
-			paths = append(paths, p)
-		}
-	}
-	return paths, rows.Err()
+	return total, nil
 }
 
 // -- SQLiteStore scoped list helpers --

@@ -9,24 +9,25 @@ import (
 // ── User dictionary ──────────────────────────────────────────────────────────
 
 func (s *sqlStore) ReplaceUserDictionaryEntries(ctx context.Context, language string, entries []UserDictionaryEntry) error {
-	scopeID, err := s.scopeID(ctx)
+	language = normalizeDictionaryLanguage(language)
+	// Resolve before BeginTx. scopes may insert the scope row, and doing
+	// that on s.db while a transaction is open writes outside the
+	// transaction. A failure there also used to skip rollback, because the
+	// error was stored beside err.
+	scopes, err := s.scopes(ctx)
 	if err != nil {
 		return fmt.Errorf("%s: resolve scope: %w", s.dialect.name, err)
 	}
-	language = normalizeDictionaryLanguage(language)
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("%s: begin tx: %w", s.dialect.name, err)
 	}
-	defer func() {
-		if err != nil {
-			_ = tx.Rollback()
-		}
-	}()
+	defer tx.Rollback() //nolint:errcheck // rollback after commit is harmless
 
+	inDict, dictArgs := scopes.where("scope_id")
 	if _, err = tx.ExecContext(ctx,
-		s.dialect.rebind(`DELETE FROM user_dictionary_entries WHERE scope_id = ? AND language = ? AND source = ?`),
-		scopeID, language, userDictionarySettingsSource,
+		s.dialect.rebind(`DELETE FROM user_dictionary_entries WHERE `+inDict+` AND language = ? AND source = ?`),
+		append(append([]any{}, dictArgs...), language, userDictionarySettingsSource)...,
 	); err != nil {
 		return fmt.Errorf("clear user dictionary entries: %w", err)
 	}
@@ -48,7 +49,7 @@ func (s *sqlStore) ReplaceUserDictionaryEntries(ctx context.Context, language st
 		if !ok {
 			continue
 		}
-		if _, err = stmt.ExecContext(ctx, scopeID, entry.Spoken, entry.Canonical, entry.Language, entry.Source); err != nil {
+		if _, err = stmt.ExecContext(ctx, scopes.own, entry.Spoken, entry.Canonical, entry.Language, entry.Source); err != nil {
 			return fmt.Errorf("insert user dictionary entry: %w", err)
 		}
 	}
@@ -71,17 +72,18 @@ func (s *sqlStore) ListUserDictionaryEntries(ctx context.Context, language strin
 		return nil, projectionErr
 	}
 
-	scopeID, err := s.scopeID(ctx)
+	scopes, err := s.scopes(ctx)
 	if err != nil {
 		return nil, err
 	}
+	inScope, scopeArgs := scopes.where("scope_id")
 	language = normalizeDictionaryLanguage(language)
 	rows, err := s.db.QueryContext(ctx, s.dialect.rebind(fmt.Sprintf(
 		`SELECT id, spoken, canonical, language, source, enabled, usage_count, created_at, updated_at
 		 FROM user_dictionary_entries
-		 WHERE scope_id = ? AND enabled = %s AND (? = '' OR language = ? OR language = '')
+		 WHERE `+inScope+` AND enabled = %s AND (? = '' OR language = ? OR language = '')
 		 ORDER BY id ASC`, s.dialect.boolLit(true))),
-		scopeID, language, language,
+		append(append([]any{}, scopeArgs...), language, language)...,
 	)
 	if err != nil {
 		return nil, err
@@ -105,7 +107,7 @@ func (s *sqlStore) ListUserDictionaryEntries(ctx context.Context, language strin
 }
 
 func (s *sqlStore) RecordUserDictionaryUsage(ctx context.Context, canonical, language string) error {
-	scopeID, err := s.scopeID(ctx)
+	scopes, err := s.scopes(ctx)
 	if err != nil {
 		return fmt.Errorf("%s: resolve scope: %w", s.dialect.name, err)
 	}
@@ -114,12 +116,13 @@ func (s *sqlStore) RecordUserDictionaryUsage(ctx context.Context, canonical, lan
 	if canonical == "" {
 		return nil
 	}
+	inScope, scopeArgs := scopes.where("scope_id")
 	_, err = s.db.ExecContext(ctx, s.dialect.rebind(fmt.Sprintf(
 		`UPDATE user_dictionary_entries
 		 SET usage_count = usage_count + 1, updated_at = %s
-		 WHERE scope_id = ? AND enabled = %s AND lower(canonical) = lower(?) AND (? = '' OR language = ? OR language = '')`,
+		 WHERE `+inScope+` AND enabled = %s AND lower(canonical) = lower(?) AND (? = '' OR language = ? OR language = '')`,
 		s.dialect.now(), s.dialect.boolLit(true))),
-		scopeID, canonical, language, language,
+		append(append([]any{}, scopeArgs...), canonical, language, language)...,
 	)
 	if err != nil {
 		return fmt.Errorf("record user dictionary usage: %w", err)
@@ -130,9 +133,9 @@ func (s *sqlStore) RecordUserDictionaryUsage(ctx context.Context, canonical, lan
 	_, err = s.db.ExecContext(ctx, s.dialect.rebind(fmt.Sprintf(
 		`UPDATE customization_replacements
 		 SET usage_count = usage_count + 1, updated_at = %s
-		 WHERE scope_id = ? AND enabled = %s AND lower(output_text) = lower(?) AND (? = '' OR language = ? OR language = '') AND stage = 'post_stt'`,
+		 WHERE `+inScope+` AND enabled = %s AND lower(output_text) = lower(?) AND (? = '' OR language = ? OR language = '') AND stage = 'post_stt'`,
 		s.dialect.now(), s.dialect.boolLit(true))),
-		scopeID, canonical, language, language,
+		append(append([]any{}, scopeArgs...), canonical, language, language)...,
 	)
 	if err != nil && !isMissingCustomizationTable(err) {
 		return fmt.Errorf("record customization replacement usage: %w", err)

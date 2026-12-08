@@ -186,6 +186,13 @@ func ResolveProviderCredentialValue(cfg *Config, target string) (string, string,
 			// or the secret store is never used.
 			return "", envName, nil
 		}
+		if err := cfg.CheckFoundryCredentialHost(); err != nil {
+			// The resource key resolves only for an Azure AI host (or the
+			// config.toml opt-in), whichever way it was provided: a key from
+			// the environment or a hand-written config carries no endpoint
+			// record, so this is the check that covers it.
+			return "", envName, err
+		}
 		if err := CheckFoundryCredentialEndpoint(cfg, envName); err != nil {
 			// The resource key belongs to the endpoint it was entered for.
 			// Another endpoint does not get it.
@@ -301,6 +308,11 @@ func ProviderCredentialStatusFor(cfg *Config, target string) ProviderCredentialS
 	if target == "foundry" && status.Available {
 		// A resource key that belongs to another endpoint is stored but not
 		// usable here: the settings must not offer it as a working key.
+		if err := cfg.CheckFoundryCredentialHost(); err != nil {
+			status.Available = false
+			status.Source = string(secrets.TokenSourceNone)
+			return status
+		}
 		if err := CheckFoundryCredentialEndpoint(cfg, status.EnvName); err != nil {
 			status.Available = false
 			status.Source = string(secrets.TokenSourceNone)

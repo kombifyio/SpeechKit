@@ -11,6 +11,10 @@ type storeMigration struct {
 	version   string
 	run       func(context.Context, *sql.DB) error
 	statement string
+	// txRun is a code-driven Postgres step that runs inside the transaction
+	// that records its ledger row (postgresLedgerTxMigration): both commit or
+	// neither, so a failure leaves nothing to repair and is simply retried.
+	txRun func(context.Context, *sql.Tx) error
 }
 
 func runSQLiteMigrations(ctx context.Context, db *sql.DB) error {
@@ -89,6 +93,14 @@ func runSQLiteMigrations(ctx context.Context, db *sql.DB) error {
 		{version: "sqlite:032_notebooks", run: runSQLiteNotebooksMigration},
 		{version: "sqlite:033_notebook_site", run: runSQLiteNotebookSiteMigration},
 		{version: "sqlite:034_voice_turn_receipts", run: runVoiceTurnReceiptsMigration},
+		sqliteSQLMigration("sqlite:035_subject_erasure_pending_files", sqliteMigration035),
+		sqliteSQLMigration("sqlite:036_subject_erasure_fences", sqliteMigration036),
+		sqliteSQLMigration("sqlite:037_subject_erasure_protocol", sqliteMigration037),
+		// Replays on every open: one transaction, so no delete slips into the
+		// gap between DROP and CREATE of the trigger.
+		sqliteTxMigration("sqlite:038_subject_erasure_file_handles", sqliteMigration038),
+		// Converts records once (SQLite steps replay on every open).
+		sqliteOnceMigration("sqlite:039_subject_erasure_scoped_handles", sqliteMigration039),
 	}
 	for _, migration := range migrations {
 		if err := applyMigration(ctx, db, "sqlite", migration); err != nil {
@@ -171,7 +183,74 @@ func postgresMigrations() []storeMigration {
 		postgresSQLMigration("postgres:029_notebook_site", postgresMigration029),
 		postgresTransactionalMigration("postgres:030_voice_execution_journal", postgresMigration030),
 		postgresTransactionalMigration("postgres:031_voice_turn_receipts", postgresMigration031),
+		postgresTransactionalMigration("postgres:032_subject_erasure_pending_files", postgresMigration032),
+		// 033, 035, 037, 038 and 039 were never released; 040 replaces them
+		// inside its ledger transaction.
+		postgresTransactionalMigration("postgres:034_subject_erasure_fences", postgresMigration034),
+		postgresTransactionalMigration("postgres:036_subject_erasure_owner_indexes", postgresMigration036),
+		postgresLedgerTxMigration("postgres:040_subject_erasure_clean_handles", subjectErasureProtocolStep(postgresMigration040)),
+		postgresLedgerTxMigration("postgres:041_voice_journal_subject_erasure", schemaQualifiedStep(postgresMigration041)),
 	}
+}
+
+// sqliteOnceMigration runs its statement only while the version is not yet in
+// the ledger. SQLite steps otherwise replay on every open, so a step that
+// rewrites data (not just schema with IF NOT EXISTS) must use this. The check,
+// the statement and the ledger row commit together under a write lock, so two
+// processes opening one database convert at most once.
+func sqliteOnceMigration(version, statement string) storeMigration {
+	return storeMigration{version: version, run: func(ctx context.Context, db *sql.DB) error {
+		return sqliteImmediateTx(ctx, db, func(conn *sql.Conn) error {
+			var applied int
+			if err := conn.QueryRowContext(ctx, `SELECT COUNT(*) FROM schema_migrations WHERE version = ?`, version).Scan(&applied); err != nil {
+				return err
+			}
+			if applied > 0 {
+				return nil
+			}
+			if _, err := conn.ExecContext(ctx, statement); err != nil {
+				return err
+			}
+			_, err := conn.ExecContext(ctx, `INSERT OR IGNORE INTO schema_migrations (version) VALUES (?)`, version)
+			return err
+		})
+	}}
+}
+
+// sqliteTxMigration runs a replayed schema step (such as DROP and CREATE of a
+// trigger) as one write transaction, so no write lands while the trigger is
+// gone.
+func sqliteTxMigration(version, statement string) storeMigration {
+	return storeMigration{version: version, run: func(ctx context.Context, db *sql.DB) error {
+		return sqliteImmediateTx(ctx, db, func(conn *sql.Conn) error {
+			_, err := conn.ExecContext(ctx, statement)
+			return err
+		})
+	}}
+}
+
+// sqliteImmediateTx runs fn on one connection inside BEGIN IMMEDIATE, which
+// takes the write lock up front (a deferred transaction that reads first can
+// fail to upgrade under WAL).
+func sqliteImmediateTx(ctx context.Context, db *sql.DB, fn func(*sql.Conn) error) (err error) {
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	if _, err := conn.ExecContext(ctx, `BEGIN IMMEDIATE`); err != nil {
+		return err
+	}
+	defer func() {
+		if err != nil {
+			_, _ = conn.ExecContext(context.WithoutCancel(ctx), `ROLLBACK`)
+		}
+	}()
+	if err = fn(conn); err != nil {
+		return err
+	}
+	_, err = conn.ExecContext(ctx, `COMMIT`)
+	return err
 }
 
 func sqliteSQLMigration(version, statement string) storeMigration {
@@ -228,6 +307,17 @@ func applyMigration(ctx context.Context, db *sql.DB, dialect string, migration s
 		_, err = db.ExecContext(ctx, `INSERT OR IGNORE INTO schema_migrations (version) VALUES (?)`, migration.version)
 	}
 	return err
+}
+
+// postgresLedgerTxMigration is a code-driven step (for SQL the hosted text
+// check cannot admit, such as PL/pgSQL bodies) applied inside its ledger
+// transaction, on hosted publication and self-hosted boot alike.
+func postgresLedgerTxMigration(version string, txRun func(context.Context, *sql.Tx) error) storeMigration {
+	migration := storeMigration{version: version, txRun: txRun}
+	migration.run = func(ctx context.Context, db *sql.DB) error {
+		return applyHostedPostgresMigration(ctx, db, migration, nil)
+	}
+	return migration
 }
 
 // postgresTransactionalMigration is for new optional SQL whose policies must

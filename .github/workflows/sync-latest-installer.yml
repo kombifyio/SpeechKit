@@ -51,7 +51,6 @@ jobs:
             "SpeechKit-Setup.exe"
             "SpeechKit-Portable.zip"
             "SHA256SUMS.txt"
-            "UNSIGNED-WINDOWS-RELEASE.txt"
           )
           missing_assets=()
           for expected in "${required_assets[@]}"; do
@@ -70,7 +69,7 @@ jobs:
 
           gh release download "$tag" --repo "$SOURCE_REPO" --dir "$asset_dir" --pattern 'SpeechKit-Setup.exe' --clobber
           gh release download "$tag" --repo "$SOURCE_REPO" --dir "$asset_dir" --pattern 'SpeechKit-Portable.zip' --clobber
-          gh release download "$tag" --repo "$SOURCE_REPO" --dir "$asset_dir" --pattern 'UNSIGNED-WINDOWS-RELEASE.txt' --clobber
+          gh release download "$tag" --repo "$SOURCE_REPO" --dir "$asset_dir" --pattern 'UNSIGNED-WINDOWS-RELEASE.txt' --clobber || true
           gh release download "$tag" --repo "$SOURCE_REPO" --dir "$asset_dir" --pattern 'SpeechKit-x64.msi' --clobber || true
           gh release download "$tag" --repo "$SOURCE_REPO" --dir "$asset_dir" --pattern 'SpeechKit.sbom.json' --clobber || true
           source_commit="$(gh api "repos/$SOURCE_REPO/git/ref/tags/$tag" --jq '.object.sha')"

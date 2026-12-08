@@ -131,13 +131,14 @@ type FoundryProviderConfig struct {
 	EntraClientID string `toml:"entra_client_id"`
 	// AzureCLIPath overrides Azure CLI detection with an explicit az.cmd path.
 	AzureCLIPath string `toml:"azure_cli_path"`
-	// EntraAllowCustomHost permits sending Entra bearer tokens to a
-	// project_endpoint host outside the Azure AI domains
-	// (*.services.ai.azure.com, *.ai.azure.com, *.openai.azure.com,
-	// *.cognitiveservices.azure.com), e.g. a custom domain in front of the
-	// resource. Off by default: the token is valid for every Azure AI resource
-	// the user can reach, so a mistyped or phished endpoint must not receive
-	// it. config.toml only.
+	// EntraAllowCustomHost permits sending the Foundry credential (Entra
+	// bearer tokens and the resource API key) to a project_endpoint host
+	// outside the Azure AI domains (*.services.ai.azure.com, *.ai.azure.com,
+	// *.openai.azure.com, *.cognitiveservices.azure.com), e.g. a custom domain
+	// in front of the resource. Off by default: a token is valid for every
+	// Azure AI resource the user can reach and a key is a standing secret, so
+	// a mistyped or phished endpoint must receive neither. The name is kept
+	// for the Foundry\EntraAllowCustomHost policy pin. config.toml only.
 	EntraAllowCustomHost bool `toml:"entra_allow_custom_host"`
 	// AzureCLIProfile is "shared" (reuse the user's own az session, default)
 	// or "isolated" (a SpeechKit-private AZURE_CONFIG_DIR so signing in never

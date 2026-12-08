@@ -77,13 +77,15 @@ func (s *sqlStore) verifyVoiceTurnRuntime(ctx context.Context, tx *sql.Tx) (stri
 	const subject = "SESSION_USER='speechkit_subject_rights'::nameANDsubject_ref=current_setting'speechkit.subject_ref'::text,true"
 	var id string
 	var safe bool
+	// Fail closed on NULL: a policy without a USING (or a required WITH CHECK)
+	// expression makes its row NULL, which bool_and would skip.
 	err := tx.QueryRowContext(ctx, `SELECT (SELECT id::text FROM voice_turn_database_identity),
  EXISTS (SELECT 1 FROM schema_migrations WHERE version='postgres:031_voice_turn_receipts')
- AND (SELECT relrowsecurity AND relforcerowsecurity FROM pg_class WHERE oid='voice_turn_receipts'::regclass)
- AND (SELECT count(*)=3 AND bool_and(p.polpermissive AND p.polroles=ARRAY[0::oid] AND (
- (p.polname='voice_turn_owner' AND p.polcmd='*' AND regexp_replace(pg_get_expr(p.polqual,p.polrelid),'[[:space:]()]','','g')=$1 AND regexp_replace(pg_get_expr(p.polwithcheck,p.polrelid),'[[:space:]()]','','g')=$1)
+ AND COALESCE((SELECT relrowsecurity AND relforcerowsecurity FROM pg_class WHERE oid='voice_turn_receipts'::regclass), false)
+ AND COALESCE((SELECT count(*)=3 AND count(DISTINCT p.polname)=3 AND bool_and((p.polpermissive AND p.polroles=ARRAY[0::oid] AND p.polqual IS NOT NULL AND (
+ (p.polname='voice_turn_owner' AND p.polcmd='*' AND p.polwithcheck IS NOT NULL AND regexp_replace(pg_get_expr(p.polqual,p.polrelid),'[[:space:]()]','','g')=$1 AND regexp_replace(pg_get_expr(p.polwithcheck,p.polrelid),'[[:space:]()]','','g')=$1)
  OR (p.polname='voice_turn_subject_read' AND p.polcmd='r' AND p.polwithcheck IS NULL AND regexp_replace(pg_get_expr(p.polqual,p.polrelid),'[[:space:]()]','','g')=$2)
- OR (p.polname='voice_turn_subject_delete' AND p.polcmd='d' AND p.polwithcheck IS NULL AND regexp_replace(pg_get_expr(p.polqual,p.polrelid),'[[:space:]()]','','g')=$2))) FROM pg_policy p WHERE p.polrelid='voice_turn_receipts'::regclass)
+ OR (p.polname='voice_turn_subject_delete' AND p.polcmd='d' AND p.polwithcheck IS NULL AND regexp_replace(pg_get_expr(p.polqual,p.polrelid),'[[:space:]()]','','g')=$2))) IS TRUE) FROM pg_policy p WHERE p.polrelid='voice_turn_receipts'::regclass), false)
  AND has_table_privilege('voice_turn_feature_used','SELECT') AND has_table_privilege('voice_turn_feature_used','INSERT')
  AND NOT has_table_privilege('voice_turn_feature_used','UPDATE') AND NOT has_table_privilege('voice_turn_feature_used','DELETE')
  AND has_table_privilege('voice_turn_database_identity','SELECT') AND NOT has_table_privilege('voice_turn_database_identity','INSERT')

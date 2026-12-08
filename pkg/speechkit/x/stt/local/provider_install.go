@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/kombifyio/SpeechKit/pkg/speechkit/internal/logutil"
+	"github.com/kombifyio/SpeechKit/pkg/speechkit/internal/procguard"
 )
 
 // whisperModelPattern restricts whisper.cpp model filenames to the
@@ -172,7 +173,7 @@ func findWhisperBinary() (string, error) {
 	}
 
 	// Optional developer escape hatch: allow PATH lookup explicitly.
-	if strings.EqualFold(strings.TrimSpace(os.Getenv("SPEECHKIT_ALLOW_WHISPER_PATH")), "1") {
+	if procguard.DeveloperOptIn("SPEECHKIT_ALLOW_WHISPER_PATH") {
 		for _, name := range names {
 			if path, err := exec.LookPath(name); err == nil {
 				logutil.Resolve(nil).Warn("using whisper-server from PATH due to SPEECHKIT_ALLOW_WHISPER_PATH=1", "path", path)

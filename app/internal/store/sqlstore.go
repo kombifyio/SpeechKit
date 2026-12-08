@@ -43,6 +43,17 @@ type sqlStore struct {
 	transcriptionModelHints     map[string]string
 	defaultScope                speechstorage.Scope
 	scopePolicy                 speechstorage.ScopePolicy
+	// installScoped limits retention and the orphan sweeps to defaultScope
+	// and the legacy shared scope: the database may be shared with other
+	// installs (see StoreConfig.InstallScoped).
+	installScoped bool
+	// legacyFileRoots are the audio and snapshot directories from before
+	// this install had a folder of its own. Files that sit directly in them
+	// can still be read and deleted; another install's subfolder cannot.
+	legacyFileRoots []string
+	// policyMu guards the retention fields SetPersistencePolicy updates
+	// while requests and the maintenance loop read them.
+	policyMu sync.RWMutex
 	// retentionScope and retentionTTLDays enforce the [privacy] retention
 	// axis; onRetentionSweep reports each sweep (see retention_sweep.go).
 	retentionScope   framework.RetentionScope
@@ -139,7 +150,7 @@ func (s *sqlStore) persistAudio(audio AudioAssetInput, prefix string) (string, e
 	// Under the ephemeral retention scope audio is recording material that
 	// must not outlive the session; it is held in memory for transcription
 	// and never written.
-	if !s.saveAudio || s.ephemeral() || len(audio.Data) == 0 {
+	if !s.policySnapshot().saveAudio || s.ephemeral() || len(audio.Data) == 0 {
 		return "", nil
 	}
 	if err := os.MkdirAll(s.audioDir, 0o700); err != nil {
@@ -167,7 +178,7 @@ func (s *sqlStore) discardUncommittedAudio(path string, committed bool) {
 }
 
 func (s *sqlStore) scheduleMaintenance() {
-	if !s.maintenanceConfigured() {
+	if !s.maintenanceConfigured() && !s.hygieneConfigured() {
 		return
 	}
 	go s.runMaintenancePass()
@@ -181,7 +192,7 @@ func (s *sqlStore) scheduleMaintenance() {
 // opens and keeps applying it daily, whether or not anything is written
 // later: a store that is only read from must still forget on schedule.
 func (s *sqlStore) startMaintenance() {
-	if !s.maintenanceConfigured() {
+	if !s.maintenanceConfigured() && !s.hygieneConfigured() {
 		return
 	}
 	s.runMaintenancePass()
@@ -192,9 +203,19 @@ func (s *sqlStore) startMaintenance() {
 // Audio limits do not depend on save_audio: turning saving off stops new
 // recordings, it must not exempt the ones already on disk from deletion.
 func (s *sqlStore) maintenanceConfigured() bool {
-	return s.meetingRetentionDays > 0 || s.transcriptRetentionDays > 0 ||
-		s.maxStorageMB > 0 || s.audioRetentionDays > 0 ||
+	p := s.policySnapshot()
+	return p.meetingRetentionDays > 0 || p.transcriptRetentionDays > 0 ||
+		p.maxStorageMB > 0 || p.audioRetentionDays > 0 ||
 		s.ephemeral() || s.retentionTTLDays > 0
+}
+
+// hygieneConfigured reports work that still runs when retention is
+// keep-forever (zero days and zero megabytes). SQLite checkpoints its
+// write-ahead log, and a store that sweeps orphan files (SQLite, or an
+// install-scoped shared database) still removes crash leftovers. A shared
+// Postgres store that is not install-scoped does neither.
+func (s *sqlStore) hygieneConfigured() bool {
+	return s.sweepOrphanAudio || !s.dialect.isPostgres()
 }
 
 // runMaintenancePass applies every configured retention rule once. The
@@ -208,22 +229,32 @@ func (s *sqlStore) maintenanceConfigured() bool {
 // sessions whose sweep a crash or a quit skipped.
 func (s *sqlStore) runMaintenancePass() {
 	now := time.Now()
+	p := s.policySnapshot()
 	s.enforceRetentionTTL(now)
 	s.enforceEphemeralScope(now)
-	if s.meetingRetentionDays > 0 {
+	if p.meetingRetentionDays > 0 {
 		s.enforceMeetingRetention()
 	}
-	if s.transcriptRetentionDays > 0 {
+	if p.transcriptRetentionDays > 0 {
 		s.enforceTranscriptRetention()
 	}
-	if s.audioRetentionDays > 0 {
+	if p.audioRetentionDays > 0 {
 		s.enforceAudioRetention()
 	}
 	if s.sweepOrphanAudio {
 		s.sweepOrphanedAudio(time.Now())
+		s.sweepOrphanedSnapshots(time.Now())
 	}
-	if s.maxStorageMB > 0 {
+	if p.maxStorageMB > 0 {
 		s.enforceStorageLimit()
+	}
+	// A desktop that stays open never checkpoints on process exit. Busy is
+	// not fatal here: the erasure path is the one that must refuse to report
+	// compaction when the log is still in use.
+	if !s.dialect.isPostgres() && s.db != nil {
+		if err := walCheckpointTruncate(context.Background(), s.db); err != nil {
+			slog.Warn("store: wal checkpoint", "err", err)
+		}
 	}
 }
 

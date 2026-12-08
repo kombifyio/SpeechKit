@@ -58,6 +58,7 @@ func LastLoadRecovery() string {
 func attachLoadedPolicy(cfg *Config) {
 	policy := readPolicyValues()
 	AttachPolicy(cfg, policy)
+	noteSecretSourceNetworkScope(cfg)
 	lastPolicyMu.Lock()
 	lastPolicy = policy
 	lastPolicyMu.Unlock()
@@ -296,6 +297,7 @@ func save(path string, cfg *Config) error {
 		return err
 	}
 	EnforcePolicy(cfg)
+	noteSecretSourceNetworkScope(cfg)
 
 	var buf bytes.Buffer
 	if err := cfg.ValidateFullLocalSelections(); err != nil {

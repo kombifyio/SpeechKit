@@ -34,8 +34,13 @@ import (
 
 	"github.com/kombifyio/SpeechKit/pkg/speechkit/agentkit"
 	"github.com/kombifyio/SpeechKit/pkg/speechkit/internal/logutil"
+	"github.com/kombifyio/SpeechKit/pkg/speechkit/voiceagent/live"
 	"github.com/kombifyio/SpeechKit/pkg/speechkit/x/agentbridge"
 )
+
+// agentOutputSource names the coding agent when its text is framed as
+// untrusted tool output for the model.
+const agentOutputSource = "the coding agent (GPT/Codex)"
 
 // Tool names the model sees. call_gpt is the only entry point; everything
 // else requires the active call.
@@ -55,6 +60,10 @@ const (
 type Notifier interface {
 	Narrate(Narration)
 	AnnounceApproval(agentbridge.ApprovalRequest)
+	// WithdrawApproval removes an announced approval that can no longer be
+	// answered (the call ended, the turn finished); the agent has already
+	// treated it as denied.
+	WithdrawApproval(id string)
 	// ConfirmAction asks the USER (an on-screen card, never the model or a
 	// spoken answer) whether the model-requested action may run. It blocks
 	// until the user decides or ctx ends; anything but an explicit approval
@@ -148,7 +157,9 @@ type Coordinator struct {
 	phase        string
 	lastThread   agentbridge.ThreadRef
 	recent       []string
-	pendingAppr  *agentbridge.ApprovalRequest
+	pendingAppr  *agentbridge.ApprovalRequest // the one approval the user may be deciding on
+	taskProject  string                       // project alias of the running task
+	taskSandbox  agentbridge.SandboxMode      // effective sandbox of the running task
 	lastNarrated time.Time
 	idleTimer    *time.Timer
 }
@@ -292,6 +303,7 @@ func (c *Coordinator) callGPT(ctx context.Context, _ map[string]any) (map[string
 	c.busy = false
 	c.phase = "connected"
 	c.pendingAppr = nil
+	c.taskProject, c.taskSandbox = "", ""
 	c.recent = nil
 	c.mu.Unlock()
 	go c.pump(agent, pump) //nolint:contextcheck // detached cleanup: hangUp must run to completion on its own timeout, not the caller ctx
@@ -353,26 +365,47 @@ func (c *Coordinator) task(ctx context.Context, args map[string]any) (map[string
 	if err := c.confirm(ctx, Action{Tool: ToolGPTTask, Project: project.Alias, Path: project.Path, Sandbox: req.Sandbox, Text: prompt}); err != nil {
 		return nil, err
 	}
-	// The call may have ended (or been replaced) while the user decided.
-	if current, err := c.requireCall(); err != nil || current != agent {
+	// The call may have ended (or been replaced) while the user decided, and
+	// the turn is reserved, with its project and sandbox, before it starts:
+	// an approval the agent raises at once already carries them, and a
+	// second task confirmed meanwhile is refused instead of overwriting them.
+	c.mu.Lock()
+	if c.agent != agent {
+		c.mu.Unlock()
 		return nil, fmt.Errorf("the GPT call ended before the task was confirmed — say \"Call GPT\" again")
 	}
-	if cont {
-		c.mu.Lock()
-		req.ThreadID = c.lastThread.ThreadID
+	if c.busy {
 		c.mu.Unlock()
+		return nil, errAgentBusy
 	}
+	if cont {
+		req.ThreadID = c.lastThread.ThreadID
+	}
+	prevPhase, prevProject, prevSandbox := c.phase, c.taskProject, c.taskSandbox
+	c.busy = true
+	c.phase = "working"
+	c.taskProject = project.Alias
+	c.taskSandbox = req.Sandbox
+	c.mu.Unlock()
 	ref, err := agent.StartTurn(ctx, req)
 	if err != nil {
+		// Release the reservation, unless the call ended or was replaced
+		// meanwhile (hang-up already reset the state).
+		c.mu.Lock()
+		if c.agent == agent {
+			c.busy = false
+			c.phase, c.taskProject, c.taskSandbox = prevPhase, prevProject, prevSandbox
+		}
+		c.mu.Unlock()
 		if errors.Is(err, agentbridge.ErrBusy) {
 			return nil, errAgentBusy
 		}
 		return nil, err
 	}
+	// busy and phase are not set again here: a turn that already finished
+	// was reported by observe, which owns them from now on.
 	c.mu.Lock()
-	c.busy = true
-	c.phase = "working"
-	if ref.ThreadID != "" {
+	if ref.ThreadID != "" && c.agent == agent {
 		c.lastThread = ref
 	}
 	c.mu.Unlock()
@@ -392,10 +425,17 @@ func (c *Coordinator) status(context.Context, map[string]any) (map[string]any, e
 		"phase":     c.phase,
 		"busy":      c.busy,
 		"thread_id": c.lastThread.ThreadID,
-		"recent":    append([]string(nil), c.recent...),
+	}
+	// Item summaries and the approval reason are the coding agent's own
+	// text (shaped by repository content), so they reach the model only
+	// inside the untrusted-output frame.
+	if len(c.recent) > 0 {
+		out["recent"] = live.FrameUntrustedToolOutput(agentOutputSource, "Recent coding agent activity", strings.Join(c.recent, "\n"))
 	}
 	if c.pendingAppr != nil {
-		out["pending_approval"] = fmt.Sprintf("%s: %s (answer on screen, not by voice)", c.pendingAppr.Kind, c.pendingAppr.Summary)
+		out["pending_approval"] = live.FrameUntrustedToolOutput(agentOutputSource,
+			"A "+c.pendingAppr.Kind+" approval card is waiting on screen; only the user can answer it there, not by voice. The agent's stated reason follows",
+			c.pendingAppr.Summary)
 	}
 	return out, nil
 }
@@ -474,7 +514,8 @@ func (c *Coordinator) projectAliases() []string {
 }
 
 // hangUp tears the call down: interrupt best-effort, close the agent
-// process, stop the pump, reset state.
+// process (which denies its open approvals), stop the pump, withdraw the
+// approval card, reset state.
 func (c *Coordinator) hangUp(reason string) {
 	c.mu.Lock()
 	agent := c.agent
@@ -485,6 +526,9 @@ func (c *Coordinator) hangUp(reason string) {
 	c.idleTimer = nil
 	c.busy = false
 	c.phase = "no_call"
+	// observe never records an approval for an agent that is no longer
+	// the call's, so this is the last one this agent can have open.
+	pending := c.pendingAppr
 	c.pendingAppr = nil
 	c.mu.Unlock()
 	if timer != nil {
@@ -500,7 +544,24 @@ func (c *Coordinator) hangUp(reason string) {
 	if pump != nil {
 		<-pump
 	}
+	// Withdraw only after the pump drained: an approval observe recorded
+	// just before the hang-up may still be on its way to AnnounceApproval,
+	// and withdrawing first would leave that card on screen for good.
+	if pending != nil {
+		c.notifier.WithdrawApproval(pending.ID)
+	}
 	c.logger.Info("voicetools: gpt call ended", "reason", reason)
+}
+
+// denyApproval answers an approval with deny on the agent side and removes
+// its card. Used for requests the user can no longer meaningfully decide.
+func (c *Coordinator) denyApproval(agent agentbridge.Agent, id string) {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if err := agent.RespondApproval(ctx, id, agentbridge.DecisionDeny); err != nil {
+		c.logger.Debug("voicetools: approval already closed", "id", id, "error", err)
+	}
+	c.notifier.WithdrawApproval(id)
 }
 
 // armIdleTimer (re)starts the inactivity hang-up.
@@ -525,16 +586,17 @@ func (c *Coordinator) armIdleTimer() {
 func (c *Coordinator) pump(agent agentbridge.Agent, done chan struct{}) {
 	defer close(done)
 	for ev := range agent.Events() {
-		c.observe(ev)
+		c.observe(agent, ev)
 	}
 }
 
-func (c *Coordinator) observe(ev agentbridge.Event) {
+func (c *Coordinator) observe(agent agentbridge.Agent, ev agentbridge.Event) {
 	c.mu.Lock()
 	if ev.ThreadID != "" {
 		c.lastThread = agentbridge.ThreadRef{ThreadID: ev.ThreadID, TurnID: ev.TurnID}
 	}
 	var narration Narration
+	var stale *agentbridge.ApprovalRequest
 	force := false
 	switch ev.Type {
 	case agentbridge.EventItemCompleted:
@@ -549,14 +611,34 @@ func (c *Coordinator) observe(ev agentbridge.Event) {
 		c.phase = "idle"
 		narration = Narration{Text: "GPT is done", AgentOutput: c.lastAgentMessage()}
 		force = true
+		stale, c.pendingAppr = c.pendingAppr, nil
 	case agentbridge.EventError:
 		c.busy = false
 		c.phase = "error"
 		narration = Narration{Text: "GPT ran into a problem", AgentOutput: ev.Err}
 		force = true
+		stale, c.pendingAppr = c.pendingAppr, nil
 	case agentbridge.EventApprovalRequested:
 		if ev.Approval != nil {
 			appr := *ev.Approval
+			current := c.agent == agent
+			busy := c.pendingAppr != nil
+			if !current || busy {
+				// One open card at a time, and none for a call that already
+				// ended: a second request while the user is still reading
+				// the first is denied rather than stacked, so a flood of
+				// cards cannot hide which one is being approved.
+				c.mu.Unlock()
+				if err := agent.RespondApproval(context.Background(), appr.ID, agentbridge.DecisionDeny); err != nil {
+					c.logger.Debug("voicetools: approval already closed", "id", appr.ID, "error", err)
+				}
+				c.logger.Warn("voicetools: approval request denied automatically", "kind", appr.Kind, "call_active", current, "card_open", busy)
+				if current {
+					c.notifier.Narrate(Narration{Text: "GPT asked for a second approval while one is still open on screen; the second request was denied automatically"})
+				}
+				return
+			}
+			appr.Project, appr.Sandbox = c.taskProject, c.taskSandbox
 			c.pendingAppr = &appr
 			c.phase = "awaiting_approval"
 			c.mu.Unlock()
@@ -575,14 +657,18 @@ func (c *Coordinator) observe(ev agentbridge.Event) {
 		// starts are not narration-worthy (completions are).
 	}
 	now := time.Now()
-	if narration.Text != "" && (force || now.Sub(c.lastNarrated) >= c.policy.NarrationMinInterval) {
+	speak := narration.Text != "" && (force || now.Sub(c.lastNarrated) >= c.policy.NarrationMinInterval)
+	if speak {
 		c.lastNarrated = now
-		c.mu.Unlock()
-		c.notifier.Narrate(narration)
-		c.armIdleTimer()
-		return
 	}
 	c.mu.Unlock()
+	if stale != nil {
+		// The turn is over; an approval it left open can no longer matter.
+		c.denyApproval(agent, stale.ID)
+	}
+	if speak {
+		c.notifier.Narrate(narration)
+	}
 	c.armIdleTimer()
 }
 

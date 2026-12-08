@@ -3,6 +3,7 @@ package netsec
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -20,6 +21,7 @@ var sensitiveHeaders = map[string]struct{}{
 	"proxy-authorization":       {},
 	"x-api-key":                 {},
 	"api-key":                   {},
+	"xi-api-key":                {},
 	"ocp-apim-subscription-key": {},
 	"x-auth-token":              {},
 	"x-amz-security-token":      {},
@@ -27,6 +29,15 @@ var sensitiveHeaders = map[string]struct{}{
 	"set-cookie":                {},
 	"x-goog-api-key":            {},
 }
+
+// credentialHeaderMarkers catch credential headers outside sensitiveHeaders
+// (a provider's own key, token, session or signature header) when redacting
+// logs or stripping credentials on a cross-origin redirect.
+var credentialHeaderMarkers = []string{"auth", "key", "token", "secret", "cookie", "session", "signature", "password"}
+
+// errRedirectDowngrade means a redirect tried to move an https request to
+// plain http or another non-https scheme.
+var errRedirectDowngrade = errors.New("netsec: refusing redirect from https to http")
 
 // ClientOptions configures a SpeechKit HTTP client.
 type ClientOptions struct {
@@ -162,6 +173,11 @@ func NewClient(opts ClientOptions) *http.Client {
 			if len(via) >= 10 {
 				return fmt.Errorf("netsec: stopped after 10 redirects")
 			}
+			for _, previous := range via {
+				if strings.EqualFold(previous.URL.Scheme, "https") && !strings.EqualFold(req.URL.Scheme, "https") {
+					return errRedirectDowngrade
+				}
+			}
 			for _, v := range activeValidations(local, opts.SetupTraffic) {
 				if err := ValidateProviderURL(req.URL.String(), v); err != nil {
 					return fmt.Errorf("netsec: redirect target rejected: %w", err)
@@ -195,10 +211,10 @@ func originPort(u *url.URL) string {
 	if port := u.Port(); port != "" {
 		return port
 	}
-	if strings.EqualFold(u.Scheme, "https") {
+	switch strings.ToLower(u.Scheme) {
+	case "https", "wss":
 		return "443"
-	}
-	if strings.EqualFold(u.Scheme, "http") {
+	case "http", "ws":
 		return "80"
 	}
 	return ""
@@ -206,8 +222,18 @@ func originPort(u *url.URL) string {
 
 func isSensitiveHeader(name string) bool {
 	name = strings.ToLower(name)
-	_, sensitive := sensitiveHeaders[name]
-	return sensitive || strings.HasSuffix(name, "-grant")
+	if _, sensitive := sensitiveHeaders[name]; sensitive {
+		return true
+	}
+	if strings.HasSuffix(name, "-grant") {
+		return true
+	}
+	for _, marker := range credentialHeaderMarkers {
+		if strings.Contains(name, marker) {
+			return true
+		}
+	}
+	return false
 }
 
 // activeValidations lists the option sets a dial or redirect must satisfy:

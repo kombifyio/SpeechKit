@@ -170,6 +170,29 @@ Experimental integrations use a separate module. Voice agents now recognize
 their adapter names when resolving supported options. Command-line and MCP
 behavior is unchanged.
 
+## 0.82.15 (2026-12-08)
+
+### Features
+
+* **speechkit:** adopt hosted data profile wire v2 projection from go-common v0.12.0
+* **speechkit:** sign Windows releases with Azure Artifact Signing Public Trust
+* **speechkit:** subject-erasure protocol, voice-journal pseudonymisation and executor wiring
+* **speechkit:** write hosted Voice Agent turns to AI PostgreSQL
+
+### Bug Fixes
+
+* **ci:** repair model matrix, custody smoke and model freshness on main
+* live desktop retention, per-install scope, and data hygiene
+* **security:** harden desktop release pipeline, updater and installer
+* **speechkit:** child launches, secret stores and safepath family of the 2026-10-02 desktop review
+* **speechkit:** clipboard, selection and synthetic-input hardening of the 2026-10-02 desktop review
+* **speechkit:** credential and pairing family of the 2026-10-02 desktop review, review reconciled against main
+* **speechkit:** harden coding-agent approval cards, agent output, export and links (LLM-1..LLM-5)
+* **speechkit:** harden model supply, child env scrubbing and egress vetting (SC-2, SC-6, SEC-5, SEC-6, SEC-8)
+* **speechkit:** keep hosted mode tests private and vet/compile exported OSS tests
+* **speechkit:** public OSS export compiles again; pre-merge compiles the exported tree
+* **toolchain:** align speechkit mise Go and Node pins to 1.27.4 and 26.12.1
+
 ## 0.82.14 (2026-12-07)
 
 ### Features

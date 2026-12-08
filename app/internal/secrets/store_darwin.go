@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"errors"
 	"fmt"
+	"log/slog"
 	"sync"
 
 	"github.com/keybase/go-keychain"
@@ -110,7 +111,7 @@ func (k *keychainMasterKey) resolve() ([]byte, error) {
 }
 
 func loadOrCreateKeychainMasterKey(service, label, account string) ([]byte, error) {
-	key, err := readKeychainMasterKey(service, account)
+	key, err := readKeychainMasterKey(service, label, account)
 	if err != nil {
 		return nil, err
 	}
@@ -127,12 +128,13 @@ func loadOrCreateKeychainMasterKey(service, label, account string) ([]byte, erro
 	}
 }
 
-func readKeychainMasterKey(service, account string) ([]byte, error) {
+func readKeychainMasterKey(service, label, account string) ([]byte, error) {
 	query := keychain.NewItem()
 	query.SetSecClass(keychain.SecClassGenericPassword)
 	query.SetService(service)
 	query.SetAccount(account)
 	query.SetMatchLimit(keychain.MatchLimitOne)
+	query.SetReturnAttributes(true)
 	query.SetReturnData(true)
 
 	results, err := keychain.QueryItem(query)
@@ -145,7 +147,36 @@ func readKeychainMasterKey(service, account string) ([]byte, error) {
 	if len(results) == 0 {
 		return nil, nil
 	}
+	if results[0].Label != label {
+		return nil, plantedMasterKey(service, account)
+	}
 	return results[0].Data, nil
+}
+
+var plantedMasterKeyWarning sync.Once
+
+// plantedMasterKey refuses a master-key item SpeechKit did not create.
+//
+// Any process of the user can add a generic-password item under this
+// service and account before SpeechKit first runs; one whose key it chose
+// would let it decrypt every secret SpeechKit later stores. An ad-hoc
+// signed build has no team identifier, so a Keychain access group cannot
+// pin the item to SpeechKit, and the item's access list is not readable
+// through this API. What remains is provenance by attribute: SpeechKit
+// always creates the item with its own label, while `security
+// add-generic-password` without -l and most tools label an item with its
+// service name. An item without the label is treated as tampered: never used
+// and never overwritten, because it may still be what protects the secrets
+// on disk. The user removes it in Keychain Access and enters the keys again.
+// This stops an unsophisticated plant, not one that copies the label.
+func plantedMasterKey(service, account string) error {
+	// A failed resolve is retried on every secret access; warn once.
+	plantedMasterKeyWarning.Do(func() {
+		slog.Warn("secrets: refusing a keychain master key SpeechKit did not create",
+			"service", service, "account", account)
+	})
+	return fmt.Errorf("secrets: the keychain item %q (account %q) was not created by SpeechKit; "+
+		"delete it in Keychain Access and enter your keys again: %w", service, account, ErrSecureStoreUnavailable)
 }
 
 func createKeychainMasterKey(service, label, account string) ([]byte, error) {
@@ -163,15 +194,15 @@ func createKeychainMasterKey(service, label, account string) ([]byte, error) {
 	if err := keychain.AddItem(item); err != nil {
 		if errors.Is(err, keychain.ErrorDuplicateItem) {
 			// Another process created the item between the read and the add.
-			return readExistingKeychainMasterKey(service, account)
+			return readExistingKeychainMasterKey(service, label, account)
 		}
 		return nil, keychainUnavailable("store master key", err)
 	}
 	return key, nil
 }
 
-func readExistingKeychainMasterKey(service, account string) ([]byte, error) {
-	existing, err := readKeychainMasterKey(service, account)
+func readExistingKeychainMasterKey(service, label, account string) ([]byte, error) {
+	existing, err := readKeychainMasterKey(service, label, account)
 	if err != nil {
 		return nil, err
 	}

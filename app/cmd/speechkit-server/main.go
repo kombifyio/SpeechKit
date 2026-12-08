@@ -51,6 +51,11 @@ var version = "dev"
 // `-ldflags="-X main.sourceSHA=..."`; empty for local builds.
 var sourceSHA = ""
 
+// operatorCommands are further operator subcommands, keyed by name, that a
+// distribution registers from its own source files (an init function next to
+// this file). The open-source server registers none.
+var operatorCommands = map[string]func(args []string) error{}
+
 func main() {
 	if len(os.Args) > 1 && os.Args[1] == "migrate" {
 		if err := migrate(os.Args[2:]); err != nil {
@@ -58,6 +63,15 @@ func main() {
 			os.Exit(1)
 		}
 		return
+	}
+	if len(os.Args) > 1 {
+		if run, ok := operatorCommands[os.Args[1]]; ok {
+			if err := run(os.Args[2:]); err != nil {
+				fmt.Fprintf(os.Stderr, "speechkit-server %s: %v\n", os.Args[1], err)
+				os.Exit(1)
+			}
+			return
+		}
 	}
 	// The server shares the reference client's data directory, secret store
 	// and policy roots.

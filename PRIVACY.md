@@ -208,10 +208,14 @@ User content (database, recordings, snapshots, wake-word clips) lives in Local A
 You can delete all local data by uninstalling SpeechKit or manually removing these directories.
 The privacy erasure (`POST /api/v1/privacy/delete`, see
 `docs/compliance/dsgvo-subject-rights.md`) removes the database content, audio,
-meeting screenshots, wake-word training clips and the app log, and compacts
-the database so deleted text does not linger in free pages. The audit log, a
+meeting screenshots, local wake-word training clips, the app log, the WebView
+profile and the vocabulary dictionary in `config.toml`, and compacts the
+database so deleted text does not linger in free pages. Clips already uploaded
+to a wake-word service stay with that destination; erasure cannot reach them,
+and the response names them as `uploaded_wakeword_clips`. The audit log, a
 metadata-only compliance record, is kept until its own retention expires.
-Rotated app logs are deleted after 14 days.
+Files the user exported stay where the user saved them. The active app log
+rotates after a day, and rotated app logs are deleted after 14 days.
 
 ## 5. Android Permissions
 

@@ -81,17 +81,18 @@ func (s *sqlStore) ListRecordingSessionExports(ctx context.Context, sessionID in
 // caller's scope that are still pending: an export the process did not finish
 // (a crash or a shutdown during the push), which the host starts again.
 func (s *sqlStore) ListPendingRecordingSessionExports(ctx context.Context) ([]RecordingSessionExport, error) {
-	scopeID, err := s.scopeID(ctx)
+	scopes, err := s.scopes(ctx)
 	if err != nil {
 		return nil, err
 	}
+	inScope, scopeArgs := scopes.where("r.scope_id")
 	rows, err := s.db.QueryContext(ctx, s.dialect.rebind(`
 		SELECT e.session_id
 		FROM recording_session_exports e
 		JOIN recording_sessions r ON r.id = e.session_id
-		WHERE r.scope_id = ? AND e.status = ?
+		WHERE `+inScope+` AND e.status = ?
 		GROUP BY e.session_id
-		ORDER BY e.session_id`), scopeID, string(RecordingSessionExportPending))
+		ORDER BY e.session_id`), append(scopeArgs, string(RecordingSessionExportPending))...)
 	if err != nil {
 		return nil, fmt.Errorf("list pending recording session exports: %w", err)
 	}

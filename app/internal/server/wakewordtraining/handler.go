@@ -23,6 +23,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -32,6 +33,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/kombifyio/SpeechKit/app/internal/safepath"
 	"github.com/kombifyio/SpeechKit/app/internal/server/httpx"
 	"github.com/kombifyio/SpeechKit/app/internal/server/middleware"
 	"github.com/kombifyio/SpeechKit/app/internal/store"
@@ -467,8 +469,18 @@ func (h *Handler) delete(w http.ResponseWriter, r *http.Request, id string) {
 		return
 	}
 	if audioPath != "" {
-		if absPath, err := h.audioPath(audioPath); err == nil {
-			_ = os.Remove(absPath) // #nosec G703 -- absPath is validated by audioPath to stay under Handler.audioDir.
+		// The exact recorded name below audioDir (never trimmed, the parent
+		// resolved inside it, a final link removed as the link).
+		gone, _, rerr := safepath.RemoveExact(filepath.Join(h.audioDir, audioPath), h.audioDir)
+		if rerr != nil {
+			slog.Warn("wakeword: clip not removed", "err", rerr)
+		}
+		if gone {
+			// Gone: drop this owner's record of it; while the clip stays, the
+			// record keeps an erasure of this account from completing.
+			if cerr := h.store.ClearWakewordFileRecord(r.Context(), caller.UserID, audioPath); cerr != nil {
+				slog.Warn("wakeword: clear deleted clip record", "err", cerr)
+			}
 		}
 	}
 	w.WriteHeader(http.StatusNoContent)

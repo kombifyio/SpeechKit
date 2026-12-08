@@ -81,7 +81,8 @@ func ReadPostgresSchemaLedger(ctx context.Context, db *sql.DB) ([]string, error)
 
 // ApplyPostgresSchemaPrefix applies an admitted pending prefix through the
 // existing native steps. Recorded steps are never replayed by this lifecycle.
-func ApplyPostgresSchemaPrefix(ctx context.Context, db *sql.DB, admitted []string, indexReadback map[string][]string) ([]string, error) {
+func ApplyPostgresSchemaPrefix(ctx context.Context, db *sql.DB, admitted []string, indexReadback map[string][]string, runtimeRole string) ([]string, error) {
+	ctx = withMigrationRuntimeRole(ctx, runtimeRole)
 	ledger, err := ReadPostgresSchemaLedger(ctx, db)
 	if err != nil {
 		return nil, err
@@ -205,6 +206,16 @@ func applyHostedPostgresMigration(ctx context.Context, db *sql.DB, migration sto
 	}
 	if recorded {
 		return nil
+	}
+	// A ledger-transaction code step and its ledger row share a commit.
+	if migration.txRun != nil && len(indexes) == 0 {
+		if err := migration.txRun(ctx, tx); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO schema_migrations (version) VALUES ($1)`, migration.version); err != nil {
+			return err
+		}
+		return tx.Commit()
 	}
 	// Plain native SQL and its ledger row share a commit. If Commit's result is
 	// lost, the next attempt observes either both effects or neither.

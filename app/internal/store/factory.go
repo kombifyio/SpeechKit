@@ -2,6 +2,7 @@ package store
 
 import (
 	"fmt"
+	"net"
 
 	framework "github.com/kombifyio/SpeechKit/pkg/speechkit"
 	speechstorage "github.com/kombifyio/SpeechKit/pkg/speechkit/storage"
@@ -42,6 +43,14 @@ type StoreConfig struct {
 	TranscriptionModelHints map[string]string
 	DefaultScope            speechstorage.Scope
 	ScopePolicy             speechstorage.ScopePolicy
+	// InstallScoped declares a database shared with other installs, such as
+	// several desktops pointed at one team Postgres. DefaultScope must then
+	// name this install. Retention and the orphan sweeps touch that scope
+	// and the legacy shared rows of install:local, and audio and snapshot
+	// files go to a folder of this install's own, so another install's files
+	// are never mistaken for orphans. Reads, export and erasure of the
+	// default scope also reach the legacy rows. New rows go to DefaultScope.
+	InstallScoped bool
 	// RetentionScope is the [privacy] retention scope. Under ephemeral the
 	// store writes no audio and sweeps a session's raw material once its work
 	// is over (see retention_sweep.go). Empty means retain.
@@ -53,6 +62,11 @@ type StoreConfig struct {
 	// or the TTL performs, for the audit log. Optional; it may run on a
 	// background goroutine and during store construction.
 	OnRetentionSweep func(RetentionSweep) `toml:"-"`
+	// PostgresDialCheck, when set, vets every address a Postgres host resolves
+	// to on each connection attempt (pgx resolves again per connection), so a
+	// DNS answer that changed after the privacy-scope check cannot move the
+	// history database to another network.
+	PostgresDialCheck func(net.IP) error `toml:"-"`
 }
 
 // BackendFactory creates a Store from config.

@@ -203,7 +203,7 @@ func DefaultProviderDescriptors() []ProviderDescriptor {
 			NativeOptions:    nativeLiveOptions("gpt-live"),
 			AuthRequirement:  "api_key",
 			Transport:        "websocket",
-			EvidenceURL:      "https://developers.openai.com/api/docs/models/gpt-live-1",
+			EvidenceURL:      "https://developers.openai.com/api/docs/models/gpt-live-1.1",
 		},
 		{
 			Provider:    "foundry",

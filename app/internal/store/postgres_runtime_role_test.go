@@ -5,14 +5,32 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"net"
 	"net/url"
 	"os"
 	"strings"
 	"testing"
 	"time"
-
-	"github.com/kombifyio/SpeechKit/app/internal/testutil"
 )
+
+// app/internal/testutil is not on the public internal surface (check-public-surface.sh),
+// and this file is exported with the store. Same rule as SkipOrFailExplicitMissingConfig:
+// skip unless the run explicitly requires external configuration.
+func skipWithoutRuntimeRoleDSN(t *testing.T) {
+	t.Helper()
+	message := "missing required test configuration: SPEECHKIT_POSTGRES_TEST_DSN. Set it to a role that may create roles and databases to run the runtime-role tests."
+	required := false
+	for _, value := range []string{os.Getenv("E2E_REQUIRE_CONFIG"), os.Getenv("SPEECHKIT_REQUIRE_LIVE_TEST_CONFIG")} {
+		switch strings.ToLower(strings.TrimSpace(value)) {
+		case "1", "true", "yes", "y", "on":
+			required = true
+		}
+	}
+	if required {
+		t.Fatal(message)
+	}
+	t.Skip(message)
+}
 
 // A runtime-role server: the migration step alone changes the schema, the
 // serving process never runs DDL, and it refuses to start on a role that
@@ -23,7 +41,7 @@ func runtimeRoleAdmin(t *testing.T) (adminDSN string, exec func(string)) {
 	t.Helper()
 	dsn := strings.TrimSpace(os.Getenv("SPEECHKIT_POSTGRES_TEST_DSN"))
 	if dsn == "" {
-		testutil.SkipOrFailExplicitMissingConfig(t, "SPEECHKIT_POSTGRES_TEST_DSN", "Set it to a role that may create roles and databases to run the runtime-role tests.")
+		skipWithoutRuntimeRoleDSN(t)
 	}
 	root, err := sql.Open("pgx", dsn)
 	if err != nil {
@@ -147,6 +165,26 @@ func TestRuntimeRoleServerStartsOnlyAsASafeRole(t *testing.T) {
 	} {
 		if _, err := db.Exec(stmt); err == nil {
 			t.Errorf("the runtime role may run %q", stmt)
+		}
+	}
+}
+
+// The privacy-scope check resolves the Postgres host once; pgx resolves it
+// again for every connection. The dial check must see those later answers and
+// literal IP dials, or a changed DNS record moves the history database to
+// another network.
+func TestPostgresDialCheckVetsAddressesResolvedOnConnect(t *testing.T) {
+	refused := errors.New("address outside the privacy scope")
+	for _, dsn := range []string{
+		"host=localhost port=1 dbname=sk user=sk sslmode=disable connect_timeout=2",
+		"host=127.0.0.1 port=1 dbname=sk user=sk sslmode=disable connect_timeout=2",
+	} {
+		_, err := NewPostgresStore(StoreConfig{
+			PostgresDSN:       dsn,
+			PostgresDialCheck: func(net.IP) error { return refused },
+		})
+		if !errors.Is(err, refused) {
+			t.Fatalf("dsn %q: connect err = %v, want the dial check's refusal", dsn, err)
 		}
 	}
 }

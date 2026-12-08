@@ -7,19 +7,20 @@ import (
 )
 
 func (s *sqlStore) ListRecordingSessions(ctx context.Context, opts ListOpts) ([]RecordingSession, error) {
-	scopeID, err := s.scopeID(ctx)
+	scopes, err := s.scopes(ctx)
 	if err != nil {
 		return nil, err
 	}
-	return s.listRecordingSessionsByScopeID(ctx, scopeID, opts)
+	return s.listRecordingSessionsIn(ctx, scopes, opts)
 }
 
 func (s *sqlStore) GetRecordingSession(ctx context.Context, id int64) (*RecordingSession, error) {
-	scopeID, err := s.scopeID(ctx)
+	scopes, err := s.scopes(ctx)
 	if err != nil {
 		return nil, err
 	}
-	row := s.db.QueryRowContext(ctx, s.dialect.rebind(recordingSessionSelectSQL+` WHERE id = ? AND scope_id = ?`), id, scopeID)
+	inScope, scopeArgs := scopes.where("scope_id")
+	row := s.db.QueryRowContext(ctx, s.dialect.rebind(recordingSessionSelectSQL+` WHERE id = ? AND `+inScope), scopedArgs(scopeArgs, id)...)
 	session, err := scanRecordingSession(row)
 	if err != nil {
 		return nil, err
@@ -110,9 +111,14 @@ func scanRecordingSession(row recordingSessionRow) (*RecordingSession, error) {
 	return &session, nil
 }
 
-func (s *sqlStore) ensureRecordingSessionInScope(ctx context.Context, id, scopeID int64) error {
+func (s *sqlStore) ensureRecordingSessionInScope(ctx context.Context, id, _ int64) error {
+	scopes, err := s.scopes(ctx)
+	if err != nil {
+		return err
+	}
+	inScope, scopeArgs := scopes.where("scope_id")
 	var found int64
-	err := s.db.QueryRowContext(ctx, s.dialect.rebind(`SELECT id FROM recording_sessions WHERE id = ? AND scope_id = ?`), id, scopeID).Scan(&found)
+	err = s.db.QueryRowContext(ctx, s.dialect.rebind(`SELECT id FROM recording_sessions WHERE id = ? AND `+inScope), scopedArgs(scopeArgs, id)...).Scan(&found)
 	if err != nil {
 		return err
 	}
@@ -120,8 +126,12 @@ func (s *sqlStore) ensureRecordingSessionInScope(ctx context.Context, id, scopeI
 }
 
 func (s *sqlStore) listRecordingSessionsByScopeID(ctx context.Context, scopeID int64, opts ...ListOpts) ([]RecordingSession, error) {
-	query := recordingSessionSelectSQL + ` WHERE scope_id = ?`
-	args := []any{scopeID}
+	return s.listRecordingSessionsIn(ctx, scopeSet{own: scopeID, ids: []int64{scopeID}}, opts...)
+}
+
+func (s *sqlStore) listRecordingSessionsIn(ctx context.Context, scopes scopeSet, opts ...ListOpts) ([]RecordingSession, error) {
+	inScope, args := scopes.where("scope_id")
+	query := recordingSessionSelectSQL + ` WHERE ` + inScope
 	if len(opts) > 0 {
 		if kind := strings.ToLower(strings.TrimSpace(opts[0].Kind)); kind != "" {
 			query += ` AND kind = ?`

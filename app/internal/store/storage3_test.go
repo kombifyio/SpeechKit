@@ -5,7 +5,9 @@ import (
 	"database/sql"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
+	"time"
 
 	speechstorage "github.com/kombifyio/SpeechKit/pkg/speechkit/storage"
 )
@@ -446,6 +448,289 @@ func TestSQLiteStorage3IsolatesDictionaryUniquenessByScope(t *testing.T) {
 	}
 	if stored != 2 {
 		t.Fatalf("stored dictionary rows = %d, want 2 scoped rows", stored)
+	}
+}
+
+func TestSQLiteStorage3SetsJournalSizeLimit(t *testing.T) {
+	s, err := NewSQLiteStore(StoreConfig{SQLitePath: filepath.Join(t.TempDir(), "storage3.db")})
+	if err != nil {
+		t.Fatalf("NewSQLiteStore: %v", err)
+	}
+	defer s.Close()
+
+	var limit int64
+	if err := s.db.QueryRow(`PRAGMA journal_size_limit`).Scan(&limit); err != nil {
+		t.Fatalf("PRAGMA journal_size_limit: %v", err)
+	}
+	if limit != sqliteJournalSizeLimit {
+		t.Fatalf("journal_size_limit = %d, want %d", limit, sqliteJournalSizeLimit)
+	}
+}
+
+func TestSQLiteStorage3PrivateFileModes(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows keeps the profile ACL")
+	}
+	dbPath := filepath.Join(t.TempDir(), "nested", "storage3.db")
+	s, err := NewSQLiteStore(StoreConfig{SQLitePath: dbPath})
+	if err != nil {
+		t.Fatalf("NewSQLiteStore: %v", err)
+	}
+	defer s.Close()
+
+	for _, path := range []string{dbPath, filepath.Dir(dbPath)} {
+		info, err := os.Stat(path)
+		if err != nil {
+			t.Fatalf("stat %s: %v", path, err)
+		}
+		if info.Mode().Perm()&0o077 != 0 {
+			t.Fatalf("%s mode %o is group or world accessible", path, info.Mode().Perm())
+		}
+	}
+}
+
+func TestSQLiteStorage3CheckpointTruncateWhenIdle(t *testing.T) {
+	s, err := NewSQLiteStore(StoreConfig{SQLitePath: filepath.Join(t.TempDir(), "storage3.db")})
+	if err != nil {
+		t.Fatalf("NewSQLiteStore: %v", err)
+	}
+	defer s.Close()
+
+	if err := walCheckpointTruncate(context.Background(), s.db); err != nil {
+		t.Fatalf("walCheckpointTruncate: %v", err)
+	}
+}
+
+func TestSQLiteStorage3SaveAudioFollowsLivePolicy(t *testing.T) {
+	s, err := NewSQLiteStore(StoreConfig{SQLitePath: filepath.Join(t.TempDir(), "storage3.db")})
+	if err != nil {
+		t.Fatalf("NewSQLiteStore: %v", err)
+	}
+	defer s.Close()
+
+	ctx := context.Background()
+	if err := s.SaveTranscription(ctx, "kept in the database only", "en", "local", "m", 1, 1, []byte("audio-one")); err != nil {
+		t.Fatalf("SaveTranscription without audio: %v", err)
+	}
+	if entries, err := os.ReadDir(s.audioDir); err == nil && len(entries) != 0 {
+		t.Fatalf("audio dir has %d files before save_audio is on", len(entries))
+	}
+	s.SetPersistencePolicy(PersistencePolicy{SaveAudio: true})
+	if err := s.SaveTranscription(ctx, "kept with its recording", "en", "local", "m", 1, 1, []byte("audio-two")); err != nil {
+		t.Fatalf("SaveTranscription with audio: %v", err)
+	}
+	entries, err := os.ReadDir(s.audioDir)
+	if err != nil {
+		t.Fatalf("read audio dir: %v", err)
+	}
+	if len(entries) != 1 {
+		t.Fatalf("audio files = %d, want 1 after the live policy enabled save_audio", len(entries))
+	}
+}
+
+func TestSQLiteStorage3SweepsUnreferencedSnapshots(t *testing.T) {
+	s, err := NewSQLiteStore(StoreConfig{SQLitePath: filepath.Join(t.TempDir(), "storage3.db")})
+	if err != nil {
+		t.Fatalf("NewSQLiteStore: %v", err)
+	}
+	defer s.Close()
+
+	ctx := context.Background()
+	sessionID, err := s.SaveRecordingSession(ctx, RecordingSession{Title: "meeting"})
+	if err != nil {
+		t.Fatalf("SaveRecordingSession: %v", err)
+	}
+	snap, err := s.SaveRecordingSessionSnapshot(ctx, sessionID, RecordingSessionSnapshotInput{
+		Data:     []byte("png"),
+		MimeType: "image/png",
+	})
+	if err != nil {
+		t.Fatalf("SaveRecordingSessionSnapshot: %v", err)
+	}
+	orphan := filepath.Join(s.snapshotDir, "meeting-9-1700000000000000000.png")
+	if err := os.WriteFile(orphan, []byte("orphan"), 0o600); err != nil {
+		t.Fatalf("write orphan: %v", err)
+	}
+	old := time.Now().Add(-2 * orphanAudioMinAge)
+	if err := os.Chtimes(orphan, old, old); err != nil {
+		t.Fatalf("age orphan: %v", err)
+	}
+	kept := filepath.Join(s.snapshotDir, "notes.txt")
+	if err := os.WriteFile(kept, []byte("keep"), 0o600); err != nil {
+		t.Fatalf("write unrelated file: %v", err)
+	}
+	if err := os.Chtimes(kept, old, old); err != nil {
+		t.Fatalf("age unrelated file: %v", err)
+	}
+
+	if removed := s.sweepOrphanedSnapshots(time.Now()); removed != 1 {
+		t.Fatalf("removed %d snapshot files, want 1", removed)
+	}
+	if _, err := os.Stat(orphan); !os.IsNotExist(err) {
+		t.Fatalf("orphan snapshot still present: %v", err)
+	}
+	if _, err := os.Stat(snap.Path); err != nil {
+		t.Fatalf("referenced snapshot: %v", err)
+	}
+	if _, err := os.Stat(kept); err != nil {
+		t.Fatalf("unrelated file: %v", err)
+	}
+}
+
+func TestSQLiteStorage3InstallScopeReadsLegacyAndLeavesOthers(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "storage3.db")
+	installID := "0123456789abcdef0123456789abcdef"
+	own := speechstorage.Scope{InstallID: installID}
+	ctx := context.Background()
+
+	scoped, err := NewSQLiteStore(StoreConfig{SQLitePath: dbPath, DefaultScope: own, InstallScoped: true})
+	if err != nil {
+		t.Fatalf("install-scoped store: %v", err)
+	}
+	if err := scoped.SaveTranscription(ctx, "own row", "en", "local", "m", 1, 1, nil); err != nil {
+		t.Fatalf("save own: %v", err)
+	}
+	if err := scoped.Close(); err != nil {
+		t.Fatalf("close install-scoped store: %v", err)
+	}
+
+	legacy, err := NewSQLiteStore(StoreConfig{SQLitePath: dbPath})
+	if err != nil {
+		t.Fatalf("legacy store: %v", err)
+	}
+	if err := legacy.SaveTranscription(ctx, "legacy row", "en", "local", "m", 1, 1, nil); err != nil {
+		t.Fatalf("save legacy: %v", err)
+	}
+	if err := legacy.Close(); err != nil {
+		t.Fatalf("close legacy store: %v", err)
+	}
+
+	otherScope := speechstorage.Scope{InstallID: "otherinstall"}
+	other, err := NewSQLiteStore(StoreConfig{SQLitePath: dbPath, DefaultScope: otherScope})
+	if err != nil {
+		t.Fatalf("other store: %v", err)
+	}
+	if err := other.SaveTranscription(ctx, "other row", "en", "local", "m", 1, 1, nil); err != nil {
+		t.Fatalf("save other: %v", err)
+	}
+	if err := other.Close(); err != nil {
+		t.Fatalf("close other store: %v", err)
+	}
+
+	scoped, err = NewSQLiteStore(StoreConfig{SQLitePath: dbPath, DefaultScope: own, InstallScoped: true})
+	if err != nil {
+		t.Fatalf("reopen install-scoped store: %v", err)
+	}
+	defer scoped.Close()
+
+	listed, err := scoped.ListTranscriptions(ctx, ListOpts{})
+	if err != nil {
+		t.Fatalf("list: %v", err)
+	}
+	seen := map[string]bool{}
+	for _, row := range listed {
+		seen[row.Text] = true
+	}
+	if !seen["own row"] || !seen["legacy row"] || seen["other row"] {
+		t.Fatalf("visible texts = %v, want own and legacy only", seen)
+	}
+
+	result, err := scoped.DeleteScope(ctx, own)
+	if err != nil {
+		t.Fatalf("DeleteScope: %v", err)
+	}
+	if len(result.SharedScopeKeys) != 1 || result.SharedScopeKeys[0] != "install:local" {
+		t.Fatalf("shared_scope_keys = %v, want [install:local]", result.SharedScopeKeys)
+	}
+	if err := scoped.Close(); err != nil {
+		t.Fatalf("close after delete: %v", err)
+	}
+
+	left, err := NewSQLiteStore(StoreConfig{SQLitePath: dbPath, DefaultScope: otherScope})
+	if err != nil {
+		t.Fatalf("reopen other store: %v", err)
+	}
+	defer left.Close()
+	remaining, err := left.ListTranscriptions(ctx, ListOpts{})
+	if err != nil {
+		t.Fatalf("list remaining: %v", err)
+	}
+	if len(remaining) != 1 || remaining[0].Text != "other row" {
+		t.Fatalf("remaining = %+v, want the other install's row", remaining)
+	}
+}
+
+func TestSQLiteStorage3KeepForeverStartsHygiene(t *testing.T) {
+	s, err := NewSQLiteStore(StoreConfig{SQLitePath: filepath.Join(t.TempDir(), "storage3.db")})
+	if err != nil {
+		t.Fatalf("NewSQLiteStore: %v", err)
+	}
+	defer s.Close()
+	if s.maintenanceConfigured() {
+		t.Fatal("zero retention was treated as a retention policy")
+	}
+	if s.maintenanceStop == nil {
+		t.Fatal("keep-forever sqlite did not start orphan sweep and checkpoint")
+	}
+}
+
+func TestSQLiteStorage3LegacyDirectFileRejectsSymlinkIntoOtherInstall(t *testing.T) {
+	dir := t.TempDir()
+	installID := "0123456789abcdef0123456789abcdef"
+	s, err := NewSQLiteStore(StoreConfig{
+		SQLitePath:    filepath.Join(dir, "storage3.db"),
+		DefaultScope:  speechstorage.Scope{InstallID: installID},
+		InstallScoped: true,
+	})
+	if err != nil {
+		t.Fatalf("NewSQLiteStore: %v", err)
+	}
+	defer s.Close()
+
+	legacy := filepath.Dir(s.audioDir)
+	if err := os.MkdirAll(legacy, 0o700); err != nil {
+		t.Fatalf("legacy dir: %v", err)
+	}
+	otherDir := filepath.Join(legacy, "install-ffffffffffffffffffffffffffffffff")
+	if err := os.MkdirAll(otherDir, 0o700); err != nil {
+		t.Fatalf("other install dir: %v", err)
+	}
+	secret := filepath.Join(otherDir, "secret.wav")
+	if err := os.WriteFile(secret, []byte("secret"), 0o600); err != nil {
+		t.Fatalf("secret: %v", err)
+	}
+	link := filepath.Join(legacy, "x.wav")
+	if err := os.Symlink(secret, link); err != nil {
+		t.Skipf("symlink: %v", err)
+	}
+	if _, err := ContainedFile(s, link); err == nil {
+		t.Fatal("symlink into another install was contained")
+	}
+	if err := s.removeManagedFile(link); err == nil {
+		t.Fatal("escaping legacy symlink was treated as this install's file")
+	}
+	if _, err := os.Stat(secret); err != nil {
+		t.Fatalf("other install file: %v", err)
+	}
+
+	direct := filepath.Join(legacy, "direct.wav")
+	if err := os.WriteFile(direct, []byte("ok"), 0o600); err != nil {
+		t.Fatalf("direct: %v", err)
+	}
+	got, err := ContainedFile(s, direct)
+	if err != nil {
+		t.Fatalf("direct legacy file: %v", err)
+	}
+	if filepath.Base(got) != "direct.wav" {
+		t.Fatalf("resolved %s, want direct.wav", got)
+	}
+	alias := filepath.Join(legacy, "alias.wav")
+	if err := os.Symlink(direct, alias); err != nil {
+		t.Fatalf("sibling symlink: %v", err)
+	}
+	if _, err := ContainedFile(s, alias); err != nil {
+		t.Fatalf("symlink to a sibling in the legacy root: %v", err)
 	}
 }
 

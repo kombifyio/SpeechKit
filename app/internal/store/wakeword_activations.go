@@ -207,3 +207,11 @@ func scanWakewordActivationsRows(rows *sql.Rows) ([]WakewordActivation, error) {
 	}
 	return out, rows.Err()
 }
+
+func (s *sqlStore) ClearWakewordFileRecord(ctx context.Context, ownerUserID, audioPath string) error {
+	if ownerUserID == "" || audioPath == "" {
+		return nil
+	}
+	_, err := s.db.ExecContext(ctx, s.dialect.rebind(`DELETE FROM subject_erasure_pending_files WHERE kind = 'wakeword' AND subject_ref = ? AND path = ?`), SubjectReference(ownerUserID), FileHandle(audioPath))
+	return err
+}

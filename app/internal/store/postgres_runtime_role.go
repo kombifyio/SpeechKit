@@ -51,7 +51,7 @@ func migratePostgres(ctx context.Context, dsn, runtimeRole string, pendingOnly b
 	if strings.TrimSpace(dsn) == "" {
 		return errors.New("store: migrate needs the migration role's postgres DSN")
 	}
-	db, err := openPostgres(dsn)
+	db, err := openPostgres(dsn, nil)
 	if err != nil {
 		return fmt.Errorf("open postgres: %w", err)
 	}
@@ -59,7 +59,7 @@ func migratePostgres(ctx context.Context, dsn, runtimeRole string, pendingOnly b
 	if err := db.PingContext(ctx); err != nil {
 		return fmt.Errorf("connect postgres: %w", err)
 	}
-	if err := runPostgresMigrationChain(ctx, db, pendingOnly, indexReadback); err != nil {
+	if err := runPostgresMigrationChain(withMigrationRuntimeRole(ctx, runtimeRole), db, pendingOnly, indexReadback); err != nil {
 		return err
 	}
 	if runtimeRole == "" {
@@ -128,6 +128,19 @@ func grantPostgresRuntimeRole(ctx context.Context, db *sql.DB, role string) erro
 			}
 		}
 	}
+	// The erasure's own tables: pending files are read and dropped, fences
+	// read, added and lifted; the triggers write as their owner (postgres:040).
+	for table, revoke := range map[string]string{"subject_erasure_pending_files": "INSERT, UPDATE", "subject_erasure_fences": "UPDATE"} {
+		var present bool
+		if err := tx.QueryRowContext(ctx, `SELECT to_regclass($1) IS NOT NULL`, schema+"."+table).Scan(&present); err != nil {
+			return err
+		}
+		if present {
+			if _, err := tx.ExecContext(ctx, `REVOKE `+revoke+` ON TABLE `+s+`.`+quote(table)+` FROM `+r); err != nil { // #nosec G202 -- the schema, role and table are quoted identifiers; the privileges are constants.
+				return err
+			}
+		}
+	}
 	var voiceTurnMarker bool
 	if err := tx.QueryRowContext(ctx, `SELECT to_regclass($1) IS NOT NULL`, schema+".voice_turn_feature_used").Scan(&voiceTurnMarker); err != nil {
 		return err
@@ -152,9 +165,13 @@ func grantPostgresRuntimeRole(ctx context.Context, db *sql.DB, role string) erro
 // PostgresSchemaFloor is the newest Postgres migration this code needs (its
 // schema floor). Raise it in the change that adds a migration the code depends
 // on. A runtime-role server requires every migration of the chain up to and
-// including the floor; a newer schema always passes, so a binary and its
-// schema roll out in any order.
-const PostgresSchemaFloor = "postgres:029_notebook_site"
+// including the floor; a newer schema passes the floor check. That does not
+// make every pair compatible: a step that changes what an older binary
+// verifies (postgres:041 changes the voice journal policies the remote voice
+// readiness check of older images expects) makes older images refuse that
+// feature until the new image is live, so release the image right after the
+// migration.
+const PostgresSchemaFloor = "postgres:041_voice_journal_subject_erasure"
 
 // SchemaStatus is the schema block of /healthz: the floor, the newest
 // migration this binary carries and the newest recorded one, as numbers.

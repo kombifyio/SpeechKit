@@ -35,25 +35,26 @@ func (s *sqlStore) CreateTranscription(ctx context.Context, text, language, prov
 // UpdateTranscriptionText replaces the text, word count, duration and latency
 // of an existing transcription in the current scope.
 func (s *sqlStore) UpdateTranscriptionText(ctx context.Context, id int64, text string, durationMs, latencyMs int64) error {
-	scopeID, err := s.scopeID(ctx)
+	scopes, err := s.scopes(ctx)
 	if err != nil {
 		return fmt.Errorf("%s: resolve scope: %w", s.dialect.name, err)
 	}
+	inScope, scopeArgs := scopes.where("scope_id")
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("%s: begin tx: %w", s.dialect.name, err)
 	}
 	defer tx.Rollback() //nolint:errcheck // rollback after commit is harmless
 	result, err := tx.ExecContext(ctx, s.dialect.rebind(
-		`UPDATE transcriptions SET text = ?, word_count = ?, duration_ms = ?, latency_ms = ? WHERE id = ? AND scope_id = ?`),
-		text, countWords(text), durationMs, latencyMs, id, scopeID)
+		`UPDATE transcriptions SET text = ?, word_count = ?, duration_ms = ?, latency_ms = ? WHERE id = ? AND `+inScope),
+		scopedArgs(scopeArgs, text, countWords(text), durationMs, latencyMs, id)...)
 	if err != nil {
 		return fmt.Errorf("update transcription: %w", err)
 	}
 	if rows, _ := result.RowsAffected(); rows == 0 {
 		return fmt.Errorf("transcription %d not found", id)
 	}
-	if err := refreshStoreStats(ctx, tx, s.dialect, scopeID); err != nil {
+	if err := s.refreshScopeStats(ctx, tx, scopes); err != nil {
 		return fmt.Errorf("refresh stats: %w", err)
 	}
 	if err := tx.Commit(); err != nil {
@@ -180,12 +181,13 @@ func unmarshalSpeakerJSON(raw string) *speaker.DiarizationResult {
 }
 
 func (s *sqlStore) GetTranscription(ctx context.Context, id int64) (*Transcription, error) {
-	scopeID, err := s.scopeID(ctx)
+	scopes, err := s.scopes(ctx)
 	if err != nil {
 		return nil, err
 	}
-	query := fmt.Sprintf(transcriptionSelectSQL, s.dialect.boolLit(false)) + ` WHERE t.id = ? AND t.scope_id = ?`
-	row := s.db.QueryRowContext(ctx, s.dialect.rebind(query), id, scopeID)
+	inScope, scopeArgs := scopes.where("t.scope_id")
+	query := fmt.Sprintf(transcriptionSelectSQL, s.dialect.boolLit(false)) + ` WHERE t.id = ? AND ` + inScope
+	row := s.db.QueryRowContext(ctx, s.dialect.rebind(query), scopedArgs(scopeArgs, id)...)
 	t, err := s.scanTranscription(row)
 	if err != nil {
 		return nil, err
@@ -194,15 +196,15 @@ func (s *sqlStore) GetTranscription(ctx context.Context, id int64) (*Transcripti
 }
 
 func (s *sqlStore) ListTranscriptions(ctx context.Context, opts ListOpts) ([]Transcription, error) {
-	scopeID, err := s.scopeID(ctx)
+	scopes, err := s.scopes(ctx)
 	if err != nil {
 		return nil, err
 	}
 	limit, offset := normalizedListPagination(opts)
 
 	query := fmt.Sprintf(transcriptionSelectSQL, s.dialect.boolLit(false))
-	args := []any{scopeID}
-	clauses := []string{"t.scope_id = ?"}
+	inScope, args := scopes.where("t.scope_id")
+	clauses := []string{inScope}
 	clauses, args = appendNormalizedLanguageFilter(clauses, args, opts.Language)
 	clauses, args = appendOwnerFilter(clauses, args, opts)
 	if !opts.After.IsZero() {
@@ -236,11 +238,12 @@ func (s *sqlStore) ListTranscriptions(ctx context.Context, opts ListOpts) ([]Tra
 // sort ahead of the rolling history so the Library keeps them in reach no
 // matter how far back the stream has moved.
 func (s *sqlStore) PinTranscription(ctx context.Context, id int64, pinned bool) error {
-	scopeID, err := s.scopeID(ctx)
+	scopes, err := s.scopes(ctx)
 	if err != nil {
 		return fmt.Errorf("%s: resolve scope: %w", s.dialect.name, err)
 	}
-	result, err := s.db.ExecContext(ctx, s.dialect.rebind(`UPDATE transcriptions SET pinned = ? WHERE id = ? AND scope_id = ?`), pinned, id, scopeID)
+	inScope, scopeArgs := scopes.where("scope_id")
+	result, err := s.db.ExecContext(ctx, s.dialect.rebind(`UPDATE transcriptions SET pinned = ? WHERE id = ? AND `+inScope), scopedArgs(scopeArgs, pinned, id)...)
 	if err != nil {
 		return fmt.Errorf("pin transcription: %w", err)
 	}
@@ -252,11 +255,12 @@ func (s *sqlStore) PinTranscription(ctx context.Context, id int64, pinned bool) 
 }
 
 func (s *sqlStore) TranscriptionCount(ctx context.Context) (int, error) {
-	scopeID, err := s.scopeID(ctx)
+	scopes, err := s.scopes(ctx)
 	if err != nil {
 		return 0, err
 	}
+	inScope, scopeArgs := scopes.where("scope_id")
 	var count int
-	err = s.db.QueryRowContext(ctx, s.dialect.rebind(`SELECT COUNT(*) FROM transcriptions WHERE scope_id = ?`), scopeID).Scan(&count)
+	err = s.db.QueryRowContext(ctx, s.dialect.rebind(`SELECT COUNT(*) FROM transcriptions WHERE `+inScope), scopeArgs...).Scan(&count)
 	return count, err
 }

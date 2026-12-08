@@ -70,6 +70,8 @@ type PolicyValues struct {
 	UpdateEnabled             *bool
 	UpdateManifestURL         string
 	UpdateMode                string
+	UpdateAutoDownload        *bool
+	UpdateRequireSigned       *bool
 	TelemetryUpdateCheck      *bool
 	ProvidersEnforceLocalOnly *bool
 	// ProvidersAllowed is the provider allowlist (provider ids such as
@@ -221,6 +223,17 @@ var policyKeys = []policyKey{
 			invalid:  UpdateModeNotify,
 			userMay:  UpdateModeNotify,
 		}),
+	// A machine policy can turn background downloading off (false is the
+	// restrictive value) and can require publisher-signed updates on any
+	// build, never lift a build stamp.
+	boolKey(`Update\AutoDownload`, "update.auto_download",
+		func(p *PolicyValues) **bool { return &p.UpdateAutoDownload },
+		func(c *Config) *bool { return &c.Update.AutoDownload },
+		false, userMayRestrict),
+	boolKey(`Update\RequireSignedUpdates`, "update.require_signed_updates",
+		func(p *PolicyValues) **bool { return &p.UpdateRequireSigned },
+		func(c *Config) *bool { return &c.Update.RequireSignedUpdates },
+		true, userMayRestrict),
 	boolKey(`Telemetry\UpdateCheck`, "telemetry.update_check",
 		func(p *PolicyValues) **bool { return &p.TelemetryUpdateCheck },
 		func(c *Config) *bool { return &c.Telemetry.UpdateCheck },

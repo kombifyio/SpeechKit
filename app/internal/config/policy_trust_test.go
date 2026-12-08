@@ -240,3 +240,90 @@ func TestCloudCredentialOriginsIgnoreEnvironmentOverride(t *testing.T) {
 		}
 	}
 }
+
+// The Foundry resource key is sent only to an Azure AI host, however it was
+// provided: a key from the environment or a hand-written config carries no
+// endpoint record, so the host check is what stops a retargeted
+// project_endpoint (control plane or config.toml) from receiving it.
+func TestFoundryKeyResolvesOnlyForAzureHosts(t *testing.T) {
+	envName := ProviderCredentialEnvName(nil, "foundry")
+	t.Setenv(envName, "resource-key-for-test")
+
+	resolve := func(endpoint string, optIn bool, pin *bool) (string, error) {
+		cfg := defaults()
+		cfg.Providers.Foundry.ProjectEndpoint = endpoint
+		cfg.Providers.Foundry.EntraAllowCustomHost = optIn
+		AttachPolicy(cfg, PolicyValues{FoundryEntraAllowCustomHost: pin})
+		value, _, err := ResolveProviderCredentialValue(cfg, "foundry")
+		return value, err
+	}
+
+	if value, err := resolve("https://acct.services.ai.azure.com/api/projects/p", false, nil); err != nil || value == "" {
+		t.Fatalf("Azure AI host refused: %q, %v", value, err)
+	}
+	for _, endpoint := range []string{
+		"https://acct.services.ai.azure.us/api/projects/p",
+		"https://acct.cognitiveservices.azure.cn/api/projects/p",
+	} {
+		if value, err := resolve(endpoint, false, nil); err != nil || value == "" {
+			t.Fatalf("sovereign-cloud Azure AI host refused %s: %q, %v", endpoint, value, err)
+		}
+	}
+	for _, endpoint := range []string{
+		"https://attacker.example/api/projects/p",
+		"https://services.ai.azure.us.attacker.example/api/projects/p",
+		"https://services.ai.azure.com.attacker.example/api/projects/p",
+	} {
+		if value, err := resolve(endpoint, false, nil); err == nil || value != "" {
+			t.Fatalf("key resolved for %s: %q, %v", endpoint, value, err)
+		}
+	}
+	if value, err := resolve("https://foundry.corp.example/api/projects/p", true, nil); err != nil || value == "" {
+		t.Fatalf("config.toml opt-in did not admit the custom host: %q, %v", value, err)
+	}
+	// A machine pin at 0 beats the user's opt-in.
+	if value, err := resolve("https://foundry.corp.example/api/projects/p", true, ptrBool(false)); err == nil || value != "" {
+		t.Fatalf("a Foundry\\EntraAllowCustomHost=0 pin did not hold: %q, %v", value, err)
+	}
+}
+
+// A provider API key name must not be usable as a server, Home Assistant,
+// beta-install or upload credential name: those values go to other hosts.
+func TestProviderKeyNamesAreRefusedForOtherPurposes(t *testing.T) {
+	names := CloudCredentialEnvNames(nil)
+	if len(names) == 0 {
+		t.Fatal("no provider credential names")
+	}
+	for _, name := range names {
+		if !IsProviderCredentialName(nil, name) {
+			t.Fatalf("%s is not recognised as a provider credential name", name)
+		}
+		for _, purpose := range []SecretPurpose{
+			SecretPurposeServerBearer, SecretPurposeServerBetaInstall,
+			SecretPurposeHomeAssistant, SecretPurposeWakewordUpload,
+		} {
+			if err := CheckSecretBinding(purpose, name, "https://server.example"); !errors.Is(err, ErrSecretNameNotAllowed) {
+				t.Fatalf("provider key %s accepted for purpose %d: %v", name, purpose, err)
+			}
+		}
+	}
+	if IsProviderCredentialName(nil, "SPEECHKIT_SERVER_TOKEN") {
+		t.Fatal("the default server token name is not a provider key")
+	}
+	if err := CheckSecretBinding(SecretPurposeServerBearer, "SPEECHKIT_SERVER_TOKEN", "https://server.example"); err != nil {
+		t.Fatalf("the default server token name was refused: %v", err)
+	}
+}
+
+// A renamed provider key is refused wherever the configuration is at hand.
+func TestResolvePurposeSecretForRefusesRenamedProviderKeys(t *testing.T) {
+	cfg := defaults()
+	cfg.Providers.OpenAI.APIKeyEnv = "SPEECHKIT_SERVER_RENAMED_OPENAI"
+	t.Setenv("SPEECHKIT_SERVER_RENAMED_OPENAI", "provider-key-for-test")
+	if !IsProviderCredentialName(cfg, "SPEECHKIT_SERVER_RENAMED_OPENAI") {
+		t.Fatal("a renamed provider key was not recognised")
+	}
+	if _, err := ResolvePurposeSecretFor(cfg, SecretPurposeServerBearer, "SPEECHKIT_SERVER_RENAMED_OPENAI", "https://server.example"); !errors.Is(err, ErrSecretNameNotAllowed) {
+		t.Fatalf("a renamed provider key resolved as a server bearer: %v", err)
+	}
+}

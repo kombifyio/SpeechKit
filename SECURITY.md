@@ -40,6 +40,6 @@ Please include:
 
 Download Windows assets only from the official
 [kombifyio/SpeechKit releases](https://github.com/kombifyio/SpeechKit/releases).
-Each release publishes checksums and, while the unsigned release path is active,
-an `UNSIGNED-WINDOWS-RELEASE.txt` notice. Verify SHA-256 checksums before
-installing.
+Current Windows releases are Authenticode-signed and timestamped; Windows
+shows the verified publisher before it runs the installer. Each release also
+publishes `SHA256SUMS.txt`; verify the checksums before installing.

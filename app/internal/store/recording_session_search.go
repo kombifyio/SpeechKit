@@ -46,12 +46,12 @@ func (s *sqlStore) SearchRecordingSessions(ctx context.Context, query string, op
 	if len(terms) == 0 {
 		return []RecordingSessionSearchHit{}, nil
 	}
-	scopeID, err := s.scopeID(ctx)
+	scopes, err := s.scopes(ctx)
 	if err != nil {
 		return nil, err
 	}
-	sql := recordingSessionSelectSQL + ` WHERE scope_id = ?`
-	args := []any{scopeID}
+	inScope, args := scopes.where("scope_id")
+	sql := recordingSessionSelectSQL + ` WHERE ` + inScope
 	if kind := strings.ToLower(strings.TrimSpace(opts.Kind)); kind != "" {
 		sql += ` AND kind = ?`
 		args = append(args, kind)

@@ -282,20 +282,32 @@ func FoundrySpeechHost(endpoint string) (string, error) {
 	return host, nil
 }
 
-// foundryEntraHostSuffixes are the Azure AI domains an Entra bearer token
-// (audience cognitiveservices.azure.com / ai.azure.com) is meant for.
-// Private Link names (<name>.privatelink.openai.azure.com) end in them too.
-var foundryEntraHostSuffixes = []string{
+// foundryCredentialHostSuffixes are the Azure AI domains a Foundry credential
+// is meant for: an Entra bearer token (audience cognitiveservices.azure.com /
+// ai.azure.com) or the resource API key. Private Link names
+// (<name>.privatelink.openai.azure.com) end in them too.
+var foundryCredentialHostSuffixes = []string{
 	".services.ai.azure.com",
 	".ai.azure.com",
 	".openai.azure.com",
 	".cognitiveservices.azure.com",
+	// Sovereign clouds: Azure Government and Azure China serve the same
+	// resource types under their own domains.
+	".services.ai.azure.us",
+	".ai.azure.us",
+	".openai.azure.us",
+	".cognitiveservices.azure.us",
+	".services.ai.azure.cn",
+	".ai.azure.cn",
+	".openai.azure.cn",
+	".cognitiveservices.azure.cn",
 }
 
-// CheckFoundryEntraHost reports whether an Entra bearer token may be sent to
-// the host of endpoint. Hosts outside the Azure AI domains need the explicit
-// [providers.foundry] entra_allow_custom_host opt-in.
-func CheckFoundryEntraHost(endpoint string, allowCustomHost bool) error {
+// CheckFoundryCredentialHost reports whether a Foundry credential (the resource
+// API key or an Entra bearer token) may be sent to the host of endpoint. Hosts
+// outside the Azure AI domains need the explicit [providers.foundry]
+// entra_allow_custom_host opt-in, which covers both credential kinds.
+func CheckFoundryCredentialHost(endpoint string, allowCustomHost bool) error {
 	parsed, err := parseFoundryEndpoint(endpoint)
 	if err != nil {
 		return err
@@ -304,12 +316,12 @@ func CheckFoundryEntraHost(endpoint string, allowCustomHost bool) error {
 		return nil
 	}
 	host := strings.ToLower(strings.TrimSuffix(parsed.Hostname(), "."))
-	for _, suffix := range foundryEntraHostSuffixes {
+	for _, suffix := range foundryCredentialHostSuffixes {
 		if strings.HasSuffix(host, suffix) && len(host) > len(suffix) {
 			return nil
 		}
 	}
-	return fmt.Errorf("foundry: refusing to send a Microsoft Entra token to %q, which is not an Azure AI host (*.services.ai.azure.com, *.openai.azure.com, *.cognitiveservices.azure.com); set [providers.foundry] entra_allow_custom_host = true for a custom domain", host)
+	return fmt.Errorf("foundry: refusing to send the Microsoft Foundry credential (API key or Entra token) to %q, which is not an Azure AI host (Azure AI domains such as *.services.ai.azure.com, *.openai.azure.com, *.cognitiveservices.azure.com and their azure.us and azure.cn counterparts); set [providers.foundry] entra_allow_custom_host = true in config.toml for a custom domain", host)
 }
 
 // IsMAIVoiceModel reports whether a TTS deployment or voice name addresses the

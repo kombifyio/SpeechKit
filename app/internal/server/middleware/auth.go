@@ -4,6 +4,7 @@ package middleware
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"os"
 	"strings"
@@ -39,6 +40,7 @@ type authRuntime struct {
 	adminPasswordHashProvider func() string
 	smokeTokenProvider        func() string
 	oidcVerifier              func(*http.Request) (Identity, bool)
+	oidcVerifierWithError     func(*http.Request) (Identity, error)
 	publicSet                 map[string]struct{}
 	publicRoutes              []PublicRoute
 	bootstrapSet              map[string]struct{}
@@ -132,6 +134,7 @@ func newAuthRuntime(opts AuthOptions) authRuntime {
 		adminPasswordHashProvider: adminPasswordHashProvider,
 		smokeTokenProvider:        smokeTokenProvider,
 		oidcVerifier:              opts.OIDCVerifier,
+		oidcVerifierWithError:     opts.OIDCVerifierWithError,
 		publicSet:                 publicSet,
 		publicRoutes:              opts.AllowPublicRoutes,
 		bootstrapSet:              bootstrapSet,
@@ -167,7 +170,8 @@ func (a authRuntime) serveHTTP(w http.ResponseWriter, r *http.Request, next http
 		a.serveAuthenticated(r.Context(), next, w, r, id)
 		return
 	}
-	if id, ok := a.authenticateConfiguredMode(r); ok {
+	id, ok, unavailableErr := a.authenticateConfiguredMode(r)
+	if ok {
 		a.serveAuthenticated(r.Context(), next, w, r, id)
 		return
 	}
@@ -176,6 +180,10 @@ func (a authRuntime) serveHTTP(w http.ResponseWriter, r *http.Request, next http
 			a.serveAuthenticated(r.Context(), next, w, r, id)
 			return
 		}
+	}
+	if unavailableErr != nil {
+		writeAuthDependencyUnavailable(w)
+		return
 	}
 	a.writeUnauthorized(w, r, adminUsername, adminPasswordHash)
 }
@@ -215,7 +223,7 @@ func (a authRuntime) authenticateAdmin(r *http.Request, username, passwordHash s
 	return Identity{}, false
 }
 
-func (a authRuntime) authenticateConfiguredMode(r *http.Request) (Identity, bool) {
+func (a authRuntime) authenticateConfiguredMode(r *http.Request) (Identity, bool, error) {
 	mode := AuthMode(strings.TrimSpace(strings.ToLower(a.modeProvider())))
 	if mode == "" {
 		mode = AuthModeNone
@@ -227,15 +235,27 @@ func (a authRuntime) authenticateConfiguredMode(r *http.Request) (Identity, bool
 		// compare, no JWKS round trip for service callers.
 		if mode == AuthModeBearerOrOIDC {
 			if id, ok := verifyBearer(r, strings.TrimSpace(a.bearerTokenProvider()), strings.TrimSpace(a.bearerRoleProvider())); ok {
-				return id, true
+				return id, true, nil
 			}
 		}
-		if a.oidcVerifier != nil {
+		var oidcUnavailable error
+		if a.oidcVerifierWithError != nil {
+			id, err := a.oidcVerifierWithError(r)
+			if err == nil && id.UserID != "" {
+				return id, true, nil
+			}
+			if errors.Is(err, ErrOIDCUnavailable) {
+				oidcUnavailable = err
+			}
+		} else if a.oidcVerifier != nil {
 			if id, ok := a.oidcVerifier(r); ok {
-				return id, true
+				return id, true, nil
 			}
 		}
-		return verifySmoke(r, strings.TrimSpace(a.smokeTokenProvider()))
+		if id, ok := verifySmoke(r, strings.TrimSpace(a.smokeTokenProvider())); ok {
+			return id, true, nil
+		}
+		return Identity{}, false, oidcUnavailable
 	}
 	if id, ok := verify(
 		mode,
@@ -245,9 +265,10 @@ func (a authRuntime) authenticateConfiguredMode(r *http.Request) (Identity, bool
 		strings.TrimSpace(a.bearerRoleProvider()),
 		a.opts.RequireAuthenticatedMode,
 	); ok {
-		return id, true
+		return id, true, nil
 	}
-	return verifySmoke(r, strings.TrimSpace(a.smokeTokenProvider()))
+	id, ok := verifySmoke(r, strings.TrimSpace(a.smokeTokenProvider()))
+	return id, ok, nil
 }
 
 // verifyEdge authenticates an edge-forwarded identity from the signed edge

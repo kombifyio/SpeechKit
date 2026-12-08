@@ -71,7 +71,14 @@ max_recording_seconds = 600      # Hard cap on one dictation/Assist recording, e
 dictation_intermediate_segment_ms = 6000 # Minimum utterance duration before a meeting emits a pause-bounded live segment.
 dictation_processing_mode = "auto" # auto | final_full. Dictation always inserts the transcript of the complete recording, once, when the recording ends. auto also shows a live draft in the overlay; final_full does not. The former segment_batch and provider_stream values count as auto.
 dictation_live_commit = "passage" # immediate | phrase | passage. Meetings only: how live finals are grouped into notes. Dictation ignores it.
-model_download_dir = ""            # Blank = %LOCALAPPDATA%/SpeechKit/models. Set a dedicated folder for local model downloads.
+model_download_dir = ""            # Blank = %LOCALAPPDATA%/SpeechKit/models. Set a dedicated folder for local model downloads: a literal absolute path on a local disk (no environment variables or network shares).
+# Hotkeys react only to the physical keyboard and mouse by default: input another
+# process synthesised (Windows SendInput, macOS CGEventPost) is ignored, so no
+# other program can start or stop a recording. Turn this on if you trigger the
+# hotkey through Voice Access / Voice Control, Switch Control, an on-screen or
+# Accessibility Keyboard, a remote-control session (Remote Desktop tools, Screen
+# Sharing, Universal Control) or a remapper that re-posts events. Restart to apply.
+accept_synthetic_hotkey_input = false
 
 [audio]
 backend = "auto"                 # Resolves per platform: WASAPI on Windows, CoreAudio on macOS.

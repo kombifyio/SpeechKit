@@ -145,19 +145,24 @@ func findDescriptorByModel(modelID string) (live.ProviderDescriptor, bool) {
 	if modelID == "" {
 		return live.ProviderDescriptor{}, false
 	}
-	for _, descriptor := range live.DefaultProviderDescriptors() {
-		for _, model := range descriptor.Models {
-			if strings.EqualFold(model.ModelID, modelID) {
-				return descriptor, true
-			}
-		}
-	}
+	// A retired vendor model id resolves to the provider that retired it
+	// before any descriptor that lists the same string: Foundry model ids are
+	// deployment names, so the default Foundry GPT-Live deployment
+	// "gpt-live-1" must not capture an embedder that pinned OpenAI's
+	// gpt-live-1 without naming a provider.
 	for _, retired := range catalog.RetiredModels() {
 		if !strings.EqualFold(retired.ModelID, modelID) {
 			continue
 		}
 		if descriptor, ok := live.FindProviderDescriptor(retired.Provider); ok {
 			return descriptor, true
+		}
+	}
+	for _, descriptor := range live.DefaultProviderDescriptors() {
+		for _, model := range descriptor.Models {
+			if strings.EqualFold(model.ModelID, modelID) {
+				return descriptor, true
+			}
 		}
 	}
 	return live.ProviderDescriptor{}, false

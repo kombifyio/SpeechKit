@@ -62,6 +62,13 @@ type GeneralConfig struct {
 	DictationProcessingMode        string `toml:"dictation_processing_mode"`         // auto | final_full | segment_batch | provider_stream
 	DictationLiveCommit            string `toml:"dictation_live_commit"`             // immediate | phrase | passage. passage waits ~2 sentences before field inject.
 	ModelDownloadDir               string `toml:"model_download_dir"`                // Default directory for downloaded local model files
+	// AcceptSyntheticHotkeyInput lets input another process synthesised
+	// (Windows SendInput, macOS CGEventPost) drive the hotkeys: Voice
+	// Access, Voice Control, Switch Control, on-screen keyboards,
+	// remote-control sessions and remappers that re-post events. Off by
+	// default, because with it on any process of the user can start and stop
+	// a recording. config.toml only.
+	AcceptSyntheticHotkeyInput bool `toml:"accept_synthetic_hotkey_input"`
 }
 
 type AudioConfig struct {
@@ -159,11 +166,13 @@ type AssistConfig struct {
 
 	// CaptureSelection controls whether the Device-Target copies the
 	// foreground app's current selection (a synthetic Ctrl+C / Command-C)
-	// on each Assist request and hands it to the Assist provider, which may
-	// be a cloud model. The copy chord is never sent to terminals or
-	// remote-desktop clients, where Ctrl+C is an interrupt, whatever this
-	// says. Defaults to true (see config/defaults.go); set it to false so
-	// Assist never reads a selection the user did not ask about.
+	// on each Assist request and for the summarize shortcut and tool, and
+	// hands it to the Assist or summary provider, which may be a cloud
+	// model. The copy chord is never sent to terminals, remote-desktop
+	// clients or (on Windows) IDEs with an integrated terminal, where Ctrl+C
+	// is an interrupt, whatever this says. Defaults to true (see
+	// config/defaults.go); set it to false so SpeechKit never copies a
+	// selection — summarize then falls back to the last transcription.
 	CaptureSelection bool `toml:"capture_selection"`
 
 	// HomeAssistant configures the Home Assistant Conversation API boundary

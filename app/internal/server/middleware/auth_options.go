@@ -95,6 +95,10 @@ type AuthOptions struct {
 	// OIDCVerifier validates a request's Bearer JWT and maps its claims to an
 	// Identity. Set by bootstrap only when AuthMode is "oidc"; nil otherwise.
 	OIDCVerifier func(*http.Request) (Identity, bool)
+	// OIDCVerifierWithError validates a request's Bearer JWT and returns
+	// ErrOIDCUnavailable when JWKS cannot be reached, so Auth responds 503
+	// instead of 401. Preferred over OIDCVerifier when both are set.
+	OIDCVerifierWithError func(*http.Request) (Identity, error)
 	// OboSubjectTokenHeader overrides the header name carrying the
 	// edge-forwarded OBO subject token (see EdgeOboSubjectTokenHeader).
 	// Empty uses the default. The header is only honoured on identities

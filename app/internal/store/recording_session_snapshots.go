@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 )
@@ -19,11 +20,11 @@ var _ RecordingSessionSnapshotStore = (*PostgresStore)(nil)
 // records it against the session. Snapshots are captured locally and stay
 // local: the file never leaves the machine through this package.
 func (s *sqlStore) SaveRecordingSessionSnapshot(ctx context.Context, sessionID int64, input RecordingSessionSnapshotInput) (*RecordingSessionSnapshot, error) {
-	scopeID, err := s.scopeID(ctx)
+	scopes, err := s.scopes(ctx)
 	if err != nil {
 		return nil, err
 	}
-	if err := s.ensureRecordingSessionInScope(ctx, sessionID, scopeID); err != nil {
+	if err := s.ensureRecordingSessionInScope(ctx, sessionID, scopes.own); err != nil {
 		return nil, err
 	}
 	if len(input.Data) == 0 {
@@ -76,10 +77,10 @@ func (s *sqlStore) SaveRecordingSessionSnapshot(ctx context.Context, sessionID i
 		return nil, fmt.Errorf("save recording session snapshot: %w", err)
 	}
 	snapshot.ID = id
+	inScope, scopeArgs := scopes.where("scope_id")
 	_, _ = s.db.ExecContext(ctx, s.dialect.rebind(fmt.Sprintf(
-		`UPDATE recording_sessions SET updated_at = %s WHERE id = ? AND scope_id = ?`, s.dialect.now())),
-		sessionID,
-		scopeID,
+		`UPDATE recording_sessions SET updated_at = %s WHERE id = ? AND `, s.dialect.now())+inScope),
+		scopedArgs(scopeArgs, sessionID)...,
 	)
 	return &snapshot, nil
 }
@@ -87,13 +88,14 @@ func (s *sqlStore) SaveRecordingSessionSnapshot(ctx context.Context, sessionID i
 // GetRecordingSessionSnapshot returns one snapshot, path included, so callers
 // can serve the image file. Missing snapshots return sql.ErrNoRows.
 func (s *sqlStore) GetRecordingSessionSnapshot(ctx context.Context, id int64) (*RecordingSessionSnapshot, error) {
-	scopeID, err := s.scopeID(ctx)
+	scopes, err := s.scopes(ctx)
 	if err != nil {
 		return nil, err
 	}
+	inScope, scopeArgs := scopes.where("rs.scope_id")
 	row := s.db.QueryRowContext(ctx, s.dialect.rebind(
 		recordingSessionSnapshotSelectSQL+`
-		 WHERE rss.id = ? AND rs.scope_id = ?`), id, scopeID)
+		 WHERE rss.id = ? AND `+inScope), scopedArgs(scopeArgs, id)...)
 	snapshot, err := scanRecordingSessionSnapshot(row)
 	if err != nil {
 		return nil, err
@@ -104,11 +106,11 @@ func (s *sqlStore) GetRecordingSessionSnapshot(ctx context.Context, id int64) (*
 // ListRecordingSessionSnapshots returns the session's snapshots in timeline
 // order.
 func (s *sqlStore) ListRecordingSessionSnapshots(ctx context.Context, sessionID int64) ([]RecordingSessionSnapshot, error) {
-	scopeID, err := s.scopeID(ctx)
+	scopes, err := s.scopes(ctx)
 	if err != nil {
 		return nil, err
 	}
-	if err := s.ensureRecordingSessionInScope(ctx, sessionID, scopeID); err != nil {
+	if err := s.ensureRecordingSessionInScope(ctx, sessionID, scopes.own); err != nil {
 		return nil, err
 	}
 	return s.loadRecordingSessionSnapshots(ctx, sessionID)
@@ -138,15 +140,16 @@ func (s *sqlStore) loadRecordingSessionSnapshots(ctx context.Context, sessionID 
 
 // DeleteRecordingSessionSnapshot removes the row and its image file.
 func (s *sqlStore) DeleteRecordingSessionSnapshot(ctx context.Context, id int64) error {
-	scopeID, err := s.scopeID(ctx)
+	scopes, err := s.scopes(ctx)
 	if err != nil {
 		return err
 	}
+	inScope, scopeArgs := scopes.where("rs.scope_id")
 	var path string
 	err = s.db.QueryRowContext(ctx, s.dialect.rebind(
 		`SELECT rss.path FROM recording_session_snapshots rss
 		 JOIN recording_sessions rs ON rs.id = rss.session_id
-		 WHERE rss.id = ? AND rs.scope_id = ?`), id, scopeID).Scan(&path)
+		 WHERE rss.id = ? AND `+inScope), scopedArgs(scopeArgs, id)...).Scan(&path)
 	if errors.Is(err, sql.ErrNoRows) {
 		return sql.ErrNoRows
 	}
@@ -233,6 +236,50 @@ func (s *sqlStore) removeSnapshotFiles(paths []string) {
 			slog.Warn("store: snapshot file not removed", "err", err)
 		}
 	}
+}
+
+// orphanSnapshotNamePattern matches the names SaveRecordingSessionSnapshot
+// gives image files: "meeting-<session>-<unix-nano><ext>". The sweep only
+// touches that shape, so a file a person dropped into the folder stays.
+var orphanSnapshotNamePattern = regexp.MustCompile(`^meeting-\d+-\d{10,}\.[A-Za-z0-9]{1,10}$`)
+
+// sweepOrphanedSnapshots deletes snapshot files no row references and that
+// are older than orphanAudioMinAge. The image is written before the row, so
+// a crash between the two leaves a screen capture nothing else will find.
+func (s *sqlStore) sweepOrphanedSnapshots(now time.Time) int {
+	entries, err := os.ReadDir(s.snapshotDir)
+	if err != nil {
+		return 0
+	}
+	referencedPaths, err := queryStrings(context.Background(), s.db, `SELECT path FROM recording_session_snapshots WHERE path <> ''`)
+	if err != nil {
+		slog.Warn("store: orphan snapshot sweep skipped", "err", err)
+		return 0
+	}
+	referenced := make(map[string]bool, len(referencedPaths))
+	for _, path := range referencedPaths {
+		referenced[filepath.Base(strings.TrimSpace(path))] = true
+	}
+	removed := 0
+	for _, entry := range entries {
+		name := entry.Name()
+		if !entry.Type().IsRegular() || !orphanSnapshotNamePattern.MatchString(name) || referenced[name] {
+			continue
+		}
+		info, err := entry.Info()
+		if err != nil || now.Sub(info.ModTime()) < orphanAudioMinAge {
+			continue
+		}
+		if err := s.removeManagedFile(filepath.Join(s.snapshotDir, name)); err != nil {
+			slog.Warn("store: orphaned snapshot not removed", "err", err)
+			continue
+		}
+		removed++
+	}
+	if removed > 0 {
+		slog.Info("store: orphaned snapshot files removed", "count", removed)
+	}
+	return removed
 }
 
 func extensionForImageMime(mimeType string) string {

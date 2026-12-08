@@ -14,7 +14,7 @@ func (s *sqlStore) ReplaceReplacements(ctx context.Context, language string, rep
 }
 
 func (s *sqlStore) ReplaceReplacementsWithOptions(ctx context.Context, opts CustomizationReplaceOpts, replacements []speechcustomize.Replacement) error {
-	scopeID, err := s.scopeID(ctx)
+	scopes, err := s.scopes(ctx)
 	if err != nil {
 		return fmt.Errorf("%s: resolve scope: %w", s.dialect.name, err)
 	}
@@ -26,16 +26,17 @@ func (s *sqlStore) ReplaceReplacementsWithOptions(ctx context.Context, opts Cust
 	}
 	defer tx.Rollback() //nolint:errcheck // rollback after commit is harmless
 
-	if err := s.replaceReplacementsTx(ctx, tx, scopeID, language, source, replacements); err != nil {
+	if err := s.replaceReplacementsTx(ctx, tx, scopes, language, source, replacements); err != nil {
 		return err
 	}
 	return tx.Commit()
 }
 
-func (s *sqlStore) replaceReplacementsTx(ctx context.Context, tx *sql.Tx, scopeID int64, language, source string, replacements []speechcustomize.Replacement) error {
+func (s *sqlStore) replaceReplacementsTx(ctx context.Context, tx *sql.Tx, scopes scopeSet, language, source string, replacements []speechcustomize.Replacement) error {
+	inScope, scopeArgs := scopes.where("scope_id")
 	if _, err := tx.ExecContext(ctx,
-		s.dialect.rebind(`DELETE FROM customization_replacements WHERE scope_id = ? AND language = ? AND source = ?`),
-		scopeID, language, source,
+		s.dialect.rebind(`DELETE FROM customization_replacements WHERE `+inScope+` AND language = ? AND source = ?`),
+		append(append([]any{}, scopeArgs...), language, source)...,
 	); err != nil {
 		return fmt.Errorf("clear customization replacements: %w", err)
 	}
@@ -80,7 +81,7 @@ func (s *sqlStore) replaceReplacementsTx(ctx context.Context, tx *sql.Tx, scopeI
 			return err
 		}
 		if _, err := stmt.ExecContext(ctx,
-			scopeID, replacement.ID, replacement.Kind, replacement.Match.Type, replacement.Match.Pattern,
+			scopes.own, replacement.ID, replacement.Kind, replacement.Match.Type, replacement.Match.Pattern,
 			replacement.Match.CaseSensitive, replacement.Match.WordBoundary,
 			replacement.Output.Text, replacement.Output.Intent, replacement.Output.Template, payload,
 			replacement.Language, modes, replacement.Stage, replacement.Priority, tags, replacement.Source, replacement.Enabled,
@@ -92,18 +93,19 @@ func (s *sqlStore) replaceReplacementsTx(ctx context.Context, tx *sql.Tx, scopeI
 }
 
 func (s *sqlStore) ListReplacements(ctx context.Context, opts CustomizationListOpts) ([]speechcustomize.Replacement, error) {
-	scopeID, err := s.scopeID(ctx)
+	scopes, err := s.scopes(ctx)
 	if err != nil {
 		return nil, err
 	}
 	language := normalizeDictionaryLanguage(opts.Language)
 	stage := speechcustomize.NormalizeStage(opts.Stage)
+	inScope, scopeArgs := scopes.where("scope_id")
 	query := fmt.Sprintf(`SELECT id, kind, match_type, match_pattern, match_case_sensitive, match_word_boundary,
 			output_text, output_intent, output_template, %s, language, %s, stage, priority, %s, source, enabled, usage_count, created_at, updated_at
 		FROM customization_replacements
-		WHERE scope_id = ? AND (? = '' OR language = ? OR language = '')`,
+		WHERE `+inScope+` AND (? = '' OR language = ? OR language = '')`,
 		s.dialect.jsonbText("output_payload_json"), s.dialect.jsonbText("modes_json"), s.dialect.jsonbText("tags_json"))
-	args := []any{scopeID, language, language}
+	args := append(append([]any{}, scopeArgs...), language, language)
 	if stage != "" {
 		query += " AND stage = ?"
 		args = append(args, stage)
@@ -153,7 +155,7 @@ func (s *sqlStore) ListReplacements(ctx context.Context, opts CustomizationListO
 }
 
 func (s *sqlStore) RecordReplacementUsage(ctx context.Context, id string) error {
-	scopeID, err := s.scopeID(ctx)
+	scopes, err := s.scopes(ctx)
 	if err != nil {
 		return fmt.Errorf("%s: resolve scope: %w", s.dialect.name, err)
 	}
@@ -161,9 +163,10 @@ func (s *sqlStore) RecordReplacementUsage(ctx context.Context, id string) error 
 	if id == "" {
 		return nil
 	}
+	inScope, scopeArgs := scopes.where("scope_id")
 	_, err = s.db.ExecContext(ctx, s.dialect.rebind(fmt.Sprintf(
-		`UPDATE customization_replacements SET usage_count = usage_count + 1, updated_at = %s WHERE scope_id = ? AND id = ?`,
+		`UPDATE customization_replacements SET usage_count = usage_count + 1, updated_at = %s WHERE `+inScope+` AND id = ?`,
 		s.dialect.now(),
-	)), scopeID, id)
+	)), append(scopeArgs, id)...)
 	return err
 }

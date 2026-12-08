@@ -42,6 +42,11 @@ type UpdateConfig struct {
 	// thumbprint compiled into the build and never relaxes the publisher
 	// requirement.
 	SignaturePinThumbprint string `toml:"signature_pin_thumbprint"`
+	// RequireSignedUpdates refuses checksum-only updates even on a build that
+	// was not stamped to require publisher signatures. Pinned on by the
+	// Update\RequireSignedUpdates machine policy; a build stamp or a seen
+	// signed update can only add the requirement, never remove it.
+	RequireSignedUpdates bool `toml:"require_signed_updates"`
 }
 
 // LoggingConfig controls the general application log — the stream that

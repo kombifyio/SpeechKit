@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/kombifyio/SpeechKit/pkg/speechkit/internal/logutil"
+	"github.com/kombifyio/SpeechKit/pkg/speechkit/internal/procguard"
 	"github.com/kombifyio/SpeechKit/pkg/speechkit/x/stt/phonon"
 	"github.com/kombifyio/SpeechKit/pkg/speechkit/x/stt/sherpa"
 )
@@ -112,7 +113,7 @@ func findSherpaBinary() (string, error) {
 			return path, nil
 		}
 	}
-	if strings.EqualFold(strings.TrimSpace(os.Getenv("SPEECHKIT_ALLOW_WHISPER_PATH")), "1") {
+	if procguard.DeveloperOptIn("SPEECHKIT_ALLOW_WHISPER_PATH") {
 		if path, err := exec.LookPath(name); err == nil {
 			logutil.Resolve(nil).Warn("using speechkit-stt-sherpa from PATH due to SPEECHKIT_ALLOW_WHISPER_PATH=1", "path", path)
 			return path, nil

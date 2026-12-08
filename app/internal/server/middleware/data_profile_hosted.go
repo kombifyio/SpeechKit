@@ -15,8 +15,7 @@ func hasProfileHeaders(*http.Request) bool { return false }
 
 func profileKeysFromEnv() []EdgeKey { return nil }
 
-func (a authRuntime) withDataProfile(w http.ResponseWriter, r *http.Request, _ Identity) (context.Context, bool) {
-	ctx := r.Context()
+func (a authRuntime) withDataProfile(ctx context.Context, w http.ResponseWriter, r *http.Request, _ Identity) (context.Context, bool) {
 	_, carried := dataprofile.FromContext(ctx)
 	if carried || (profileContentPath(r) != "" && a.profileMode != "" && a.profileMode != "off") {
 		writeProfileDenial(w, r, dataprofile.Profile{}, true)

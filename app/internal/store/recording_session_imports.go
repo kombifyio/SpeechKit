@@ -83,22 +83,23 @@ func (s *sqlStore) ListRecordingSessionImports(ctx context.Context, sessionID in
 }
 
 func (s *sqlStore) ListDueRecordingSessionImports(ctx context.Context, now time.Time, limit int) ([]RecordingSessionImport, error) {
-	scopeID, err := s.scopeID(ctx)
+	scopes, err := s.scopes(ctx)
 	if err != nil {
 		return nil, err
 	}
 	if limit <= 0 {
 		limit = 20
 	}
+	inScope, scopeArgs := scopes.where("s.scope_id")
 	return s.queryRecordingSessionImports(ctx, `
 		SELECT i.id, i.session_id, i.kind, i.status, i.attempts, i.next_attempt_at, i.deadline_at,
 		       i.external_meeting_id, i.external_item_id, i.subject, i.content_json, i.error_kind,
 		       i.created_at, i.updated_at
 		FROM recording_session_imports i
 		JOIN recording_sessions s ON s.id = i.session_id
-		WHERE s.scope_id = ? AND i.status = ? AND (i.next_attempt_at IS NULL OR i.next_attempt_at <= ?)
+		WHERE `+inScope+` AND i.status = ? AND (i.next_attempt_at IS NULL OR i.next_attempt_at <= ?)
 		ORDER BY i.next_attempt_at, i.id
-		LIMIT ?`, scopeID, string(RecordingSessionImportWaiting), s.dialect.timeArg(now), limit)
+		LIMIT ?`, append(append([]any{}, scopeArgs...), string(RecordingSessionImportWaiting), s.dialect.timeArg(now), limit)...)
 }
 
 func (s *sqlStore) nullableTimeArg(value time.Time) any {

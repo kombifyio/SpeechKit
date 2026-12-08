@@ -88,6 +88,23 @@ func IsInternalSecretName(name string) bool {
 		strings.HasSuffix(n, "_CLIENT_SECRET")
 }
 
+// IsProviderCredentialName reports whether name is one of the cloud provider
+// credential names of cfg (nil means the defaults): a provider API key is
+// sent to its provider only, never as a server, Home Assistant or upload
+// token, so a name that arrives for one of those purposes cannot select it.
+func IsProviderCredentialName(cfg *Config, name string) bool {
+	n := strings.TrimSpace(name)
+	if n == "" {
+		return false
+	}
+	for _, provider := range CloudCredentialEnvNames(cfg) {
+		if strings.EqualFold(provider, n) {
+			return true
+		}
+	}
+	return false
+}
+
 // IsKombifyCloudURL accepts only the fixed HTTPS cloud origins. Environment
 // variables cannot add a destination for saved cloud credentials.
 func IsKombifyCloudURL(raw string) bool {
@@ -113,6 +130,9 @@ func CheckSecretBinding(purpose SecretPurpose, name, targetURL string) error {
 	}
 	if IsInternalSecretName(n) {
 		return fmt.Errorf("%w: %q is managed by SpeechKit itself", ErrSecretNameNotAllowed, n)
+	}
+	if IsProviderCredentialName(nil, n) {
+		return fmt.Errorf("%w: %q is a provider API key and is only sent to that provider", ErrSecretNameNotAllowed, n)
 	}
 	if strings.EqualFold(n, CloudBearerSecretName) {
 		if purpose != SecretPurposeServerBearer || !IsKombifyCloudURL(targetURL) {
@@ -160,6 +180,16 @@ func ValidateRequestedSecretName(purpose SecretPurpose, name, targetURL string) 
 	default:
 		return fmt.Errorf("%w: unknown purpose", ErrSecretNameNotAllowed)
 	}
+}
+
+// ResolvePurposeSecretFor is ResolvePurposeSecret that also refuses the
+// provider credential names configured in cfg (a renamed provider key), which
+// CheckSecretBinding cannot see because it knows only the default names.
+func ResolvePurposeSecretFor(cfg *Config, purpose SecretPurpose, name, targetURL string) (string, error) {
+	if IsProviderCredentialName(cfg, name) {
+		return "", fmt.Errorf("%w: %q is a provider API key and is only sent to that provider", ErrSecretNameNotAllowed, strings.TrimSpace(name))
+	}
+	return ResolvePurposeSecret(purpose, name, targetURL)
 }
 
 // ResolvePurposeSecret resolves a configured credential name for purpose

@@ -21,13 +21,17 @@ func ForwardOutput(writer io.Writer) io.Writer { return core.ForwardOutput(write
 
 type Process = core.Process
 
-func Prepare(cmd *exec.Cmd)                                { core.Prepare(cmd) }
-func Adopt(cmd *exec.Cmd) error                            { return core.Adopt(cmd) }
-func AdoptOrReport(cmd *exec.Cmd, report func(error))      { core.AdoptOrReport(cmd, report) }
-func Shutdown()                                            { core.Shutdown() }
-func Sweep(root string) (int, error)                       { return core.Sweep(root) }
-func SetSidecarEnvDrop(names []string)                     { core.SetSidecarEnvDrop(names) }
-func HostSidecarEnv() []string                             { return core.HostSidecarEnv() }
+func Prepare(cmd *exec.Cmd)                           { core.Prepare(cmd) }
+func Adopt(cmd *exec.Cmd) error                       { return core.Adopt(cmd) }
+func AdoptOrReport(cmd *exec.Cmd, report func(error)) { core.AdoptOrReport(cmd, report) }
+func Shutdown()                                       { core.Shutdown() }
+func Sweep(root string) (int, error)                  { return core.Sweep(root) }
+func SetSidecarEnvDrop(names []string)                { core.SetSidecarEnvDrop(names) }
+func HostSidecarEnv() []string                        { return core.HostSidecarEnv() }
+func HostToolEnv(keep ...string) []string             { return core.HostToolEnv(keep...) }
+func ToolEnv(environ, keep []string, drop ...string) []string {
+	return core.ToolEnv(environ, keep, drop...)
+}
 func SidecarEnv(environ []string, drop ...string) []string { return core.SidecarEnv(environ, drop...) }
 func SetSubprocessPriorityLowered(lowered bool)            { core.SetSubprocessPriorityLowered(lowered) }
 func SubprocessPriorityLowered() bool                      { return core.SubprocessPriorityLowered() }

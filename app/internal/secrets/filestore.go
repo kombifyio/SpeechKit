@@ -38,7 +38,10 @@ func (s *fileStore) Load(name string) (string, bool, error) {
 	if err != nil {
 		return "", false, err
 	}
-	return strings.TrimSpace(string(plain)), true, nil
+	value := strings.TrimSpace(string(plain))
+	// The returned string is a copy; the byte buffer need not outlive it.
+	clear(plain)
+	return value, true, nil
 }
 
 func (s *fileStore) Store(name, value string) error {
@@ -49,7 +52,9 @@ func (s *fileStore) Store(name, value string) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return err
 	}
-	protected, err := s.protect(strings.TrimSpace(name), []byte(value))
+	plain := []byte(value)
+	protected, err := s.protect(strings.TrimSpace(name), plain)
+	clear(plain)
 	if err != nil {
 		return err
 	}

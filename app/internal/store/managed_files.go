@@ -1,9 +1,9 @@
 package store
 
 import (
-	"errors"
-	"io/fs"
-	"os"
+	"context"
+	"fmt"
+	"path/filepath"
 
 	"github.com/kombifyio/SpeechKit/app/internal/safepath"
 )
@@ -18,33 +18,143 @@ type ManagedFileRoots interface {
 }
 
 // ManagedFileRoots lists the directories this store writes files into.
+// Legacy shared directories are not included: they also contain other
+// installs' folders, and a prefix check would make those files look owned.
 func (s *sqlStore) ManagedFileRoots() []string {
-	return []string{s.audioDir, s.snapshotDir}
+	roots := make([]string, 0, 2)
+	if s.audioDir != "" {
+		roots = append(roots, s.audioDir)
+	}
+	if s.snapshotDir != "" && s.snapshotDir != s.audioDir {
+		roots = append(roots, s.snapshotDir)
+	}
+	return roots
+}
+
+// legacyDirectFile reports whether path is a file sitting directly in a
+// directory this install used before it had a folder of its own. A path in
+// another install's subfolder is not.
+func (s *sqlStore) legacyDirectFile(path string) bool {
+	if path == "" || len(s.legacyFileRoots) == 0 {
+		return false
+	}
+	base := filepath.Base(path)
+	if base == "" || base == "." || base == ".." {
+		return false
+	}
+	dir := filepath.Clean(filepath.Dir(path))
+	for _, root := range s.legacyFileRoots {
+		if root != "" && filepath.Clean(root) == dir {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *sqlStore) managedRemovalRoots(path string) []string {
+	roots := s.ManagedFileRoots()
+	if root, ok := s.legacyRemovalRoot(path); ok {
+		roots = append(append([]string{}, roots...), root)
+	}
+	return roots
+}
+
+// legacyRemovalRoot is the shared directory a direct legacy file may be
+// removed from. The check is the same one ContainedFile applies after
+// symlink resolution: a link sitting in the shared directory and pointing
+// into another install's folder is not a file of this install. Removal then
+// has no root that contains the path, so the other install's file stays.
+func (s *sqlStore) legacyRemovalRoot(path string) (string, bool) {
+	if !s.legacyDirectFile(path) {
+		return "", false
+	}
+	root := filepath.Clean(filepath.Dir(path))
+	resolved, err := safepath.Contained(path, root)
+	if err != nil {
+		return "", false
+	}
+	if err := legacyDirectAfterResolve(resolved, root); err != nil {
+		return "", false
+	}
+	return root, true
+}
+
+// legacyDirectAfterResolve reports whether resolved is still a direct child
+// of legacyRoot once links are followed. safepath.Contained treats the shared
+// directory as a tree, so a symlink from that directory into
+// install-<other>/ would otherwise pass.
+func legacyDirectAfterResolve(resolved, legacyRoot string) error {
+	rootAbs, err := filepath.Abs(legacyRoot)
+	if err != nil {
+		return err
+	}
+	rootResolved, err := safepath.ResolveExistingPrefix(rootAbs)
+	if err != nil {
+		return err
+	}
+	rel, err := filepath.Rel(rootResolved, filepath.Dir(resolved))
+	if err != nil || rel != "." {
+		return fmt.Errorf("%w: %q", safepath.ErrOutsideAllowed, resolved)
+	}
+	return nil
 }
 
 // ContainedFile resolves a store-supplied path (symlinks followed) and
 // returns it only when it lies inside one of st's managed directories. A
-// store that does not report its directories owns no files.
+// store that does not report its directories owns no files. A path allowed
+// only because it sits directly in a legacy shared directory must still be
+// a direct child after resolution.
 func ContainedFile(st any, path string) (string, error) {
 	roots, _ := st.(ManagedFileRoots)
 	if roots == nil {
 		return "", safepath.ErrNoAllowedRoots
 	}
-	return safepath.Contained(path, roots.ManagedFileRoots()...)
+	list := roots.ManagedFileRoots()
+	var legacyRoot string
+	if legacy, ok := st.(interface{ legacyDirectFile(string) bool }); ok && legacy.legacyDirectFile(path) {
+		legacyRoot = filepath.Clean(filepath.Dir(path))
+		list = append(append([]string{}, list...), legacyRoot)
+	}
+	resolved, err := safepath.Contained(path, list...)
+	if err != nil {
+		return "", err
+	}
+	if legacyRoot != "" {
+		if err := legacyDirectAfterResolve(resolved, legacyRoot); err != nil {
+			return "", err
+		}
+	}
+	return resolved, nil
 }
 
 // removeManagedFile deletes a store-supplied path only when it is one of
-// this store's own files. A file that is already gone is not an error.
+// this store's own files (the exact name, safepath.RemoveExact). A file that
+// is already gone is not an error. Once the file is positively gone, the
+// record a row deletion left for it (subject_erasure_pending_files, written by
+// the delete triggers in the same transaction) is dropped; a file that stays
+// keeps its record, so an erasure still sees it.
 func (s *sqlStore) removeManagedFile(path string) error {
-	resolved, err := safepath.Contained(path, s.ManagedFileRoots()...)
+	gone, _, err := safepath.RemoveExact(path, s.managedRemovalRoots(path)...)
 	if err != nil {
-		if errors.Is(err, fs.ErrNotExist) {
-			return nil
-		}
 		return err
 	}
-	if err := os.Remove(resolved); err != nil && !errors.Is(err, fs.ErrNotExist) {
-		return err
+	if gone {
+		_, err = s.db.ExecContext(context.Background(), s.dialect.rebind(`DELETE FROM subject_erasure_pending_files WHERE kind = 'managed' AND path = ?`), path)
 	}
-	return nil
+	return err
+}
+
+// RemoveManagedFile removes a file a deleted row of st named, by its exact
+// name and only inside st's own directories, and drops the deletion record it
+// left once the file is positively gone (removeManagedFile). It reports
+// whether the file is gone. A store without managed files removes nothing.
+func RemoveManagedFile(st any, path string) (bool, error) {
+	remover, ok := st.(interface{ removeManagedFile(string) error })
+	if !ok {
+		return false, safepath.ErrNoAllowedRoots
+	}
+	if err := remover.removeManagedFile(path); err != nil {
+		return false, err
+	}
+	return true, nil
 }

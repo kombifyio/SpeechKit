@@ -6,16 +6,20 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+
+	"github.com/kombifyio/SpeechKit/app/internal/safepath"
 )
 
 // DefaultDopplerSecretLookup runs the Doppler CLI to retrieve a single secret value.
 // It hides the console window on Windows to avoid terminal flashes in GUI mode.
 func DefaultDopplerSecretLookup(dopplerPath, key, project, cfg string) (string, error) {
-	if err := validateDopplerExecutablePath(dopplerPath); err != nil {
-		return "", err
+	// Absolute, local (no \\host\share), a regular file named doppler(.exe):
+	// a relative name would be resolved against PATH or the working directory.
+	if err := safepath.Executable(dopplerPath, "doppler", "doppler.exe"); err != nil {
+		return "", fmt.Errorf("doppler executable: %w", err)
 	}
 	//nolint:noctx // no context parameter exists in this public lookup hook.
-	cmd := exec.Command( // #nosec G204 -- dopplerPath is validated to the Doppler executable name before launch.
+	cmd := exec.Command( // #nosec G204 -- dopplerPath passed safepath.Executable before launch.
 		dopplerPath, "secrets", "get", key,
 		"--plain",
 		"--project", project,
@@ -29,14 +33,6 @@ func DefaultDopplerSecretLookup(dopplerPath, key, project, cfg string) (string, 
 		return "", err
 	}
 	return strings.TrimSpace(string(out)), nil
-}
-
-func validateDopplerExecutablePath(path string) error {
-	base := strings.ToLower(filepath.Base(strings.TrimSpace(path)))
-	if base != "doppler" && base != "doppler.exe" {
-		return fmt.Errorf("doppler executable path must point to doppler, got %q", path)
-	}
-	return nil
 }
 
 // FindDopplerExecutable locates the doppler CLI binary.
@@ -68,10 +64,9 @@ func FindDopplerExecutable(lookPath func(string) (string, error)) string {
 	return ""
 }
 
+// dopplerFileExists admits only a local absolute regular file named
+// doppler(.exe). An os.Stat alone would probe \\host\share\doppler.exe over
+// SMB for any value the environment or a settings file supplies.
 func dopplerFileExists(path string) bool {
-	if strings.TrimSpace(path) == "" {
-		return false
-	}
-	info, err := os.Stat(path) // #nosec G703 -- path is Doppler binary location from app config.
-	return err == nil && !info.IsDir()
+	return safepath.Executable(path, "doppler", "doppler.exe") == nil
 }

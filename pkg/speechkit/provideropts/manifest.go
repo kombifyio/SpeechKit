@@ -449,7 +449,7 @@ func geminiVoiceAgentManifest() ProviderOptionManifest {
 // takes a built-in voice and instructions, and the delegated backend model the
 // reasoning effort.
 func openAILiveVoiceAgentManifest() ProviderOptionManifest {
-	const evidence = "https://developers.openai.com/api/docs/models/gpt-live-1"
+	const evidence = "https://developers.openai.com/api/docs/models/gpt-live-1.1"
 	return manifest("gpt-live", "OpenAI GPT-Live", ModalityVoiceAgent, []string{"realtime.openai.gpt-live-1"}, []OptionSupport{
 		native(OptionVoice, TypeString, "Voice", "session.audio.output.voice", evidence),
 		native(OptionContextPrompt, TypeString, "Context prompt", "session.instructions", evidence),

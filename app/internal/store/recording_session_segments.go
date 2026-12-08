@@ -10,11 +10,11 @@ var _ RecordingSessionChannelStore = (*SQLiteStore)(nil)
 var _ RecordingSessionChannelStore = (*PostgresStore)(nil)
 
 func (s *sqlStore) AppendRecordingSessionSegment(ctx context.Context, sessionID int64, segment RecordingSessionSegment) (int64, error) {
-	scopeID, err := s.scopeID(ctx)
+	scopes, err := s.scopes(ctx)
 	if err != nil {
 		return 0, err
 	}
-	if err := s.ensureRecordingSessionInScope(ctx, sessionID, scopeID); err != nil {
+	if err := s.ensureRecordingSessionInScope(ctx, sessionID, scopes.own); err != nil {
 		return 0, err
 	}
 	allocateIndex := segment.SegmentIndex < 0
@@ -28,10 +28,10 @@ func (s *sqlStore) AppendRecordingSessionSegment(ctx context.Context, sessionID 
 	if err != nil {
 		return 0, fmt.Errorf("append recording session segment: %w", err)
 	}
+	inScope, scopeArgs := scopes.where("scope_id")
 	_, _ = s.db.ExecContext(ctx, s.dialect.rebind(fmt.Sprintf(
-		`UPDATE recording_sessions SET updated_at = %s WHERE id = ? AND scope_id = ?`, s.dialect.now())),
-		sessionID,
-		scopeID,
+		`UPDATE recording_sessions SET updated_at = %s WHERE id = ? AND `+inScope, s.dialect.now())),
+		append([]any{sessionID}, scopeArgs...)...,
 	)
 	return id, nil
 }

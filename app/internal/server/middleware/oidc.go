@@ -5,6 +5,7 @@ package middleware
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -22,6 +23,17 @@ import (
 // A token whose kid is missing from the cache also forces an immediate refresh,
 // so key rotation is picked up without waiting for the TTL.
 const oidcJWKSCacheTTL = 5 * time.Minute
+
+// oidcJWKSStaleGrace bounds how long a previously fetched JWKS may still verify
+// known signing keys when the JWKS endpoint is temporarily unreachable
+// (D-2026-11-18-10: transient IdP outages must not force signed-in users out).
+// Token signature, issuer, audience, exp and nbf remain strictly validated.
+const oidcJWKSStaleGrace = time.Hour
+
+// ErrOIDCUnavailable signals that Bearer JWT verification could not complete
+// because the JWKS dependency was unreachable and no cached key could verify
+// the token. Callers must answer HTTP 503 (never 401).
+var ErrOIDCUnavailable = errors.New("oidc: jwks verification dependency unavailable")
 
 // oidcAllowedAlgorithms restricts accepted signature algorithms to asymmetric
 // schemes. JWKS publishes public keys, so permitting a symmetric alg (e.g.
@@ -117,40 +129,51 @@ func NewOIDCValidator(cfg OIDCConfig) (*OIDCValidator, error) {
 // Identity only when the request carries a Bearer JWT that is correctly signed
 // by a JWKS key and whose issuer, audience, and time claims validate.
 func (v *OIDCValidator) Verify(r *http.Request) (Identity, bool) {
+	id, err := v.VerifyWithError(r)
+	return id, err == nil && id.UserID != ""
+}
+
+// VerifyWithError validates a Bearer JWT and distinguishes definite credential
+// rejection (Identity{}, nil) from a transient JWKS dependency outage
+// (Identity{}, ErrOIDCUnavailable) so middleware answers HTTP 503 instead of 401.
+func (v *OIDCValidator) VerifyWithError(r *http.Request) (Identity, error) {
 	raw := oidcBearerToken(r)
 	if raw == "" {
-		return Identity{}, false
+		return Identity{}, nil
 	}
 	tok, err := jwt.ParseSigned(raw, oidcAllowedAlgorithms)
 	if err != nil || len(tok.Headers) == 0 {
-		return Identity{}, false
+		return Identity{}, nil
 	}
 
-	key, ok := v.keyForToken(r.Context(), tok.Headers[0].KeyID)
-	if !ok {
-		return Identity{}, false
+	key, err := v.keyForToken(r.Context(), tok.Headers[0].KeyID)
+	if err != nil {
+		return Identity{}, err
+	}
+	if key == nil {
+		return Identity{}, nil
 	}
 
 	var registered jwt.Claims
 	all := map[string]any{}
 	if err := tok.Claims(key, &registered, &all); err != nil {
-		return Identity{}, false
+		return Identity{}, nil
 	}
 	// The tenant claim is read from the signature-verified claim set, so a
 	// forged tenant cannot steer the expected issuer.
 	expectedIssuer, ok := v.issuer.expectedIssuer(oidcStringClaim(all, v.tenantClaim))
 	if !ok {
-		return Identity{}, false
+		return Identity{}, nil
 	}
 	if err := registered.ValidateWithLeeway(jwt.Expected{
 		Issuer:      expectedIssuer,
 		AnyAudience: jwt.Audience{v.cfg.Audience},
 		Time:        v.now(),
 	}, v.leeway); err != nil {
-		return Identity{}, false
+		return Identity{}, nil
 	}
 	if strings.TrimSpace(registered.Subject) == "" {
-		return Identity{}, false
+		return Identity{}, nil
 	}
 
 	org := oidcStringClaim(all, v.cfg.OrgClaim)
@@ -163,24 +186,31 @@ func (v *OIDCValidator) Verify(r *http.Request) (Identity, bool) {
 		Role:   oidcStringClaim(all, v.cfg.RoleClaim),
 		Plan:   "oidc",
 		Source: "oidc",
-	}, true
+	}, nil
 }
 
-func (v *OIDCValidator) keyForToken(ctx context.Context, kid string) (any, bool) {
-	if key, ok := v.cachedKey(kid); ok {
-		return key, true
+func (v *OIDCValidator) keyForToken(ctx context.Context, kid string) (any, error) {
+	if key, ok := v.cachedKey(kid, oidcJWKSCacheTTL); ok {
+		return key, nil
 	}
 	// Cache miss, stale, or rotated key — refresh once, then look up again.
 	if err := v.refresh(ctx); err != nil {
-		return nil, false
+		if key, ok := v.cachedKey(kid, oidcJWKSStaleGrace); ok {
+			return key, nil
+		}
+		return nil, fmt.Errorf("%w: %w", ErrOIDCUnavailable, err)
 	}
-	return v.cachedKey(kid)
+	key, ok := v.cachedKey(kid, oidcJWKSCacheTTL)
+	if !ok {
+		return nil, nil
+	}
+	return key, nil
 }
 
-func (v *OIDCValidator) cachedKey(kid string) (any, bool) {
+func (v *OIDCValidator) cachedKey(kid string, maxAge time.Duration) (any, bool) {
 	v.mu.RLock()
 	defer v.mu.RUnlock()
-	if v.keys == nil || v.now().Sub(v.fetchedAt) > oidcJWKSCacheTTL {
+	if v.keys == nil || v.now().Sub(v.fetchedAt) > maxAge {
 		return nil, false
 	}
 	matches := v.keys.Key(kid)

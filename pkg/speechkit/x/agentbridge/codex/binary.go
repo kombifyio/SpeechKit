@@ -27,6 +27,13 @@ var errBinaryNotNative = errors.New("codex binary is not a native executable")
 // the user installed.
 var errBinaryNotLocal = errors.New("codex binary is not on a local volume")
 
+// binaryNames are the only file names agent_bridge.codex.binary_path may name.
+var binaryNames = []string{"codex", "codex.exe"}
+
+// requireRootOwned applies the macOS location rule of trustedBinary. Tests
+// that drive a fixture binary from a temp directory switch it off.
+var requireRootOwned = runtime.GOOS == "darwin"
+
 // resolveBinary returns the codex binary to use: an explicitly configured
 // path wins (it must be absolute); otherwise PATH lookup ("codex"). On
 // Windows only a native codex.exe is accepted — a PATH hit on the npm
@@ -40,6 +47,9 @@ func resolveBinary(configured string) (string, error) {
 		if !filepath.IsAbs(configured) {
 			return "", fmt.Errorf("agent_bridge.codex.binary_path %q must be an absolute path", configured)
 		}
+		if !nameAllowed(filepath.Base(configured)) {
+			return "", fmt.Errorf("agent_bridge.codex.binary_path must name %s, not %q", strings.Join(binaryNames, " or "), filepath.Base(configured))
+		}
 		path, err := exec.LookPath(configured)
 		if err != nil {
 			return "", err
@@ -50,7 +60,7 @@ func resolveBinary(configured string) (string, error) {
 		if err := admitLocalExecutable(path); err != nil {
 			return "", err
 		}
-		return path, nil
+		return trustedBinary(path)
 	}
 	path, err := exec.LookPath("codex")
 	if err != nil {
@@ -60,13 +70,13 @@ func resolveBinary(configured string) (string, error) {
 		if err := admitLocalExecutable(path); err != nil {
 			return "", err
 		}
-		return path, nil
+		return trustedBinary(path)
 	}
 	if native, ok := npmNativeBinary(path, runtime.GOARCH); ok {
 		if err := admitLocalExecutable(native); err != nil {
 			return "", err
 		}
-		return native, nil
+		return trustedBinary(native)
 	}
 	return "", fmt.Errorf("%w: found %s; set agent_bridge.codex.binary_path to the absolute path of codex.exe", errBinaryNotNative, filepath.Base(path))
 }
@@ -98,6 +108,13 @@ func admitLocalExecutable(path string) error {
 	if isNetworkOrDevicePath(final) {
 		return fmt.Errorf("%w: %q resolves to %q, which is not on a local volume", errBinaryNotLocal, p, final)
 	}
+	// On Windows the resolved target must carry the expected name too: a
+	// codex.exe junction or symlink can point at another program, and the
+	// path-based checks above only see where it lives. Unix keeps the
+	// package-manager form codex -> codex.js.
+	if runtime.GOOS == "windows" && !nameAllowed(filepath.Base(final)) {
+		return fmt.Errorf("codex binary %q resolves to %q, which is not named %s", p, filepath.Base(final), strings.Join(binaryNames, " or "))
+	}
 	info, err := os.Stat(final)
 	if err != nil {
 		return fmt.Errorf("%w: %q could not be resolved: %w", errBinaryNotLocal, p, err)
@@ -122,6 +139,32 @@ func isNetworkOrDevicePath(path string) bool {
 }
 
 func isPathSeparator(c byte) bool { return c == '\\' || c == '/' }
+
+// nameAllowed reports whether base is one of binaryNames.
+func nameAllowed(base string) bool {
+	for _, name := range binaryNames {
+		if strings.EqualFold(base, name) {
+			return true
+		}
+	}
+	return false
+}
+
+// trustedBinary returns the path to launch. On macOS codex runs with
+// SpeechKit's TCC grants (microphone, Accessibility), so it must be
+// root-owned all the way up - Homebrew's /opt/homebrew and an npm prefix in
+// the home directory belong to the user, and any of the user's processes
+// could swap the binary there - and it is launched by its resolved path.
+func trustedBinary(path string) (string, error) {
+	if !requireRootOwned {
+		return path, nil
+	}
+	resolved, err := procguard.RootOwnedExecutable(path)
+	if err != nil {
+		return "", fmt.Errorf("on macOS codex runs only from a root-owned location (install it with an administrator package, not Homebrew or a per-user npm prefix): %w", err)
+	}
+	return resolved, nil
+}
 
 // checkNativeBinary refuses targets the OS would run through a script host.
 // Only Windows has that problem; other platforms execute the file directly.
@@ -175,15 +218,64 @@ func npmNativeBinary(shimPath, goarch string) (string, bool) {
 	return "", false
 }
 
-// codexEnv returns the child environment for a codex launch. The npm
-// launcher (bin/codex.js) prepends the package's vendored helper directory
-// (vendor/<triple>/path, which carries ripgrep) to PATH; launching codex.exe
-// directly keeps that behavior when the binary sits in that vendored layout
+// codexEnvNames are the variables a codex child inherits by exact name: the
+// operating-system basics codex and the commands it runs need (Windows and
+// POSIX), and the proxy and CA settings its HTTPS client honours.
+var codexEnvNames = map[string]bool{
+	"PATH": true, "PATHEXT": true, "HOME": true, "USER": true, "LOGNAME": true, "SHELL": true, "TERM": true,
+	"TMPDIR": true, "TEMP": true, "TMP": true, "LANG": true, "LANGUAGE": true,
+	"SYSTEMROOT": true, "SYSTEMDRIVE": true, "WINDIR": true, "COMSPEC": true, "OS": true,
+	"USERPROFILE": true, "USERNAME": true, "USERDOMAIN": true, "HOMEDRIVE": true, "HOMEPATH": true,
+	"APPDATA": true, "LOCALAPPDATA": true, "PROGRAMDATA": true, "PROGRAMFILES": true,
+	"PROGRAMFILES(X86)": true, "PROGRAMW6432": true, "COMMONPROGRAMFILES": true,
+	"COMMONPROGRAMFILES(X86)": true, "COMMONPROGRAMW6432": true, "ALLUSERSPROFILE": true, "PUBLIC": true,
+	"PSMODULEPATH": true, "NUMBER_OF_PROCESSORS": true, "PROCESSOR_ARCHITECTURE": true,
+	"PROCESSOR_IDENTIFIER": true, "COMPUTERNAME": true, "__CF_USER_TEXT_ENCODING": true,
+	"HTTP_PROXY": true, "HTTPS_PROXY": true, "NO_PROXY": true, "ALL_PROXY": true,
+	"SSL_CERT_FILE": true, "SSL_CERT_DIR": true, "CURL_CA_BUNDLE": true,
+	"NODE_EXTRA_CA_CERTS": true, "REQUESTS_CA_BUNDLE": true,
+	// The agent's own SSH agent, for the git commands it runs as the user.
+	// It is a capability the user grants to their agent, not a credential
+	// of another service.
+	"SSH_AUTH_SOCK": true,
+}
+
+// codexEnvPrefixes are the families a codex child inherits: locale, XDG
+// directories, and codex's own settings and OpenAI credential (CODEX_HOME,
+// OPENAI_API_KEY, OPENAI_BASE_URL).
+var codexEnvPrefixes = []string{"LC_", "XDG_", "CODEX_", "OPENAI_"}
+
+// allowedCodexEnv filters environ ("NAME=value") down to codexEnvNames and
+// codexEnvPrefixes. Codex is an agent that runs commands in the user's
+// project, so every other provider key, database password or SpeechKit
+// token in the host's environment stays out of its reach. Names compare
+// case-insensitively, as Windows does.
+func allowedCodexEnv(environ []string) []string {
+	out := make([]string, 0, len(environ))
+	for _, entry := range environ {
+		name, _, _ := strings.Cut(entry, "=")
+		upper := strings.ToUpper(name)
+		// "=C:=C:\…" per-drive working directories have no name.
+		allowed := name == "" || codexEnvNames[upper]
+		for _, prefix := range codexEnvPrefixes {
+			allowed = allowed || strings.HasPrefix(upper, prefix)
+		}
+		if allowed {
+			out = append(out, entry)
+		}
+	}
+	return out
+}
+
+// codexEnv returns the child environment for a codex launch: the host
+// environment filtered by allowedCodexEnv. The npm launcher (bin/codex.js)
+// prepends the package's vendored helper directory (vendor/<triple>/path,
+// which carries ripgrep) to PATH; launching codex.exe directly keeps that
+// behavior when the binary sits in that vendored layout
 // (…/vendor/<triple>/codex/codex[.exe]) and the directory exists; any other
-// location never gets a PATH entry added. All launches use the scrubbed
-// child environment; Codex resolves its credentials from its own auth cache.
+// location never gets a PATH entry added.
 func codexEnv(binary string) []string {
-	env := procguard.HostSidecarEnv()
+	env := allowedCodexEnv(os.Environ())
 	archRoot := filepath.Dir(filepath.Dir(binary))
 	if filepath.Base(filepath.Dir(binary)) != "codex" || !strings.EqualFold(filepath.Base(filepath.Dir(archRoot)), "vendor") {
 		return env

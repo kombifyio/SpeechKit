@@ -80,7 +80,7 @@ func (s *liveServer) connect(t *testing.T, ctx context.Context, p *openailive.Pr
 	if start["type"] != "session.start" {
 		t.Fatalf("first client frame = %v, want session.start", start["type"])
 	}
-	s.send <- map[string]any{"type": "session.started", "event_id": "ev_1", "session": map[string]any{"id": "sess_1", "model": "gpt-live-1", "status": "active"}}
+	s.send <- map[string]any{"type": "session.started", "event_id": "ev_1", "session": map[string]any{"id": "sess_1", "model": openailive.DefaultModel, "status": "active"}}
 	if err := <-errc; err != nil {
 		t.Fatalf("Connect: %v", err)
 	}

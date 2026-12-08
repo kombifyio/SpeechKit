@@ -1,4 +1,4 @@
-// Package openailive adapts OpenAI's full-duplex Live API (model gpt-live-1,
+// Package openailive adapts OpenAI's full-duplex Live API (model gpt-live-1.1,
 // WebSocket wss://api.openai.com/v1/live/sessions) to [live.LiveProvider].
 //
 // GPT-Live is not the Realtime protocol: the client opens the socket without
@@ -41,7 +41,7 @@ import (
 const (
 	// DefaultModel is the Live model sent in session.start when
 	// cfg.Model is empty (types/live/session_config.py: model).
-	DefaultModel = "gpt-live-1"
+	DefaultModel = "gpt-live-1.1"
 	// DefaultEndpoint is the OpenAI Live WebSocket: the SDK's default base
 	// URL https://api.openai.com/v1 with the ws scheme and /live/sessions
 	// appended (resources/live/live.py: _prepare_url).

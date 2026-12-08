@@ -101,6 +101,21 @@ var postgresMigration030 string
 //go:embed migrations/postgres/031_voice_turn_receipts.sql
 var postgresMigration031 string
 
+//go:embed migrations/postgres/032_subject_erasure_pending_files.sql
+var postgresMigration032 string
+
+//go:embed migrations/postgres/034_subject_erasure_fences.sql
+var postgresMigration034 string
+
+//go:embed migrations/postgres/036_subject_erasure_owner_indexes.sql
+var postgresMigration036 string
+
+//go:embed migrations/postgres/040_subject_erasure_clean_handles.sql
+var postgresMigration040 string
+
+//go:embed migrations/postgres/041_voice_journal_subject_erasure.sql
+var postgresMigration041 string
+
 // PostgresStore implements Store using PostgreSQL for metadata and the local
 // filesystem for optional raw WAV persistence. All query logic lives in the
 // embedded *sqlStore; this type only owns connection setup and migrations.
@@ -116,7 +131,7 @@ func NewPostgresStore(cfg StoreConfig) (*PostgresStore, error) {
 		return nil, fmt.Errorf("postgres backend requires a DSN (set store.postgres_dsn in config.toml)")
 	}
 
-	db, err := openPostgres(cfg.PostgresDSN)
+	db, err := openPostgres(cfg.PostgresDSN, cfg.PostgresDialCheck)
 	if err != nil {
 		return nil, fmt.Errorf("open postgres: %w", err)
 	}
@@ -171,6 +186,10 @@ func NewPostgresStore(cfg StoreConfig) (*PostgresStore, error) {
 		retentionTTLDays:            max(cfg.RetentionTTLDays, 0),
 		onRetentionSweep:            cfg.OnRetentionSweep,
 	}}
+	if err := store.applyInstallScope(cfg); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
 	store.startMaintenance()
 	return store, nil
 }

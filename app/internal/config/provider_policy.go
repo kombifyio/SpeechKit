@@ -255,6 +255,21 @@ func (c *Config) FoundryEntraAllowCustomHost() bool {
 	return c.Providers.Foundry.EntraAllowCustomHost
 }
 
+// CheckFoundryCredentialHost reports whether the Foundry credential (the
+// resource API key or an Entra bearer token) may be sent to the effective
+// project endpoint: an Azure AI host, or any host under the effective
+// entra_allow_custom_host opt-in. No endpoint means nothing is sent.
+func (c *Config) CheckFoundryCredentialHost() error {
+	if c == nil {
+		return nil
+	}
+	endpoint := strings.TrimSpace(c.FoundryProjectEndpoint())
+	if endpoint == "" {
+		return nil
+	}
+	return CheckFoundryCredentialHost(endpoint, c.FoundryEntraAllowCustomHost())
+}
+
 // FoundryUsesEntra is the effective auth mode: Foundry\AuthMode = entra
 // pinned means Entra, whatever the in-memory config says.
 func (c *Config) FoundryUsesEntra() bool {
@@ -271,6 +286,12 @@ func (c *Config) FoundryUsesEntra() bool {
 // which case an API key from config or the secret store is never used.
 func (c *Config) foundryKeyForbidden() bool {
 	return strings.EqualFold(strings.TrimSpace(c.Policy().FoundryAuthMode), FoundryAuthModeEntra)
+}
+
+// FoundryAPIKeyForbidden reports whether Foundry\AuthMode = entra is pinned:
+// a Foundry API key, whatever its source, is then never used or tested.
+func (c *Config) FoundryAPIKeyForbidden() bool {
+	return c != nil && c.foundryKeyForbidden()
 }
 
 // OllamaBaseURL is the Ollama endpoint the providers dial: the pinned

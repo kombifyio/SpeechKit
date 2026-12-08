@@ -153,13 +153,14 @@ func (s *sqlStore) SweepEndedRecordingSession(ctx context.Context, sessionID int
 	if !s.ephemeral() {
 		return RetentionSweep{}, nil
 	}
-	scopeID, err := s.scopeID(ctx)
+	scopes, err := s.scopes(ctx)
 	if err != nil {
 		return RetentionSweep{}, err
 	}
+	inScope, scopeArgs := scopes.where("scope_id")
 	var kind, status string
 	err = s.db.QueryRowContext(ctx, s.dialect.rebind(
-		`SELECT kind, status FROM recording_sessions WHERE id = ? AND scope_id = ?`), sessionID, scopeID).Scan(&kind, &status)
+		`SELECT kind, status FROM recording_sessions WHERE id = ? AND `+inScope), scopedArgs(scopeArgs, sessionID)...).Scan(&kind, &status)
 	if err != nil {
 		return RetentionSweep{}, err
 	}
@@ -408,14 +409,19 @@ type rawMaterialCandidate struct {
 // something a sweep removes, so an already swept session is not swept, or
 // reported, again.
 func (s *sqlStore) sessionsWithRawMaterial(ctx context.Context, where string, args ...any) ([]rawMaterialCandidate, error) {
+	scopeSQL, scopeArgs, err := s.installScopeSQL(ctx, "rs.scope_id")
+	if err != nil {
+		return nil, err
+	}
 	meeting := string(RecordingSessionKindMeeting)
 	query := `SELECT rs.id, rs.kind, rs.ended_at, rs.updated_at FROM recording_sessions rs
-		WHERE ` + where + ` AND (
+		WHERE ` + where + scopeSQL + ` AND (
 			EXISTS (SELECT 1 FROM recording_session_snapshots x WHERE x.session_id = rs.id)
 			OR (rs.kind = ? AND (
 				EXISTS (SELECT 1 FROM recording_session_segments x WHERE x.session_id = rs.id)
 				OR EXISTS (SELECT 1 FROM meeting_summary_batches x WHERE x.session_id = rs.id)
 				OR EXISTS (SELECT 1 FROM recording_session_imports x WHERE x.session_id = rs.id AND x.kind = ?))))`
+	args = append(append([]any{}, args...), scopeArgs...)
 	args = append(args, meeting, string(RecordingSessionImportTeamsTranscript))
 	rows, err := s.db.QueryContext(ctx, s.dialect.rebind(query), args...)
 	if err != nil {
@@ -451,10 +457,15 @@ func (s *sqlStore) removeAudioCreatedBefore(cutoff time.Time) int64 {
 	}
 	// Read before the transaction, for the reason given in
 	// sweepSessionRawMaterial.
+	scopeSQL, scopeArgs, scopeErr := s.installScopeSQL(ctx, "scope_id")
+	if scopeErr != nil {
+		slog.Warn("store: audio retention scope", "err", scopeErr)
+		return 0
+	}
 	rows, err := s.db.QueryContext(ctx, s.dialect.rebind(
 		`SELECT owner_kind, owner_id, path FROM audio_assets
-		 WHERE path <> '' AND created_at < ?
-		 ORDER BY created_at ASC, id ASC`), s.dialect.timeArg(cutoff))
+		 WHERE path <> '' AND created_at < ?`+scopeSQL+`
+		 ORDER BY created_at ASC, id ASC`), append([]any{s.dialect.timeArg(cutoff)}, scopeArgs...)...)
 	if err != nil {
 		slog.Warn("store: query audio retention rows", "err", err)
 		return 0
@@ -477,12 +488,25 @@ func (s *sqlStore) removeAudioCreatedBefore(cutoff time.Time) int64 {
 	if len(assets) == 0 {
 		return 0
 	}
+	// The rows go first, in one transaction with no file I/O (the delete
+	// triggers record each file); the files after the commit, through the
+	// remover that drops each record once its file is gone.
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		slog.Warn("store: begin audio retention tx", "err", err)
 		return 0
 	}
 	defer tx.Rollback() //nolint:errcheck // rollback after commit is harmless
+	for _, a := range assets {
+		if err := deleteAudioAsset(ctx, tx, s.dialect.name, a.kind, a.id, a.path); err != nil {
+			slog.Warn("store: delete retained audio asset", "kind", a.kind, "id", a.id, "err", err)
+			return 0
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		slog.Warn("store: commit audio retention", "err", err)
+		return 0
+	}
 	var removed int64
 	for _, a := range assets {
 		if err := s.removeManagedFile(a.path); err != nil {
@@ -490,12 +514,6 @@ func (s *sqlStore) removeAudioCreatedBefore(cutoff time.Time) int64 {
 			continue
 		}
 		removed++
-		if err := deleteAudioAsset(ctx, tx, s.dialect.name, a.kind, a.id, a.path); err != nil {
-			slog.Warn("store: delete retained audio asset", "kind", a.kind, "id", a.id, "err", err)
-		}
-	}
-	if err := tx.Commit(); err != nil {
-		slog.Warn("store: commit audio retention", "err", err)
 	}
 	return removed
 }
@@ -509,28 +527,38 @@ func (s *sqlStore) discardHistoryOlderThan(ctx context.Context, cutoff time.Time
 	var sweep RetentionSweep
 	at := s.dialect.timeArg(cutoff)
 	active := string(RecordingSessionStatusActive)
+	scopeSQL, scopeArgs, err := s.installScopeSQL(ctx, "scope_id")
+	if err != nil {
+		return sweep, err
+	}
+	rsScopeSQL, rsScopeArgs, err := s.installScopeSQL(ctx, "rs.scope_id")
+	if err != nil {
+		return sweep, err
+	}
 	var snapshotFiles []string
 	if everything {
 		snapshotFiles = s.snapshotFilesForSessionDelete(ctx,
-			`rs.status <> ? AND COALESCE(rs.ended_at, rs.updated_at) < ?`, active, at)
+			`rs.status <> ? AND COALESCE(rs.ended_at, rs.updated_at) < ?`+rsScopeSQL,
+			append([]any{active, at}, rsScopeArgs...)...)
 	}
 
 	// Read before the transaction, for the reason given in
 	// sweepSessionRawMaterial.
 	var scopes []int64
 	var audioPaths []string
-	var err error
 	if everything {
 		scopes, err = queryInt64s(ctx, s.db, s.dialect.rebind(
-			`SELECT scope_id FROM transcriptions WHERE created_at < ?
-			 UNION SELECT scope_id FROM quick_notes WHERE created_at < ?`), at, at)
+			`SELECT scope_id FROM transcriptions WHERE created_at < ?`+scopeSQL+`
+			 UNION SELECT scope_id FROM quick_notes WHERE created_at < ?`+scopeSQL),
+			append(append([]any{at}, scopeArgs...), append([]any{at}, scopeArgs...)...)...)
 		if err != nil {
 			return sweep, fmt.Errorf("history ttl scopes: %w", err)
 		}
 		audioPaths, err = queryStrings(ctx, s.db, s.dialect.rebind(
 			`SELECT path FROM audio_assets WHERE path <> '' AND (
-				(owner_kind = 'transcription' AND owner_id IN (SELECT id FROM transcriptions WHERE created_at < ?))
-				OR (owner_kind = 'quick_note' AND owner_id IN (SELECT id FROM quick_notes WHERE created_at < ?)))`), at, at)
+				(owner_kind = 'transcription' AND owner_id IN (SELECT id FROM transcriptions WHERE created_at < ?`+scopeSQL+`))
+				OR (owner_kind = 'quick_note' AND owner_id IN (SELECT id FROM quick_notes WHERE created_at < ?`+scopeSQL+`)))`),
+			append(append([]any{at}, scopeArgs...), append([]any{at}, scopeArgs...)...)...)
 		if err != nil {
 			return sweep, fmt.Errorf("history ttl audio: %w", err)
 		}
@@ -541,20 +569,21 @@ func (s *sqlStore) discardHistoryOlderThan(ctx context.Context, cutoff time.Time
 	}
 	defer tx.Rollback() //nolint:errcheck // rollback after commit is harmless
 
+	voiceArgs := append([]any{at}, scopeArgs...)
 	steps := []sweepStep{
-		{nil, `DELETE FROM voice_agent_session_turns WHERE session_id IN (SELECT id FROM voice_agent_sessions WHERE created_at < ?)`, []any{at}},
-		{nil, `DELETE FROM voice_agent_session_summary_items WHERE session_id IN (SELECT id FROM voice_agent_sessions WHERE created_at < ?)`, []any{at}},
-		{&sweep.VoiceAgentSessions, `DELETE FROM voice_agent_sessions WHERE created_at < ?`, []any{at}},
+		{nil, `DELETE FROM voice_agent_session_turns WHERE session_id IN (SELECT id FROM voice_agent_sessions WHERE created_at < ?` + scopeSQL + `)`, voiceArgs},
+		{nil, `DELETE FROM voice_agent_session_summary_items WHERE session_id IN (SELECT id FROM voice_agent_sessions WHERE created_at < ?` + scopeSQL + `)`, voiceArgs},
+		{&sweep.VoiceAgentSessions, `DELETE FROM voice_agent_sessions WHERE created_at < ?` + scopeSQL, voiceArgs},
 	}
 	if everything {
 		steps = append(steps,
-			sweepStep{nil, `DELETE FROM transcription_audio_assets WHERE transcription_id IN (SELECT id FROM transcriptions WHERE created_at < ?)`, []any{at}},
-			sweepStep{nil, `DELETE FROM quick_note_audio_assets WHERE quick_note_id IN (SELECT id FROM quick_notes WHERE created_at < ?)`, []any{at}},
-			sweepStep{nil, `DELETE FROM audio_assets WHERE owner_kind = 'transcription' AND owner_id IN (SELECT id FROM transcriptions WHERE created_at < ?)`, []any{at}},
-			sweepStep{nil, `DELETE FROM audio_assets WHERE owner_kind = 'quick_note' AND owner_id IN (SELECT id FROM quick_notes WHERE created_at < ?)`, []any{at}},
-			sweepStep{&sweep.Transcriptions, `DELETE FROM transcriptions WHERE created_at < ?`, []any{at}},
-			sweepStep{&sweep.QuickNotes, `DELETE FROM quick_notes WHERE created_at < ?`, []any{at}},
-			sweepStep{&sweep.Sessions, `DELETE FROM recording_sessions WHERE status <> ? AND COALESCE(ended_at, updated_at) < ?`, []any{active, at}},
+			sweepStep{nil, `DELETE FROM transcription_audio_assets WHERE transcription_id IN (SELECT id FROM transcriptions WHERE created_at < ?` + scopeSQL + `)`, voiceArgs},
+			sweepStep{nil, `DELETE FROM quick_note_audio_assets WHERE quick_note_id IN (SELECT id FROM quick_notes WHERE created_at < ?` + scopeSQL + `)`, voiceArgs},
+			sweepStep{nil, `DELETE FROM audio_assets WHERE owner_kind = 'transcription' AND owner_id IN (SELECT id FROM transcriptions WHERE created_at < ?` + scopeSQL + `)`, voiceArgs},
+			sweepStep{nil, `DELETE FROM audio_assets WHERE owner_kind = 'quick_note' AND owner_id IN (SELECT id FROM quick_notes WHERE created_at < ?` + scopeSQL + `)`, voiceArgs},
+			sweepStep{&sweep.Transcriptions, `DELETE FROM transcriptions WHERE created_at < ?` + scopeSQL, voiceArgs},
+			sweepStep{&sweep.QuickNotes, `DELETE FROM quick_notes WHERE created_at < ?` + scopeSQL, voiceArgs},
+			sweepStep{&sweep.Sessions, `DELETE FROM recording_sessions WHERE status <> ? AND COALESCE(ended_at, updated_at) < ?` + scopeSQL, append([]any{active, at}, scopeArgs...)},
 		)
 	}
 	if err := s.runSweepSteps(ctx, tx, steps); err != nil {

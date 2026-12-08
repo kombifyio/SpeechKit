@@ -27,26 +27,33 @@ var (
 	ErrNotRegularFile = errors.New("safepath: not a regular file")
 	ErrOutsideAllowed = errors.New("safepath: path is outside the allowed directories")
 	ErrNoAllowedRoots = errors.New("safepath: no allowed directories configured")
-	errEmptyPath      = errors.New("safepath: empty path")
+	// ErrInvalidName reports a Windows path component that does not name an
+	// ordinary file: a DOS device name, an alternate data stream, a trailing
+	// dot or space, or a character Win32 does not allow.
+	ErrInvalidName = errors.New("safepath: reserved or ambiguous path component")
+	errEmptyPath   = errors.New("safepath: empty path")
 )
 
 // IsNetworkPath reports whether path names something other than a plain
 // local file: a UNC path (\\server\share, //server/share), a Win32 device or
 // extended-length path (\\?\, \\.\, which can also reach UNC shares), or, on
-// Windows, a drive letter mapped to a network share. Both separator styles
-// are checked on every OS, so a Windows-style value is refused even when it
-// is validated elsewhere.
+// Windows, any other volume prefix that is not a drive letter (\??\) and a
+// drive letter mapped to a network share. Both separator styles are checked
+// on every OS, so a Windows-style value is refused even when it is validated
+// elsewhere.
 func IsNetworkPath(path string) bool {
 	p := strings.TrimSpace(path)
 	if len(p) >= 2 && isSeparator(p[0]) && isSeparator(p[1]) {
 		return true
 	}
-	return isRemoteVolume(p)
+	return isNonLocalVolume(p)
 }
 
 func isSeparator(c byte) bool { return c == '\\' || c == '/' }
 
-// LocalAbsolute requires an absolute path on a local volume.
+// LocalAbsolute requires an absolute path on a local volume. On Windows
+// that means a drive letter path made of ordinary names (see winpath.go);
+// every other volume form is refused rather than classified.
 func LocalAbsolute(path string) error {
 	p := strings.TrimSpace(path)
 	if p == "" {
@@ -58,7 +65,7 @@ func LocalAbsolute(path string) error {
 	if !filepath.IsAbs(p) {
 		return fmt.Errorf("%w: %q", ErrNotAbsolute, p)
 	}
-	return nil
+	return platformLocalAbsolute(p)
 }
 
 // LocalPath resolves a local absolute path, including any existing symlink
@@ -78,8 +85,10 @@ func LocalPath(path string) (string, error) {
 }
 
 // Executable checks a configured executable path: absolute, local, an
-// existing regular file (after following symlinks), and a base name equal to
-// one of names, compared case-insensitively ("piper", "piper.exe").
+// existing regular file (after following symlinks, and on Windows also
+// junctions and mount points), and a base name equal to one of names,
+// compared case-insensitively ("piper", "piper.exe"). On Windows the
+// resolved target must carry one of names too.
 func Executable(path string, names ...string) error {
 	p := strings.TrimSpace(path)
 	if err := LocalAbsolute(p); err != nil {
@@ -88,14 +97,17 @@ func Executable(path string, names ...string) error {
 	if !nameAllowed(filepath.Base(p), names) {
 		return fmt.Errorf("%w: %q (expected %s)", ErrUnexpectedName, filepath.Base(p), strings.Join(names, ", "))
 	}
-	resolved, err := filepath.EvalSymlinks(p)
+	resolved, err := resolvePath(p)
 	if err != nil {
 		return err
 	}
 	// The link target has to satisfy the same rules: a local piper.exe
 	// symlink must not point at \\host\share\payload.exe.
-	if IsNetworkPath(resolved) {
-		return fmt.Errorf("%w: %q", ErrNetworkPath, resolved)
+	if err := LocalAbsolute(resolved); err != nil {
+		return err
+	}
+	if resolvedNameChecked && !nameAllowed(filepath.Base(resolved), names) {
+		return fmt.Errorf("%w: %q resolves to %q (expected %s)", ErrUnexpectedName, filepath.Base(p), filepath.Base(resolved), strings.Join(names, ", "))
 	}
 	info, err := os.Stat(resolved)
 	if err != nil {
@@ -130,10 +142,11 @@ func nameAllowed(base string, names []string) bool {
 	return false
 }
 
-// Contained resolves path (made absolute, symlinks followed) and returns
-// the resolved form when it lies strictly inside one of roots. A path that
-// does not exist yet is resolved through its nearest existing ancestor.
-// A dangling symlink or an inaccessible prefix fails closed.
+// Contained resolves path (made absolute, symlinks followed, and on Windows
+// junctions and mount points too) and returns the resolved form when it lies
+// strictly inside one of roots. A path that does not exist yet is resolved
+// through its nearest existing ancestor. A dangling symlink or an
+// inaccessible prefix fails closed.
 func Contained(path string, roots ...string) (string, error) {
 	p := strings.TrimSpace(path)
 	if p == "" {
@@ -146,12 +159,15 @@ func Contained(path string, roots ...string) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	if err := LocalAbsolute(abs); err != nil {
+		return "", err
+	}
 	resolved, err := resolveExistingPrefix(abs)
 	if err != nil {
 		return "", err
 	}
-	if IsNetworkPath(resolved) {
-		return "", fmt.Errorf("%w: %q", ErrNetworkPath, resolved)
+	if err := LocalAbsolute(resolved); err != nil {
+		return "", err
 	}
 	haveRoot := false
 	for _, root := range roots {
@@ -178,10 +194,10 @@ func Contained(path string, roots ...string) (string, error) {
 	return "", fmt.Errorf("%w: %q", ErrOutsideAllowed, p)
 }
 
-// resolveExistingPrefix follows symlinks through the nearest existing
-// ancestor when the final path does not exist yet.
+// resolveExistingPrefix resolves path, or its parent when path itself does
+// not exist (yet or any more).
 func resolveExistingPrefix(path string) (string, error) {
-	resolved, err := filepath.EvalSymlinks(path)
+	resolved, err := resolvePath(path)
 	if err == nil {
 		return resolved, nil
 	}

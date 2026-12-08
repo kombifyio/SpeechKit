@@ -44,6 +44,10 @@ const (
 	// FileChange approval decision enums, codex-cli 0.147.0).
 	wireDecisionAccept  = "accept"
 	wireDecisionDecline = "decline"
+	// The v1 requests (execCommandApproval, applyPatchApproval) answer with
+	// the ReviewDecision vocabulary instead.
+	wireDecisionApprovedV1 = "approved"
+	wireDecisionDeniedV1   = "denied"
 
 	// approvalPolicyUntrusted is the AskForApproval wire value ("untrusted" |
 	// "on-failure" | "on-request" | "never") that asks before anything but
@@ -61,7 +65,7 @@ type appServerSession struct {
 
 	mu               sync.Mutex
 	pendingApprovals map[string]chan agentbridge.Decision
-	approvalSeq      int
+	items            map[string]trackedItem // command/file-change items by id, for approvals that carry only the item id
 	currentThreadID  string
 	currentTurnID    string
 }
@@ -98,6 +102,7 @@ func startAppServer(ctx context.Context, binary, clientVersion string, logger *s
 		logger:           logger,
 		emit:             emit,
 		pendingApprovals: map[string]chan agentbridge.Decision{},
+		items:            map[string]trackedItem{},
 	}
 	s.conn = newRPCConn(stdout, stdin, s.handleNotification, s.handleServerRequest)
 
@@ -297,6 +302,7 @@ func (s *appServerSession) handleNotification(method string, params json.RawMess
 			Item     map[string]any `json:"item"`
 		}
 		_ = json.Unmarshal(params, &p)
+		s.trackItem(p.Item)
 		t := agentbridge.EventItemStarted
 		if method == notifyItemCompleted {
 			t = agentbridge.EventItemCompleted
@@ -323,59 +329,77 @@ func (s *appServerSession) handleNotification(method string, params json.RawMess
 func (s *appServerSession) handleServerRequest(ctx context.Context, method string, params json.RawMessage) (any, *rpcError) {
 	switch method {
 	case reqCommandApproval, reqExecApprovalV1:
-		return s.blockOnApproval(ctx, "command", params)
+		return s.blockOnApproval(ctx, method, "command", params)
 	case reqFileChangeApproval, reqApplyPatchV1:
-		return s.blockOnApproval(ctx, "patch", params)
+		return s.blockOnApproval(ctx, method, "patch", params)
 	case reqPermissionsApproval:
-		return s.blockOnApproval(ctx, "permissions", params)
+		return s.blockOnApproval(ctx, method, "permissions", params)
 	default:
 		s.logger.Debug("agentbridge: unsupported app-server request", "method", method)
 		return nil, &rpcError{Code: rpcCodeMethodNotFound, Message: fmt.Sprintf("method %q not supported by this client", method)}
 	}
 }
 
-func (s *appServerSession) blockOnApproval(ctx context.Context, kind string, params json.RawMessage) (any, *rpcError) {
-	var p struct {
-		ThreadID string `json:"threadId"`
-		TurnID   string `json:"turnId"`
-		ItemID   string `json:"itemId"`
-		Command  string `json:"command"`
-		Cwd      string `json:"cwd"`
-		Reason   string `json:"reason"`
+func (s *appServerSession) blockOnApproval(ctx context.Context, method, kind string, params json.RawMessage) (any, *rpcError) {
+	deny := map[string]any{"decision": wireDecision(method, agentbridge.DecisionDeny)}
+	var ref struct {
+		ItemID string `json:"itemId"`
 	}
-	_ = json.Unmarshal(params, &p)
+	_ = json.Unmarshal(params, &ref) // a malformed request fails in decodeApproval below
+	s.mu.Lock()
+	tracked := s.items[ref.ItemID]
+	s.mu.Unlock()
+	req, p, err := decodeApproval(kind, params, tracked)
+	if err != nil {
+		// Fail closed: a card showing only the agent's stated reason would
+		// ask the user to approve something they cannot see.
+		s.logger.Warn("agentbridge: approval request denied, nothing to show the user", "method", method, "kind", kind, "error", err)
+		return deny, nil
+	}
+	id, err := newApprovalID()
+	if err != nil {
+		s.logger.Warn("agentbridge: approval request denied, no approval id", "error", err)
+		return deny, nil
+	}
+	req.ID = id
 
 	ch := make(chan agentbridge.Decision, 1)
 	s.mu.Lock()
-	s.approvalSeq++
-	id := fmt.Sprintf("approval-%d", s.approvalSeq)
 	s.pendingApprovals[id] = ch
 	s.mu.Unlock()
 
-	summary := p.Reason
-	if summary == "" {
-		summary = p.Command
-	}
 	s.emit(agentbridge.Event{
 		Type:     agentbridge.EventApprovalRequested,
 		ThreadID: p.ThreadID,
 		TurnID:   p.TurnID,
-		Approval: &agentbridge.ApprovalRequest{ID: id, Kind: kind, Command: p.Command, Summary: summary, Cwd: p.Cwd},
+		Approval: req,
 	})
 	s.logger.Info("agentbridge: approval requested", "id", id, "kind", kind)
 
 	select {
 	case d := <-ch:
-		decision := wireDecisionDecline
-		if d == agentbridge.DecisionApprove {
-			decision = wireDecisionAccept
-		}
+		decision := wireDecision(method, d)
 		s.logger.Info("agentbridge: approval answered", "id", id, "decision", decision)
 		return map[string]any{"decision": decision}, nil
 	case <-ctx.Done():
 		s.mu.Lock()
 		delete(s.pendingApprovals, id)
 		s.mu.Unlock()
-		return map[string]any{"decision": wireDecisionDecline}, nil
+		return deny, nil
 	}
+}
+
+// trackItem remembers command and file-change items so an approval request
+// that names only the item id can still show what it approves.
+func (s *appServerSession) trackItem(item map[string]any) {
+	id, tracked, ok := trackFromItem(item)
+	if !ok {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.items) >= maxTrackedItems {
+		s.items = map[string]trackedItem{}
+	}
+	s.items[id] = tracked
 }

@@ -21,7 +21,7 @@ import (
 // serverOIDCVerifier builds the OIDC JWT verifier when auth_mode is "oidc"
 // or "bearer_or_oidc". Returns (nil, nil) for every other mode so the auth
 // chain is unchanged.
-func serverOIDCVerifier(cfg *config.Config) (func(*http.Request) (middleware.Identity, bool), error) {
+func serverOIDCVerifier(cfg *config.Config) (func(*http.Request) (middleware.Identity, error), error) {
 	authMode := strings.TrimSpace(cfg.Server.AuthMode)
 	if !strings.EqualFold(authMode, string(middleware.AuthModeOIDC)) &&
 		!strings.EqualFold(authMode, string(middleware.AuthModeBearerOrOIDC)) {
@@ -40,7 +40,7 @@ func serverOIDCVerifier(cfg *config.Config) (func(*http.Request) (middleware.Ide
 	if err != nil {
 		return nil, err
 	}
-	return validator.Verify, nil
+	return validator.VerifyWithError, nil
 }
 
 // serverSecurityHeaders builds the security-header middleware from config.
@@ -302,7 +302,7 @@ func serverMiddlewareChain(ctx context.Context, cfg *config.Config, app *App) (f
 			RequireAuthenticatedMode: !security.IsLoopbackListenAddr(cfg.Server.ListenAddr),
 			TrustedProxyCIDRs:        cfg.Server.TrustedProxyCIDRs,
 			PublicURLProvider:        func() string { return serverPublicURL(app) },
-			OIDCVerifier:             oidcVerifier,
+			OIDCVerifierWithError:    oidcVerifier,
 			DeviceTokenVerifier:      deviceTokenVerifier,
 		}),
 		middleware.RateLimit(middleware.RateLimitOptions{ //nolint:contextcheck // RateLimit receives the server lifetime context via options.Context; contextcheck does not model contained context fields.

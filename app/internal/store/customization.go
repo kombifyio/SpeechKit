@@ -14,7 +14,7 @@ func (s *sqlStore) ReplaceWords(ctx context.Context, language string, words []sp
 }
 
 func (s *sqlStore) ReplaceWordsWithOptions(ctx context.Context, opts CustomizationReplaceOpts, words []speechcustomize.Word) error {
-	scopeID, err := s.scopeID(ctx)
+	scopes, err := s.scopes(ctx)
 	if err != nil {
 		return fmt.Errorf("%s: resolve scope: %w", s.dialect.name, err)
 	}
@@ -26,14 +26,14 @@ func (s *sqlStore) ReplaceWordsWithOptions(ctx context.Context, opts Customizati
 	}
 	defer tx.Rollback() //nolint:errcheck // rollback after commit is harmless
 
-	if err := s.replaceWordsTx(ctx, tx, scopeID, language, source, words); err != nil {
+	if err := s.replaceWordsTx(ctx, tx, scopes, language, source, words); err != nil {
 		return err
 	}
 	return tx.Commit()
 }
 
 func (s *sqlStore) ReplaceVocabularyWithOptions(ctx context.Context, opts CustomizationReplaceOpts, words []speechcustomize.Word, extras []speechcustomize.Replacement) error {
-	scopeID, err := s.scopeID(ctx)
+	scopes, err := s.scopes(ctx)
 	if err != nil {
 		return fmt.Errorf("%s: resolve scope: %w", s.dialect.name, err)
 	}
@@ -45,19 +45,20 @@ func (s *sqlStore) ReplaceVocabularyWithOptions(ctx context.Context, opts Custom
 		return fmt.Errorf("%s: begin tx: %w", s.dialect.name, err)
 	}
 	defer tx.Rollback() //nolint:errcheck // rollback after commit is harmless
-	if err := s.replaceWordsTx(ctx, tx, scopeID, language, source, merged); err != nil {
+	if err := s.replaceWordsTx(ctx, tx, scopes, language, source, merged); err != nil {
 		return err
 	}
-	if err := s.replaceReplacementsTx(ctx, tx, scopeID, language, source, replacements); err != nil {
+	if err := s.replaceReplacementsTx(ctx, tx, scopes, language, source, replacements); err != nil {
 		return err
 	}
 	return tx.Commit()
 }
 
-func (s *sqlStore) replaceWordsTx(ctx context.Context, tx *sql.Tx, scopeID int64, language, source string, words []speechcustomize.Word) error {
+func (s *sqlStore) replaceWordsTx(ctx context.Context, tx *sql.Tx, scopes scopeSet, language, source string, words []speechcustomize.Word) error {
+	inWords, wordArgs := scopes.where("scope_id")
 	if _, err := tx.ExecContext(ctx,
-		s.dialect.rebind(`DELETE FROM customization_words WHERE scope_id = ? AND language = ? AND source = ?`),
-		scopeID, language, source,
+		s.dialect.rebind(`DELETE FROM customization_words WHERE `+inWords+` AND language = ? AND source = ?`),
+		append(append([]any{}, wordArgs...), language, source)...,
 	); err != nil {
 		return fmt.Errorf("clear customization words: %w", err)
 	}
@@ -93,7 +94,7 @@ func (s *sqlStore) replaceWordsTx(ctx context.Context, tx *sql.Tx, scopeID int64
 		if err != nil {
 			return err
 		}
-		if _, err := stmt.ExecContext(ctx, scopeID, word.ID, word.Term, soundsLike, word.Language, word.Weight, tags, word.Source, word.Enabled); err != nil {
+		if _, err := stmt.ExecContext(ctx, scopes.own, word.ID, word.Term, soundsLike, word.Language, word.Weight, tags, word.Source, word.Enabled); err != nil {
 			return fmt.Errorf("insert customization word: %w", err)
 		}
 	}
@@ -101,16 +102,17 @@ func (s *sqlStore) replaceWordsTx(ctx context.Context, tx *sql.Tx, scopeID int64
 }
 
 func (s *sqlStore) ListWords(ctx context.Context, opts CustomizationListOpts) ([]speechcustomize.Word, error) {
-	scopeID, err := s.scopeID(ctx)
+	scopes, err := s.scopes(ctx)
 	if err != nil {
 		return nil, err
 	}
+	inScope, scopeArgs := scopes.where("scope_id")
 	language := normalizeDictionaryLanguage(opts.Language)
 	query := fmt.Sprintf(`SELECT id, term, %s, language, weight, %s, source, enabled, usage_count, created_at, updated_at
 		FROM customization_words
-		WHERE scope_id = ? AND (? = '' OR language = ? OR language = '')`,
+		WHERE `+inScope+` AND (? = '' OR language = ? OR language = '')`,
 		s.dialect.jsonbText("sounds_like_json"), s.dialect.jsonbText("tags_json"))
-	args := []any{scopeID, language, language}
+	args := append(append([]any{}, scopeArgs...), language, language)
 	if !opts.IncludeDisabled {
 		query += fmt.Sprintf(" AND enabled = %s", s.dialect.boolLit(true))
 	}
@@ -145,7 +147,7 @@ func (s *sqlStore) ListWords(ctx context.Context, opts CustomizationListOpts) ([
 }
 
 func (s *sqlStore) RecordWordUsage(ctx context.Context, term, language string) error {
-	scopeID, err := s.scopeID(ctx)
+	scopes, err := s.scopes(ctx)
 	if err != nil {
 		return fmt.Errorf("%s: resolve scope: %w", s.dialect.name, err)
 	}
@@ -154,18 +156,19 @@ func (s *sqlStore) RecordWordUsage(ctx context.Context, term, language string) e
 	if term == "" {
 		return nil
 	}
+	inScope, scopeArgs := scopes.where("scope_id")
 	_, err = s.db.ExecContext(ctx, s.dialect.rebind(fmt.Sprintf(
 		`UPDATE customization_words
 		 SET usage_count = usage_count + 1, updated_at = %s
-		 WHERE scope_id = ? AND enabled = %s AND lower(term) = lower(?) AND (? = '' OR language = ? OR language = '')`,
+		 WHERE `+inScope+` AND enabled = %s AND lower(term) = lower(?) AND (? = '' OR language = ? OR language = '')`,
 		s.dialect.now(), s.dialect.boolLit(true))),
-		scopeID, term, language, language,
+		append(append([]any{}, scopeArgs...), term, language, language)...,
 	)
 	return err
 }
 
 func (s *sqlStore) replaceNamedCustomization(ctx context.Context, table string, opts CustomizationReplaceOpts, insert func(context.Context, *sql.Tx, int64, string, string) error) error {
-	scopeID, err := s.scopeID(ctx)
+	scopes, err := s.scopes(ctx)
 	if err != nil {
 		return err
 	}
@@ -176,28 +179,30 @@ func (s *sqlStore) replaceNamedCustomization(ctx context.Context, table string, 
 		return err
 	}
 	defer tx.Rollback() //nolint:errcheck // rollback after commit is harmless
+	inScope, scopeArgs := scopes.where("scope_id")
 	if _, err := tx.ExecContext(ctx,
-		s.dialect.rebind(fmt.Sprintf("DELETE FROM %s WHERE scope_id = ? AND language = ? AND source = ?", table)),
-		scopeID, language, source,
+		s.dialect.rebind(fmt.Sprintf("DELETE FROM %s WHERE "+inScope+" AND language = ? AND source = ?", table)),
+		append(append([]any{}, scopeArgs...), language, source)...,
 	); err != nil {
 		return err
 	}
-	if err := insert(ctx, tx, scopeID, language, source); err != nil {
+	if err := insert(ctx, tx, scopes.own, language, source); err != nil {
 		return err
 	}
 	return tx.Commit()
 }
 
 func (s *sqlStore) listNamedCustomizationRows(ctx context.Context, table, idsColumn string, opts CustomizationListOpts) (*sql.Rows, error) {
-	scopeID, err := s.scopeID(ctx)
+	scopes, err := s.scopes(ctx)
 	if err != nil {
 		return nil, err
 	}
 	language := normalizeDictionaryLanguage(opts.Language)
+	inScope, scopeArgs := scopes.where("scope_id")
 	query := fmt.Sprintf(`SELECT id, name, description, language, %s, %s, source, enabled, created_at, updated_at
-		FROM %s WHERE scope_id = ? AND (? = '' OR language = ? OR language = '')`,
+		FROM %s WHERE `+inScope+` AND (? = '' OR language = ? OR language = '')`,
 		s.dialect.jsonbText(idsColumn), s.dialect.jsonbText("tags_json"), table)
-	args := []any{scopeID, language, language}
+	args := append(append([]any{}, scopeArgs...), language, language)
 	if !opts.IncludeDisabled {
 		query += fmt.Sprintf(" AND enabled = %s", s.dialect.boolLit(true))
 	}

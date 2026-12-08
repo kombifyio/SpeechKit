@@ -68,6 +68,9 @@ func retiredModelRows() []ModelRetirement {
 		// OpenAI speech: gpt-4o-mini-tts replaces the first-generation TTS.
 		{Provider: "openai", ModelID: "tts-1", Replacement: modelOpenAIGPT4OMiniTTS, Reason: retiredReasonSuperseded, SourceURL: "https://developers.openai.com/api/docs/models/gpt-4o-mini-tts"},
 		{Provider: "openai", ModelID: "tts-1-hd", Replacement: modelOpenAIGPT4OMiniTTS, Reason: retiredReasonSuperseded, SourceURL: "https://developers.openai.com/api/docs/models/gpt-4o-mini-tts"},
+		// OpenAI GPT-Live: gpt-live-1 is deprecated (2026-12-01, shutdown
+		// 2027-06-01) in favour of gpt-live-1.1 on the same /v1/live/sessions protocol.
+		{Provider: "gpt-live", ModelID: modelOpenAIGPTLive1, Replacement: modelOpenAIGPTLive11, RetiredAt: "2026-12-07", VendorSunsetAt: "2027-06-01", Reason: retiredReasonDeprecated, SourceURL: "https://developers.openai.com/api/docs/deprecations"},
 
 		// Microsoft Foundry Voice Live no longer lists gpt-realtime-2 as a
 		// native brain; the older mini and gpt-5.4 brains have successors.

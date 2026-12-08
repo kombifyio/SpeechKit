@@ -3,8 +3,10 @@ package copilot
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 
@@ -13,6 +15,7 @@ import (
 
 	"github.com/kombifyio/SpeechKit/app/internal/ai/copilotruntime"
 	"github.com/kombifyio/SpeechKit/app/internal/ai/generation"
+	"github.com/kombifyio/SpeechKit/app/internal/safepath"
 	"github.com/kombifyio/SpeechKit/pkg/speechkit/netsec"
 )
 
@@ -252,12 +255,16 @@ func (g *Generator) client(ctx context.Context) (*sdk.Client, func(), error) {
 		// not ship; say what is missing instead.
 		return nil, func() {}, &generation.Error{Kind: generation.ErrorConfiguration, Operation: "start", Provider: Provider, Err: ErrRuntimeMissing}
 	}
+	cliPath, err := trustedCLIPath(g.options.CLIPath)
+	if err != nil {
+		return nil, func() {}, &generation.Error{Kind: generation.ErrorConfiguration, Provider: Provider, Err: err}
+	}
 	workingDirectory := g.workingDirectory()
 	if err := os.MkdirAll(workingDirectory, 0o700); err != nil {
 		return nil, func() {}, &generation.Error{Kind: generation.ErrorConfiguration, Provider: Provider, Err: err}
 	}
 	client := sdk.NewClient(&sdk.ClientOptions{
-		Connection:           sdk.StdioConnection{Path: strings.TrimSpace(g.options.CLIPath)},
+		Connection:           sdk.StdioConnection{Path: cliPath, Env: runtimeEnv()},
 		WorkingDirectory:     workingDirectory,
 		BaseDirectory:        strings.TrimSpace(g.options.BaseDirectory),
 		LogLevel:             "none",
@@ -269,6 +276,41 @@ func (g *Generator) client(ctx context.Context) (*sdk.Client, func(), error) {
 		return nil, func() {}, classify("start", "", err)
 	}
 	return client, func() { _ = client.Stop() }, nil
+}
+
+// trustedCLIPath checks copilot.cli_path (or the runtime ResolveCLIPath
+// found) before it is run: absolute, local, a regular file named copilot or
+// copilot.exe - a .js entry point would be run through whatever "node" PATH
+// names - and, on macOS, root-owned all the way up, because the runtime would
+// inherit SpeechKit's TCC grants.
+func trustedCLIPath(configured string) (string, error) {
+	path := strings.TrimSpace(configured)
+	if err := safepath.Executable(path, "copilot", "copilot.exe"); err != nil {
+		return "", fmt.Errorf("copilot.cli_path: %w", err)
+	}
+	if runtime.GOOS != "darwin" {
+		return path, nil
+	}
+	resolved, err := safepath.RootOwnedExecutable(path)
+	if err != nil {
+		return "", fmt.Errorf("copilot.cli_path: on macOS the Copilot runtime runs only from a root-owned location: %w", err)
+	}
+	return resolved, nil
+}
+
+// runtimeEnv is the runtime's environment without COPILOT_CLI_PATH, which
+// the SDK would otherwise honour as the executable to start when no
+// cli_path is set: any process of the user can set it for the session.
+func runtimeEnv() []string {
+	environ := os.Environ()
+	out := make([]string, 0, len(environ))
+	for _, entry := range environ {
+		name, _, _ := strings.Cut(entry, "=")
+		if !strings.EqualFold(name, "COPILOT_CLI_PATH") {
+			out = append(out, entry)
+		}
+	}
+	return out
 }
 
 func (g *Generator) workingDirectory() string {

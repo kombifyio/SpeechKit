@@ -50,20 +50,35 @@ func (s *sqlStore) CreateNotebook(ctx context.Context, notebook Notebook) (Noteb
 
 // GetNotebook implements NotebookStore.
 func (s *sqlStore) GetNotebook(ctx context.Context, id int64) (*Notebook, error) {
-	scopeID, err := s.scopeID(ctx)
+	scopes, err := s.scopes(ctx)
 	if err != nil {
 		return nil, err
 	}
-	return scanNotebook(s.db.QueryRowContext(ctx, s.dialect.rebind(notebookSelectSQL+` WHERE id = ? AND scope_id = ?`), id, scopeID))
+	inScope, scopeArgs := scopes.where("scope_id")
+	return scanNotebook(s.db.QueryRowContext(ctx, s.dialect.rebind(notebookSelectSQL+` WHERE id = ? AND `+inScope), scopedArgs(scopeArgs, id)...))
 }
 
 // ListNotebooks implements NotebookStore. The newest notebook comes first.
 func (s *sqlStore) ListNotebooks(ctx context.Context) ([]Notebook, error) {
-	scopeID, err := s.scopeID(ctx)
+	scopes, err := s.scopes(ctx)
 	if err != nil {
 		return nil, err
 	}
-	return s.listNotebooksByScopeID(ctx, scopeID)
+	inScope, scopeArgs := scopes.where("scope_id")
+	rows, err := s.db.QueryContext(ctx, s.dialect.rebind(notebookSelectSQL+` WHERE `+inScope+` ORDER BY created_at DESC, id DESC`), scopeArgs...)
+	if err != nil {
+		return nil, fmt.Errorf("list notebooks: %w", err)
+	}
+	defer rows.Close() //nolint:errcheck // rows.Err reports iteration failures
+	out := make([]Notebook, 0)
+	for rows.Next() {
+		notebook, err := scanNotebook(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *notebook)
+	}
+	return out, rows.Err()
 }
 
 func (s *sqlStore) listNotebooksByScopeID(ctx context.Context, scopeID int64) ([]Notebook, error) {
@@ -85,7 +100,7 @@ func (s *sqlStore) listNotebooksByScopeID(ctx context.Context, scopeID int64) ([
 
 // UpdateNotebook implements NotebookStore.
 func (s *sqlStore) UpdateNotebook(ctx context.Context, notebook Notebook) (Notebook, error) {
-	scopeID, err := s.scopeID(ctx)
+	scopes, err := s.scopes(ctx)
 	if err != nil {
 		return Notebook{}, err
 	}
@@ -94,12 +109,13 @@ func (s *sqlStore) UpdateNotebook(ctx context.Context, notebook Notebook) (Noteb
 	if err != nil {
 		return Notebook{}, err
 	}
+	inScope, scopeArgs := scopes.where("scope_id")
 	result, err := s.db.ExecContext(ctx, s.dialect.rebind(fmt.Sprintf(
 		`UPDATE notebooks
 		 SET display_name = ?, destination_kind = ?, notebook_id = ?, section_id = ?, site_id = ?, display_path = ?, updated_at = %s
-		 WHERE id = ? AND scope_id = ?`, s.dialect.now())),
-		notebook.DisplayName, string(notebook.Destination.Kind), notebook.Destination.NotebookID,
-		notebook.Destination.SectionID, notebook.Destination.SiteID, notebook.Destination.DisplayPath, id, scopeID,
+		 WHERE id = ? AND `, s.dialect.now())+inScope),
+		scopedArgs(scopeArgs, notebook.DisplayName, string(notebook.Destination.Kind), notebook.Destination.NotebookID,
+			notebook.Destination.SectionID, notebook.Destination.SiteID, notebook.Destination.DisplayPath, id)...,
 	)
 	if err != nil {
 		return Notebook{}, fmt.Errorf("update notebook: %w", err)
@@ -116,16 +132,17 @@ func (s *sqlStore) UpdateNotebook(ctx context.Context, notebook Notebook) (Noteb
 
 // MarkNotebookSynced implements NotebookStore.
 func (s *sqlStore) MarkNotebookSynced(ctx context.Context, id int64, at time.Time) error {
-	scopeID, err := s.scopeID(ctx)
+	scopes, err := s.scopes(ctx)
 	if err != nil {
 		return err
 	}
 	if at.IsZero() {
 		at = time.Now()
 	}
+	inScope, scopeArgs := scopes.where("scope_id")
 	result, err := s.db.ExecContext(ctx, s.dialect.rebind(fmt.Sprintf(
-		`UPDATE notebooks SET last_synced_at = ?, updated_at = %s WHERE id = ? AND scope_id = ?`, s.dialect.now())),
-		s.dialect.timeArg(at), id, scopeID)
+		`UPDATE notebooks SET last_synced_at = ?, updated_at = %s WHERE id = ? AND `, s.dialect.now())+inScope),
+		scopedArgs(scopeArgs, s.dialect.timeArg(at), id)...)
 	if err != nil {
 		return fmt.Errorf("mark notebook synced: %w", err)
 	}
@@ -140,11 +157,11 @@ func (s *sqlStore) MarkNotebookSynced(ctx context.Context, id int64, at time.Tim
 // sessions keep existing without a dangling link even where a connection does
 // not enforce foreign keys.
 func (s *sqlStore) DeleteNotebook(ctx context.Context, id int64) error {
-	scopeID, err := s.scopeID(ctx)
+	scopes, err := s.scopes(ctx)
 	if err != nil {
 		return err
 	}
-	if err := s.ensureNotebookInScope(ctx, id, scopeID); err != nil {
+	if err := s.ensureNotebookInScope(ctx, id, scopes.own); err != nil {
 		return err
 	}
 	tx, err := s.db.BeginTx(ctx, nil)
@@ -156,7 +173,8 @@ func (s *sqlStore) DeleteNotebook(ctx context.Context, id int64) error {
 		`UPDATE recording_sessions SET notebook_id = NULL, updated_at = %s WHERE notebook_id = ?`, s.dialect.now())), id); err != nil {
 		return fmt.Errorf("unlink notebook sessions: %w", err)
 	}
-	if _, err := tx.ExecContext(ctx, s.dialect.rebind(`DELETE FROM notebooks WHERE id = ? AND scope_id = ?`), id, scopeID); err != nil {
+	inScope, scopeArgs := scopes.where("scope_id")
+	if _, err := tx.ExecContext(ctx, s.dialect.rebind(`DELETE FROM notebooks WHERE id = ? AND `+inScope), scopedArgs(scopeArgs, id)...); err != nil {
 		return fmt.Errorf("delete notebook: %w", err)
 	}
 	if err := tx.Commit(); err != nil {
@@ -167,7 +185,7 @@ func (s *sqlStore) DeleteNotebook(ctx context.Context, id int64) error {
 
 // SetRecordingSessionNotebook implements NotebookStore.
 func (s *sqlStore) SetRecordingSessionNotebook(ctx context.Context, sessionID, notebookID int64) error {
-	scopeID, err := s.scopeID(ctx)
+	scopes, err := s.scopes(ctx)
 	if err != nil {
 		return err
 	}
@@ -175,13 +193,14 @@ func (s *sqlStore) SetRecordingSessionNotebook(ctx context.Context, sessionID, n
 		return fmt.Errorf("%w: negative notebook id", ErrNotebookInvalid)
 	}
 	if notebookID > 0 {
-		if err := s.ensureNotebookInScope(ctx, notebookID, scopeID); err != nil {
+		if err := s.ensureNotebookInScope(ctx, notebookID, scopes.own); err != nil {
 			return err
 		}
 	}
+	inScope, scopeArgs := scopes.where("scope_id")
 	result, err := s.db.ExecContext(ctx, s.dialect.rebind(fmt.Sprintf(
-		`UPDATE recording_sessions SET notebook_id = ?, updated_at = %s WHERE id = ? AND scope_id = ?`, s.dialect.now())),
-		nullableInt64(notebookID), sessionID, scopeID)
+		`UPDATE recording_sessions SET notebook_id = ?, updated_at = %s WHERE id = ? AND `, s.dialect.now())+inScope),
+		scopedArgs(scopeArgs, nullableInt64(notebookID), sessionID)...)
 	if err != nil {
 		return fmt.Errorf("link recording session notebook: %w", err)
 	}
@@ -191,9 +210,15 @@ func (s *sqlStore) SetRecordingSessionNotebook(ctx context.Context, sessionID, n
 	return nil
 }
 
-func (s *sqlStore) ensureNotebookInScope(ctx context.Context, id, scopeID int64) error {
+func (s *sqlStore) ensureNotebookInScope(ctx context.Context, id, _ int64) error {
+	scopes, err := s.scopes(ctx)
+	if err != nil {
+		return err
+	}
+	inScope, scopeArgs := scopes.where("scope_id")
 	var found int64
-	return s.db.QueryRowContext(ctx, s.dialect.rebind(`SELECT id FROM notebooks WHERE id = ? AND scope_id = ?`), id, scopeID).Scan(&found)
+	err = s.db.QueryRowContext(ctx, s.dialect.rebind(`SELECT id FROM notebooks WHERE id = ? AND `+inScope), scopedArgs(scopeArgs, id)...).Scan(&found)
+	return err
 }
 
 // normalizeNotebook trims the fields and rejects a notebook without a name or

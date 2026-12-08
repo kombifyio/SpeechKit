@@ -138,14 +138,43 @@ type Item struct {
 }
 
 // ApprovalRequest asks the host to approve a side effect. The host renders
-// Command/Summary verbatim from agent-delivered data — never from model
-// paraphrase — and answers via Agent.RespondApproval.
+// Command, Files and GrantRoot verbatim from agent-delivered data — never
+// from model paraphrase — and answers via Agent.RespondApproval. A request
+// whose side effect cannot be shown (a command approval without a command,
+// a patch approval without its files) is denied by the implementation and
+// never reaches the host.
 type ApprovalRequest struct {
-	ID      string
-	Kind    string // "command" | "patch"
-	Command string // exact command line for the command kind
+	// ID is unguessable and unique across calls and sessions.
+	ID   string
+	Kind string // "command" | "patch" | "permissions"
+	// Command is the exact command line for the command kind (an argv is
+	// joined with POSIX shell quoting); for the permissions kind, the
+	// requested permissions as JSON.
+	Command string
+	// Summary is the agent's stated reason. It is written by the agent's
+	// model, so it is context, never the thing being approved.
 	Summary string
 	Cwd     string
+	// Files lists what a patch approval would change.
+	Files []FileChange
+	// GrantRoot is a directory a patch approval asks write access to for the
+	// rest of the session; empty when none is requested.
+	GrantRoot string
+	// Project and Sandbox name the allowlisted project and effective
+	// sandbox of the turn that raised the request; filled in by the host
+	// coordinator, empty when unknown.
+	Project string
+	Sandbox SandboxMode
+}
+
+// FileChange is one file of a patch approval.
+type FileChange struct {
+	Path string
+	Kind string // "add" | "delete" | "update" (as delivered by the agent)
+	// Diff is the unified diff for an update or the content for an add or
+	// delete, as delivered by the agent (possibly cut at a size limit, which
+	// the text then says).
+	Diff string
 }
 
 // Event is the normalized stream a host consumes.

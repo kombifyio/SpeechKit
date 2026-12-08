@@ -1,24 +1,27 @@
 {
   "schemaVersion": "speechkit.data-profile-projection/v1",
-  "sourceVersion": "v0.8.6-0.20261024123507-22de9f4b9424",
-  "sourceCommit": "22de9f4b94243c4dc7e34cf87d8f38a5ca98f5c0",
-  "sourceSum": "h1:Tz7YBiJb48/4gLdHOjP/Ry+SyHJzSezrpJgq2WhKoI4=",
+  "sourceVersion": "v0.12.0",
+  "sourceCommit": "c93b4524b2a1137fbba7a98cb13468c7d07701f0",
+  "sourceSum": "h1:fVEQNpfAZUBRpcUAVQ6e/tsr+52gg8Rb9I4xTafTQ/4=",
   "sourceFiles": {
     "edition/edition.go": "5b2c15e02809f1825576e25f470ac231e35d7a4fbc7de9734c37bffff6a61c1e",
-    "denial/envelope.go": "bde2db1d14719dc67252b3c054e7b574abdaea554b81347d649a1ce9e994af9f",
-    "dataprofile/dataprofile.go": "8ef15eb1c6830fa5a27a254439f12aa028203f414882a25447e15fc3910b8632",
+    "denial/envelope.go": "e71a87b611a991bfde9e99e6ab7e098eb96902df4618930a0aea30bd376a475d",
+    "denial/model.go": "e1bef1e4f1b292caf2b1ba94d3cdaee176181ac59713c70f014ec5151e5c34bf",
+    "dataprofile/dataprofile.go": "8a74bc763425441e6052f9c6ae8f7aee15208f629b62eadff4c07c3644db952c",
     "dataprofile/egress.go": "bd88545fd8a3b4ea5e537f07adcc35e07bf8e6c0d5fc0a25748c95d80d5a475e"
   },
   "projectedFiles": {
-    "internal/editionv1/edition.go": "f746e0b9de5c6ba542c90512c70a2ec26c7f13bd16c394be6ab1be2e5ceb9762",
-    "internal/denialv1/envelope.go": "4f0aba66ca8981e9019f0335b3988969cd0041123465d5222decdea61bc68485",
-    "internal/dataprofilev1/dataprofile.go": "1529b61bd4195250c2ad71d2a20f9598a75f7d0b864d6072651f4453cdcfd999",
-    "internal/dataprofilev1/egress.go": "48740ba9b3e3a2882a1a96f4b6b09be08086c436bcf0e64202b59f1f5d2fce40",
+    "internal/editionv1/edition.go": "7f77bb27b689fb8224dd516cb0ef95873c1ca64e9ca7ec70b2ca7786b05642ed",
+    "internal/denialv1/envelope.go": "7e778a7969a3ecc000712f956051b1351a49693960ab4d6c5395bd15e0ae070e",
+    "internal/denialv1/model.go": "d5e2d73df8cd25079c7653cf27b363931ad10066c214166f6fb3763bf8c0ff4e",
+    "internal/dataprofilev1/dataprofile.go": "5095304531d1c95f18ae42bed396a858794c408c26846f64ad151a61ab9b05b4",
+    "internal/dataprofilev1/egress.go": "01beb2d0e7d94cfca32e6d6df079f10e21e9f385488c4022a8bea43d77e6b213",
     "internal/dataprofilev1/LICENSE": "074e6e32c86a4c0ef8b3ed25b721ca23aca83df277cd88106ef7177c354615ff"
   },
   "transformations": [
     "comment-only lines removed",
     "standalone SA1019 directives added for legacy transport hook resets",
+    "transport-only parseEnvelope omitted when transport.go is excluded",
     "canonical import paths rewritten",
     "generated provenance header",
     "LF line endings",

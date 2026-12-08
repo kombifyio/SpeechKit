@@ -92,10 +92,12 @@ func requireUsableKeychain(t *testing.T, what string, fn func() ([]byte, error))
 }
 
 // keychainService and keychainMasterKeyLabel are the test binary's own item
-// names (productid.ForTests), never the product's.
+// names (productid.ForTests), never the product's. The label must be exactly
+// what keychainNames() computes for that identity, or the store refuses its
+// own item as planted.
 var keychainService = productid.ForTests.BundleID
 
-const keychainMasterKeyLabel = "SpeechKit test secrets master key"
+var keychainMasterKeyLabel = productid.ForTests.DisplayName() + " secrets master key"
 
 // testKeychainAccount keeps the test off the account the product uses, so a
 // developer running the suite never overwrites or deletes the master key that
@@ -212,5 +214,33 @@ func TestReferenceKeepsTheKeychainItemName(t *testing.T) {
 	}
 	if service != "com.kombify.speechkit" || label != "kombify SpeechKit secrets master key" {
 		t.Fatalf("keychain item = %q / %q", service, label)
+	}
+}
+
+func TestKeychainStoreRefusesAPlantedMasterKey(t *testing.T) {
+	// Another process of the user adds a well-formed master key before
+	// SpeechKit creates one: SpeechKit must neither use it (its planter knows
+	// it) nor overwrite it.
+	account := testKeychainAccount(t)
+	planted := bytes.Repeat([]byte{0x42}, secretMasterKeyLen)
+	requireUsableKeychain(t, "plant a keychain item", func() ([]byte, error) {
+		item := keychain.NewGenericPassword(keychainService, account, keychainService, planted, "")
+		item.SetSynchronizable(keychain.SynchronizableNo)
+		item.SetAccessible(keychain.AccessibleWhenUnlocked)
+		return nil, keychain.AddItem(item)
+	})
+
+	key, err := loadOrCreateKeychainMasterKey(keychainService, keychainMasterKeyLabel, account)
+	if !errors.Is(err, ErrSecureStoreUnavailable) {
+		t.Fatalf("error = %v, want ErrSecureStoreUnavailable", err)
+	}
+	if bytes.Equal(key, planted) {
+		t.Fatal("the planted master key was returned")
+	}
+	stored := requireUsableKeychain(t, "read the planted item back", func() ([]byte, error) {
+		return keychain.GetGenericPassword(keychainService, account, "", "")
+	})
+	if !bytes.Equal(stored, planted) {
+		t.Fatal("the planted item was overwritten")
 	}
 }

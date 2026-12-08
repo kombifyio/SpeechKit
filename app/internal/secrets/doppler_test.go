@@ -7,20 +7,17 @@ import (
 	"testing"
 )
 
-func TestValidateDopplerExecutablePathAllowsOnlyDopplerBinaryNames(t *testing.T) {
-	for _, path := range []string{"doppler", "doppler.exe", filepath.Join("C:\\", "Tools", "doppler.exe")} {
-		if err := validateDopplerExecutablePath(path); err != nil {
-			t.Fatalf("validateDopplerExecutablePath(%q): %v", path, err)
+// Nothing but an absolute, local file named doppler(.exe) is launched: a bare
+// name would be resolved through PATH or the working directory.
+func TestDefaultDopplerSecretLookupRejectsUnsafeExecutables(t *testing.T) {
+	notDoppler := filepath.Join(t.TempDir(), "powershell.exe")
+	if err := os.WriteFile(notDoppler, []byte("placeholder"), 0o600); err != nil {
+		t.Fatalf("write fixture: %v", err)
+	}
+	for _, path := range []string{notDoppler, "doppler", "doppler.exe", `\\host\share\doppler.exe`} {
+		if _, err := DefaultDopplerSecretLookup(path, "HF_TOKEN", "project", "prd"); err == nil {
+			t.Fatalf("DefaultDopplerSecretLookup(%q) launched an unsafe executable", path)
 		}
-	}
-	if err := validateDopplerExecutablePath("powershell.exe"); err == nil {
-		t.Fatal("expected non-doppler executable to be rejected")
-	}
-}
-
-func TestDefaultDopplerSecretLookupRejectsNonDopplerBinary(t *testing.T) {
-	if _, err := DefaultDopplerSecretLookup("powershell.exe", "HF_TOKEN", "project", "prd"); err == nil {
-		t.Fatal("expected non-doppler executable to be rejected")
 	}
 }
 
