@@ -2198,6 +2198,15 @@ export interface components {
              *     may request a new budget before this deadline via the renewal endpoint.
              */
             budget_expires_at?: string;
+            /**
+             * Format: date-time
+             * @description Registered-agent session with a signed chat only (absent when the
+             *     edge did not sign the chat; that session ends at its mint deadline).
+             *     The effective session deadline, the earlier of the budget and the
+             *     delegated authorization. A client
+             *     renews before this deadline; the renewal re-issues the delegation.
+             */
+            session_expires_at?: string;
             livekit?: components["schemas"]["LiveKitJoinInfo"];
         };
         CreateDictationStreamSessionResponse: {
@@ -3948,6 +3957,11 @@ export interface operations {
                         session_id: string;
                         /** Format: date-time */
                         budget_expires_at: string;
+                        /**
+                         * Format: date-time
+                         * @description Registered-agent session only. The effective deadline after this renewal, the earlier of the budget and the renewed delegation.
+                         */
+                        session_expires_at?: string;
                     };
                 };
             };

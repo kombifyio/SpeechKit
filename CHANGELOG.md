@@ -175,6 +175,22 @@ Experimental integrations use a separate module. Voice agents now recognize
 their adapter names when resolving supported options. Command-line and MCP
 behavior is unchanged.
 
+## 0.82.17 (2026-12-09)
+
+### Features
+
+* **box:** retrained Hey Kubi wake model with partner voices
+* **speechkit:** offer the single-word Kombify wake phrase on the desktop
+* **speechkit:** train wake words on Colab and record consented real speakers
+* **speechkit:** train wake words with native partner TTS voices
+* **speechkit:** wake-word training round 2 with held-out Gemini voices
+
+### Bug Fixes
+
+* **speechkit:** install the spaCy model kokoro's G2P needs into the TTS venv
+* **speechkit:** regenerate OpenAPI client types for session_expires_at
+* **speechkit:** reuse not_required Android delivery and include redacted Docker diagnostics
+
 ## 0.82.16 (2026-12-08)
 
 ### Bug Fixes

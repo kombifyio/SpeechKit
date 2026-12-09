@@ -380,6 +380,12 @@ func DefaultCatalog() []PhraseCatalogEntry {
 			KeywordLabel: "hey_kombify",
 			Notes:        "Organisation brand. 4 syllables, three distinct consonant onsets (K/B/F).",
 		},
+		{
+			ID:           "kombify",
+			DisplayName:  "Kombify",
+			KeywordLabel: "kombify",
+			Notes:        "Single-word organisation brand, no \"Hey\". Same wake word as the kombify Box.",
+		},
 	}
 }
 
