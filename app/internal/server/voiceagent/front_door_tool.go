@@ -57,13 +57,14 @@ func (a *Adapter) withFrontDoorTools(defs []ToolDefinitionFrame) []ToolDefinitio
 	return append(defs, handoffToolDefinition())
 }
 
-// toolsExcludingHandoff counts the tools of a session without the front
-// door's own control tool, so the prompt and the unavailable event reflect
-// the bridge tools only.
+// toolsExcludingHandoff counts the tools of a session without the adapter's
+// own control tools (the front door's hand-over and the reply-language
+// switch), so the prompt and the unavailable event reflect the bridge tools
+// only.
 func toolsExcludingHandoff(tools []ToolDefinitionFrame) int {
 	n := 0
 	for _, tool := range tools {
-		if strings.TrimSpace(tool.Name) != handoffToolName {
+		if name := strings.TrimSpace(tool.Name); name != handoffToolName && name != replyLanguageTool {
 			n++
 		}
 	}
@@ -76,9 +77,21 @@ func (f *frontDoor) isLocalHandoff() bool {
 	return f.localHandoff
 }
 
-// executeServerTool runs a claimed tool call: the front-door handoff. Any
-// other claimed name has no executor and reports that to the model.
+// executeServerTool runs a claimed tool call: the front-door handoff or the
+// reply-language switch. Any other claimed name has no executor and reports
+// that to the model.
 func (a *Adapter) executeServerTool(ctx context.Context, call ToolCall) (map[string]any, bool) {
+	if call.Name == replyLanguageTool {
+		switcher, ok := speakLanguageSwitcher(a.Provider)
+		if !ok {
+			return nil, false
+		}
+		sessionID := ""
+		if a.Session != nil {
+			sessionID = a.Session.ID
+		}
+		return switchReplyLanguage(ctx, switcher, sessionID, call.Args), true
+	}
 	if call.Name == handoffToolName && a.front != nil && a.front.isLocalHandoff() {
 		request := ""
 		if value, ok := call.Args["request"].(string); ok {

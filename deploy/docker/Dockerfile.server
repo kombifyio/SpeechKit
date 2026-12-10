@@ -134,7 +134,6 @@ FROM debian:bookworm-slim@sha256:0104b334637a5f19aa9c983a91b54c89887c0984081f206
 #                PCM/Opus bridge.
 #  - curl: for optional model download on first boot and health probes
 RUN apt-get update \
-    && apt-get -y upgrade \
     && apt-get install -y --no-install-recommends \
         ca-certificates \
         ffmpeg \

@@ -175,6 +175,23 @@ Experimental integrations use a separate module. Voice agents now recognize
 their adapter names when resolving supported options. Command-line and MCP
 behavior is unchanged.
 
+## 0.82.18 (2026-12-10)
+
+### Features
+
+* **box:** pin the qualified round-2 Hey Kombify wake model
+* **speechkit:** Gemini Live over Vertex AI in cloud, no API key
+* **speechkit:** Gemini TTS and Gemini Transcribe over Vertex AI in cloud, no API key
+* **speechkit:** voice follows an explicitly requested reply language; Box Aura voice maps to Gemini Kore/Charon
+
+### Bug Fixes
+
+* **ci:** pin govulncheck, gcloud and uv, and take SpeechKit server packages from the pinned base
+* **speechkit:** authorize the customization scope selection against the caller
+* **speechkit:** lock java to the existing temurin-17.0.20.1+1
+* **speechkit:** log the provider's reason when a voice session fails
+* **speechkit:** voice replies stay in the session language and short; no Aura voice for other providers
+
 ## 0.82.17 (2026-12-09)
 
 ### Features

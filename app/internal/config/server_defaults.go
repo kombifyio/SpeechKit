@@ -7,6 +7,7 @@ import (
 
 	"github.com/kombifyio/SpeechKit/pkg/speechkit/netsec"
 	"github.com/kombifyio/SpeechKit/pkg/speechkit/x/stt/phonon"
+	"github.com/kombifyio/SpeechKit/pkg/speechkit/x/ttsroute"
 )
 
 const (
@@ -317,6 +318,10 @@ func shouldUseCascadedVoiceAgent(cfg *Config) bool {
 	credential := ""
 	switch NormalizeVoiceAgentProviderName(cfg.VoiceAgent.Provider) {
 	case "", "gemini":
+		if GeminiVertex(cfg) {
+			// Vertex AI authenticates with Application Default Credentials.
+			return false
+		}
 		credential = "google"
 	case "openai", "gpt-live":
 		credential = "openai"
@@ -334,6 +339,16 @@ func shouldUseCascadedVoiceAgent(cfg *Config) bool {
 	return !ProviderCredentialAvailable(cfg, credential)
 }
 
+// geminiTTSSelected reports whether Google TTS means Gemini speech (a
+// gemini-* model, or a Gemini TTS profile selected) rather than Cloud
+// Text-to-Speech, matching the ttswiring choice.
+func geminiTTSSelected(cfg *Config) bool {
+	if strings.HasPrefix(strings.ToLower(strings.TrimSpace(cfg.TTS.Google.Model)), "gemini-") {
+		return true
+	}
+	return ttsroute.PreferredProvider(cfg.ModelSelection.TTS.PrimaryProfileID) == "gemini"
+}
+
 func noConfiguredTTSSecret(cfg *Config) bool {
 	if cfg == nil || !cfg.TTS.Enabled {
 		return false
@@ -341,7 +356,9 @@ func noConfiguredTTSSecret(cfg *Config) bool {
 	if cfg.TTS.OpenAI.Enabled && ProviderCredentialAvailable(cfg, "openai") {
 		return false
 	}
-	if cfg.TTS.Google.Enabled && ProviderCredentialAvailable(cfg, "google") {
+	if cfg.TTS.Google.Enabled && (ProviderCredentialAvailable(cfg, "google") || (GeminiVertex(cfg) && geminiTTSSelected(cfg))) {
+		// Vertex AI serves Gemini speech with Application Default Credentials;
+		// Cloud Text-to-Speech still needs the key.
 		return false
 	}
 	if cfg.TTS.HuggingFace.Enabled && ProviderCredentialAvailable(cfg, "huggingface") {

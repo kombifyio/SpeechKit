@@ -1,7 +1,9 @@
 // Package gemini adapts the Google Gemini Live API (via the
 // google.golang.org/genai SDK) to [live.LiveProvider]. It is an opt-in
-// bring-your-own-key provider: callers supply their own Google AI API key in
-// the [live.LiveConfig], and SpeechKit never selects it by default.
+// provider that SpeechKit never selects by default. [New] connects through the
+// Gemini API with the caller's own Google AI API key in the [live.LiveConfig];
+// [NewVertex] connects through Vertex AI in the caller's Google Cloud project
+// with OAuth credentials, so that project's Cloud Billing account pays.
 //
 // Stability: Beta — API-checked; may change with a changelog callout.
 package gemini
@@ -38,6 +40,7 @@ type Provider struct {
 	// writes to a gorilla WebSocket, which panics on concurrent writes, and
 	// audio, text and tool responses are sent from different goroutines.
 	writeMu    sync.Mutex
+	vertex     *Vertex // nil: Gemini API with cfg.APIKey; set by NewVertex: Vertex AI
 	client     *genai.Client
 	session    geminiLiveSession
 	resume     *live.ResumeHandle // live.Session resumption handle: DPAPI-at-rest on Windows, TTL-bounded everywhere.
@@ -80,15 +83,13 @@ func New() *Provider {
 // Connect opens a Gemini Live session for cfg, trying cfg.FallbackModel when
 // the primary model fails to connect. It implements [live.LiveProvider].
 func (g *Provider) Connect(ctx context.Context, cfg live.LiveConfig) error {
+	requested := resolvedGeminiLiveModel(cfg)
+	cfg = g.withServedModels(cfg)
 	if err := validateGeminiLiveConfig(cfg); err != nil {
 		return err
 	}
 
-	client, err := genai.NewClient(ctx, &genai.ClientConfig{
-		APIKey:      cfg.APIKey,
-		Backend:     genai.BackendGeminiAPI,
-		HTTPOptions: buildGeminiLiveHTTPOptions(cfg),
-	})
+	client, err := g.newClient(ctx, cfg)
 	if err != nil {
 		return fmt.Errorf("gemini live: create client: %w", err)
 	}
@@ -120,12 +121,15 @@ func (g *Provider) Connect(ctx context.Context, cfg live.LiveConfig) error {
 			if i == 0 {
 				g.log().Info("Gemini Live connected",
 					"model", model,
+					"requested_model", requested,
+					"transport", g.Transport(),
+					"vertex_location", g.vertexLocation(),
 					"voice", connectCfg.SpeechConfig.VoiceConfig.PrebuiltVoiceConfig.VoiceName,
 					// configured_region is logged for compliance evidence only.
-					// Gemini Live (May 2026) uses a single global endpoint; the
-					// region field does NOT redirect traffic. Data residency is
-					// controlled at the Google Cloud project level.
-					// See docs/compliance/byok-gemini-region-pinning.md.
+					// On the Gemini API transport it does NOT redirect traffic
+					// (one global endpoint; data residency follows the Google
+					// Cloud project). On Vertex, vertex_location decides where
+					// the session runs. See docs/compliance/byok-gemini-region-pinning.md.
 					"configured_region", cfg.Region,
 				)
 			} else {
@@ -133,6 +137,7 @@ func (g *Provider) Connect(ctx context.Context, cfg live.LiveConfig) error {
 					"primary", candidates[0],
 					"fallback", model,
 					"primary_err", lastErr,
+					"transport", g.Transport(),
 					"voice", connectCfg.SpeechConfig.VoiceConfig.PrebuiltVoiceConfig.VoiceName,
 					"configured_region", cfg.Region,
 				)
@@ -322,6 +327,9 @@ func (g *Provider) UpdateInstructions(_ context.Context, cfg live.LiveConfig) er
 		return fmt.Errorf("gemini live: %w", live.ErrNotConnected)
 	}
 
+	if strings.TrimSpace(cfg.Model) != "" {
+		cfg.Model = g.servedModel(cfg.Model)
+	}
 	merged, payload, caps, err := buildGeminiLiveContextUpdate(baseCfg, cfg)
 	if err != nil {
 		return err
@@ -456,11 +464,7 @@ func (g *Provider) Reconnect(ctx context.Context) error {
 	}
 
 	// Re-create client.
-	client, err := genai.NewClient(ctx, &genai.ClientConfig{
-		APIKey:      lastCfg.APIKey,
-		Backend:     genai.BackendGeminiAPI,
-		HTTPOptions: buildGeminiLiveHTTPOptions(*lastCfg),
-	})
+	client, err := g.newClient(ctx, *lastCfg)
 	if err != nil {
 		return fmt.Errorf("gemini live: reconnect create client: %w", err)
 	}

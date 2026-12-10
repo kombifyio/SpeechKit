@@ -325,6 +325,11 @@ func (p *registeredNativeProvider) Connect(ctx context.Context, cfg LiveConfigFr
 			cfg.WikiEndpoint = "" // Only a registered agent's delegation can sign direct wiki reads.
 		}
 		applyNativeDelegation(&cfg, p.provider)
+		if _, ok := p.LiveProviderAdapter.(LiveSpeakLanguageSwitcher); ok {
+			// The vendor's voice speaks one language: an explicitly requested language switches it too.
+			cfg.Tools = append(cfg.Tools, replyLanguageToolDefinition("blocking"))
+			cfg.SystemPrompt += replyLanguageSwitchRule
+		}
 	} else {
 		callbackURL := wssession.WebSocketURL("", "", p.sessions.publicURL, true, "/voiceagent/sessions/"+url.PathEscape(p.sessionID)+"/llm")
 		cfg.NativeLLMBaseURL = strings.Replace(callbackURL, "wss://", "https://", 1)

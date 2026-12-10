@@ -209,20 +209,13 @@ func (p *Provider) resolveSpeakModel(locale, voice string, hints []string) strin
 	}
 	language := deepgramLocaleLanguage(locale)
 	if voiceLanguage := deepgramVoiceLanguage(selected); language != "" && voiceLanguage != "" && voiceLanguage != language {
-		if native, ok := deepgramAuraNativeVoices[language]; ok {
+		if native, ok := deepgramAuraVoices[language]; ok {
 			p.log().Info("deepgram agent: voice language differs from the session locale; using the locale's native voice",
-				"requested_voice", selected, "locale", locale, "speak_model", native)
-			return native
+				"requested_voice", selected, "locale", locale, "speak_model", native.feminine)
+			return native.feminine
 		}
 	}
 	return selected
-}
-
-// deepgramAuraNativeVoices are the catalogued Aura-2 default voices per
-// language (pkg/speechkit/catalog profiles_tts.go, tts.deepgram.aura-2).
-var deepgramAuraNativeVoices = map[string]string{
-	"en": deepgramSpeakModelDefaultEN,
-	"de": deepgramSpeakModelDefaultDE,
 }
 
 // deepgramLocaleLanguage is the primary language subtag of a BCP-47 locale, or
@@ -258,8 +251,8 @@ func deepgramIsSpeakVoice(voice string) bool {
 }
 
 func deepgramAuraModelForLocale(locale string) string {
-	if native, ok := deepgramAuraNativeVoices[deepgramLocaleLanguage(locale)]; ok {
-		return native
+	if native, ok := deepgramAuraVoices[deepgramLocaleLanguage(locale)]; ok {
+		return native.feminine
 	}
 	return deepgramSpeakModelDefaultEN
 }

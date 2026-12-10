@@ -10,6 +10,7 @@ import (
 
 	internalcustomize "github.com/kombifyio/SpeechKit/app/internal/customize"
 	"github.com/kombifyio/SpeechKit/app/internal/server/httpx"
+	"github.com/kombifyio/SpeechKit/app/internal/server/middleware"
 	"github.com/kombifyio/SpeechKit/app/internal/store"
 	speechcustomize "github.com/kombifyio/SpeechKit/pkg/speechkit/customize"
 	speechstorage "github.com/kombifyio/SpeechKit/pkg/speechkit/storage"
@@ -34,6 +35,10 @@ func requestScopeRef(w http.ResponseWriter, r *http.Request, fallback speechcust
 	ref = speechcustomize.NormalizeScopeRef(ref)
 	if explicit && scopeRequiresKey(ref.Kind) && strings.TrimSpace(ref.Key) == "" {
 		httpx.WriteError(w, http.StatusBadRequest, "invalid_scope", fmt.Sprintf("scope_key is required for %s scope", ref.Kind))
+		return speechcustomize.ScopeRef{}, false
+	}
+	if explicit && !callerMaySelectScope(middleware.IdentityFromContext(r.Context()), ref) {
+		httpx.WriteError(w, http.StatusForbidden, "scope_not_permitted", fmt.Sprintf("scope %s is not one the caller may read or change", ref.Kind))
 		return speechcustomize.ScopeRef{}, false
 	}
 	if explicit {
@@ -114,6 +119,33 @@ func scopeRequiresKey(kind speechcustomize.ScopeKind) bool {
 	switch kind {
 	case speechcustomize.ScopeOrg, speechcustomize.ScopeWorkspace, speechcustomize.ScopeUser, speechcustomize.ScopeSession:
 		return true
+	default:
+		return false
+	}
+}
+
+// callerMaySelectScope authorizes an explicit scope selection (query scope and scope_key, or a write body's scope)
+// against the authenticated caller (platform-2up54x). The selection names the storage scope directly, so without
+// this check any signed-in caller could read another user's or organization's customization. An admin (the
+// operator) and the unauthenticated loopback mode (one local operator, Source "none") may select any scope. Every
+// other caller may select the shared, unkeyed builtin and app catalog, their own user scope and the scope of the Auth0
+// organization they act in; never an install, workspace or session scope, another user or organization, or the
+// placeholder tenants an org-less caller carries ("default", "public").
+func callerMaySelectScope(id middleware.Identity, ref speechcustomize.ScopeRef) bool {
+	if id.Role == "admin" || id.Source == "none" {
+		return true
+	}
+	key := strings.TrimSpace(ref.Key)
+	switch ref.Kind {
+	case speechcustomize.ScopeBuiltin, speechcustomize.ScopeApp:
+		// Unkeyed only: a key partitions the shared catalog (customization_key), which only an admin may name.
+		return key == ""
+	case speechcustomize.ScopeUser:
+		user := strings.TrimSpace(id.UserID)
+		return user != "" && key == user
+	case speechcustomize.ScopeOrg:
+		org := strings.TrimSpace(id.OrgID)
+		return strings.HasPrefix(org, "org_") && key == org
 	default:
 		return false
 	}

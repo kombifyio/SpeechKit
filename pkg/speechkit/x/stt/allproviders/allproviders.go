@@ -65,6 +65,9 @@ type BuildSpec struct {
 	// GoogleRegion is the Speech-to-Text v2 multi-region ("us" or "eu") for
 	// models that run only regionally, such as chirp_3. Empty uses "us".
 	GoogleRegion string
+	// GoogleGeminiVertex, when set, runs a Gemini Transcribe model on Vertex
+	// AI instead of the Gemini API; APIKey is then not used.
+	GoogleGeminiVertex *geminitranscribe.Vertex
 
 	// FoundrySpeech, when set, builds the Foundry provider on the resource's
 	// Azure Speech surface (MAI-Transcribe) instead of the OpenAI-compatible
@@ -181,7 +184,7 @@ var providerRegistry = map[string]providerDescriptor{
 		Name: "google",
 		Build: func(spec BuildSpec) (stt.STTProvider, error) {
 			if IsGeminiTranscribeModel(spec.ModelID) {
-				return geminitranscribe.New(geminitranscribe.Options{APIKey: spec.APIKey, Model: spec.ModelID}), nil
+				return geminitranscribe.New(geminitranscribe.Options{APIKey: spec.APIKey, Model: spec.ModelID, Vertex: spec.GoogleGeminiVertex}), nil
 			}
 			provider := google.New(google.Options{APIKey: spec.APIKey, Model: spec.ModelID})
 			provider.SetStreamingCredentialEnvs(spec.GoogleStreamingCredentialsEnv, spec.GoogleApplicationCredentialsEnv)
@@ -363,6 +366,9 @@ type (
 		ApplicationCredentialsEnv string
 		// Region is the v2 multi-region ("us" or "eu") for chirp_3.
 		Region string
+		// GeminiVertex, when set, runs a Gemini Transcribe model on Vertex
+		// AI instead of the Gemini API; APIKey is then not used.
+		GeminiVertex *geminitranscribe.Vertex
 	}
 
 	// DeepgramOpts configures the Deepgram Listen provider. Model defaults to
@@ -574,8 +580,12 @@ func BuildRouter(cfg RouterConfig, enabled EnabledProviders) (router *stt.Router
 		notes = append(notes, "STT: AssemblyAI registered (models="+strings.Join(p.Models, ",")+")")
 	}
 	if o := enabled.Google; o != nil && IsGeminiTranscribeModel(o.Model) {
-		cloud = append(cloud, geminitranscribe.New(geminitranscribe.Options{APIKey: o.APIKey, Model: o.Model}))
-		notes = append(notes, "STT: Gemini Transcribe registered (model="+o.Model+")")
+		cloud = append(cloud, geminitranscribe.New(geminitranscribe.Options{APIKey: o.APIKey, Model: o.Model, Vertex: o.GeminiVertex}))
+		transport := "Gemini API"
+		if o.GeminiVertex != nil {
+			transport = "Vertex AI " + o.GeminiVertex.Project + "/" + o.GeminiVertex.Location
+		}
+		notes = append(notes, "STT: Gemini Transcribe registered (model="+o.Model+", "+transport+")")
 	} else if o != nil {
 		p := google.New(google.Options{APIKey: o.APIKey, Model: o.Model})
 		p.SetStreamingCredentialEnvs(o.CredentialsJSONEnv, o.ApplicationCredentialsEnv)

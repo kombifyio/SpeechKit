@@ -84,13 +84,16 @@ func ResolveEnabledProviders(cfg *config.Config) (tts.EnabledProviders, []string
 // Auth carries credentials a host mints at runtime rather than reads from
 // the secret store. The Foundry token source replaces the resource key when
 // [providers.foundry] auth_mode is "entra"; a nil source keeps the key path.
+// The Google Vertex token source authenticates Gemini speech on Vertex AI
+// when [providers.google] vertex_project and vertex_location are set.
 type Auth struct {
 	FoundryBearerToken framework.BearerTokenFunc
+	GoogleVertexToken  framework.BearerTokenFunc
 }
 
 // ResolveEnabledProvidersWithAuth is ResolveEnabledProviders with host-minted
 // credentials. The Device-Target passes its Microsoft sign-in token source;
-// the Server-Target has none yet and uses the plain variant.
+// the Server-Target passes its Application Default Credentials for Vertex AI.
 func ResolveEnabledProvidersWithAuth(cfg *config.Config, auth Auth) (tts.EnabledProviders, []string) {
 	var enabled tts.EnabledProviders
 	var notes []string
@@ -126,7 +129,27 @@ func ResolveEnabledProvidersWithAuth(cfg *config.Config, auth Auth) (tts.Enabled
 		}
 	}
 
-	if cloudAllowed && cfg.TTS.Google.Enabled {
+	// Gemini speech on Vertex AI: the host's token source instead of the
+	// Google AI API key. Cloud Text-to-Speech (no Gemini model) keeps the key.
+	geminiVertex := cloudAllowed && cfg.TTS.Google.Enabled && config.GeminiVertex(cfg) && geminiTTSModel(cfg) != ""
+	if geminiVertex && allowed("gemini", true) {
+		if auth.GoogleVertexToken == nil {
+			notes = append(notes, "TTS: Gemini on Vertex AI found no Google Cloud credentials; Gemini speech not constructed")
+		} else {
+			enabled.Gemini = &tts.GeminiOpts{
+				Model: geminiTTSModel(cfg),
+				Voice: geminiTTSVoice(firstNonEmpty(cfg.TTS.Google.Voice, cfg.TTS.Voice)),
+				Vertex: &tts.GeminiVertex{
+					Project:  strings.TrimSpace(cfg.Providers.Google.VertexProject),
+					Location: strings.TrimSpace(cfg.Providers.Google.VertexLocation),
+					Token:    auth.GoogleVertexToken,
+				},
+			}
+			notes = append(notes, "TTS: Gemini speech on Vertex AI "+strings.TrimSpace(cfg.Providers.Google.VertexProject)+"/"+strings.TrimSpace(cfg.Providers.Google.VertexLocation))
+		}
+	}
+
+	if cloudAllowed && cfg.TTS.Google.Enabled && !geminiVertex {
 		if apiKey := providerCredential(cfg, "google"); apiKey != "" {
 			if model := geminiTTSModel(cfg); model != "" && allowed("gemini", true) {
 				enabled.Gemini = &tts.GeminiOpts{

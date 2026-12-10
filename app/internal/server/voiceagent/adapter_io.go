@@ -76,6 +76,10 @@ func (a *Adapter) sendProviderError(ctx context.Context, fallback string, err er
 		code = cascaded.SafeFailureCode(coded.Code())
 	}
 	if !a.dialog.providerEnded.Load() {
+		// The provider's own reason (a close code and message such as Gemini's
+		// "No matching speaker voice") is the only clue to a mid-session
+		// failure; the client only ever sees the safe code.
+		slog.Warn("voiceagent: provider failed", "code", code, "err", err)
 		a.noteProviderFailure(code)
 		if fatal && (code == "audio_upstream_failed" || a.dialog.userTurns.Load() > a.dialog.answered.Load()) {
 			// The person is speaking or waiting for an answer: say why it stops.

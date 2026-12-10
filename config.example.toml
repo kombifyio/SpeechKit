@@ -612,6 +612,9 @@ vad_silence_duration_ms = 700
 # stt_credentials_json_env = "SPEECHKIT_GOOGLE_STT_CREDENTIALS_JSON"
 # application_credentials_env = "GOOGLE_APPLICATION_CREDENTIALS"
 # stt_model = "latest_long"
+# vertex_project = ""                # Run Gemini Live, Gemini TTS and Gemini Transcribe on Vertex AI in this Google Cloud project (its billing pays; ADC authenticates, needs roles/aiplatform.user). Set with vertex_location; empty keeps the Gemini API key.
+# vertex_location = ""               # Vertex AI location serving the Gemini models, e.g. "eu" (multi-region; serves gemini-3.8-live, gemini-3.8-flash-tts, gemini-3.5-transcribe)
+# vertex_live_model = ""             # Live model Vertex serves every dialogue session, e.g. "gemini-3.8-live"; empty keeps the requested model
 
 # [providers.deepgram]
 # enabled = false

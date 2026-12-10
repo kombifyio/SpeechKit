@@ -108,7 +108,7 @@ func streamingNeedsFlagshipUpgrade(model string) bool {
 
 // ApplyCloudflareAIGatewayDefaults fills the small Workers AI models used
 // through Cloudflare AI Gateway. Does not enable the provider; callers do
-// that when credentials or kombify Cloud are present.
+// that when credentials or Cloud are present.
 func ApplyCloudflareAIGatewayDefaults(cfg *Config) {
 	if cfg == nil {
 		return
@@ -133,7 +133,7 @@ func ApplyCloudflareAIGatewayDefaults(cfg *Config) {
 
 // EnableAlwaysOnLLM keeps a native LLM available whenever AssemblyAI is
 // enabled, Cloudflare credentials resolve, or the device is connected to
-// kombify Cloud. Call this on load and after provider / cloud toggles.
+// Cloud. Call this on load and after provider / cloud toggles.
 func EnableAlwaysOnLLM(cfg *Config) {
 	if cfg == nil {
 		return

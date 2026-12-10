@@ -66,8 +66,11 @@ func (p *Provider) parseEvent(data []byte) (*live.LiveMessage, bool, error) {
 		p.ready = true
 		p.turnMu.Unlock()
 		return live.NormalizeMessageEvents(&live.LiveMessage{EventType: live.LiveEventSessionReady}, env.Type), false, nil
-	case "Welcome", "AgentThinking", "AgentStartedSpeaking",
-		"PromptUpdated", "SpeakUpdated", "History":
+	case "Welcome", "AgentThinking", "AgentStartedSpeaking", "History":
+		return nil, true, nil
+	case "PromptUpdated", "SpeakUpdated":
+		// Deepgram applied an UpdatePrompt or UpdateSpeak (a language switch, a workflow step).
+		p.log().Info("deepgram agent: session update applied", "event", env.Type)
 		return nil, true, nil
 	case "InjectionRefused":
 		return p.injectionRefused()

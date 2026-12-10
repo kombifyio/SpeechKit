@@ -16,6 +16,11 @@ func (a *Adapter) mergeServerTools(cfg *LiveConfigFrame) {
 		return
 	}
 	defs := a.withFrontDoorTools(nil)
+	if _, ok := speakLanguageSwitcher(a.Provider); ok {
+		// The session's voice speaks one language: an explicitly requested language switches it too.
+		defs = append(defs, replyLanguageToolDefinition("blocking"))
+		cfg.SystemPrompt = strings.TrimSpace(cfg.SystemPrompt + replyLanguageSwitchRule)
+	}
 	if len(defs) == 0 {
 		return
 	}

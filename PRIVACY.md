@@ -1,9 +1,9 @@
-# Privacy Policy — kombify SpeechKit
+# Privacy Policy — SpeechKit
 
 **Effective date:** 2026-03-30
-**Last updated:** 2026-11-27
+**Last updated:** 2026-12-09
 
-kombify SpeechKit ("SpeechKit", "the App") is a speech-to-text framework with a desktop host application and an Android companion app. This privacy policy explains what data SpeechKit processes, where it is stored, and what choices you have.
+SpeechKit ("SpeechKit", "the App") is a speech-to-text framework with a desktop host application and an Android companion app. This privacy policy explains what data SpeechKit processes, where it is stored, and what choices you have.
 
 ## 1. Data We Process
 
@@ -189,6 +189,31 @@ caps the network scope at `local_network` and pins speech-to-text to the
 on-device model for the life of the process; users cannot change it in Settings.
 
 **Voice Agent mode** streams audio in real time to the configured provider (e.g., OpenAI Realtime, Deepgram, or opt-in Google Gemini Live or xAI Grok Voice) via WebSocket. This audio stream is processed by the provider according to their privacy policy.
+
+### Model training by providers
+
+Whether a provider may use the audio or text it receives to train or improve
+its own models is decided by that provider's terms and by the settings of the
+account the request runs under. With your own provider credentials, your
+account and its settings apply. In kombify-hosted SpeechKit, requests run
+under kombify's provider accounts. SpeechKit can send a training opt-out only
+where a provider accepts one on the request:
+
+- **AssemblyAI.** Its Terms of Service (version of 8 December 2026, sections
+  4.3(b)(iii) and 4.6) allow it to use submitted audio and transcripts, and
+  de-identified data derived from them, to train its models unless the
+  account has opted out of its Model Improvement Program. The opt-out is an
+  account setting that no request can carry, and it covers only requests
+  made after it is set. AssemblyAI's documentation says it does not train
+  on data sent to its EU servers; SpeechKit sends requests there only when the
+  request carries a verified EU data profile. AssemblyAI records every Voice
+  Agent session (audio, timeline and metadata), and its documentation does
+  not say whether the opt-out covers these recordings.
+- **Deepgram.** SpeechKit adds `mip_opt_out=true`, which keeps a request out
+  of Deepgram's Model Improvement Partnership Program, to the wake-word check
+  and to speech-to-text requests that set the `no_store` provider option.
+  Other Deepgram requests, including Voice Agent sessions and text-to-speech,
+  do not carry it.
 
 ## 4. Local Storage
 

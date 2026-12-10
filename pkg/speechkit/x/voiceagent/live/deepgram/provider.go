@@ -115,6 +115,9 @@ type Provider struct {
 	mu         sync.RWMutex
 	conn       *websocket.Conn
 	lastConfig *live.LiveConfig
+	// sessionSpeak is the agent.speak value the session's Settings chose; a
+	// language switch (UpdateSpeakLanguage) keeps its gender and restores it.
+	sessionSpeak any
 
 	// Turn recovery state, owned by the Receive loop and reset by Connect.
 	turnMu           sync.Mutex

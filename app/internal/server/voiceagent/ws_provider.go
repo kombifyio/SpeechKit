@@ -4,6 +4,7 @@ package voiceagent
 
 import (
 	"context"
+	"errors"
 
 	"github.com/kombifyio/SpeechKit/app/internal/server/wssession"
 	"github.com/kombifyio/SpeechKit/pkg/speechkit/speaker"
@@ -43,6 +44,20 @@ type LiveAgentMessageInjector interface {
 type LiveInstructionUpdater interface {
 	UpdateInstructions(ctx context.Context, cfg LiveConfigFrame) error
 }
+
+// LiveSpeakLanguageSwitcher is implemented by providers whose voice speaks a
+// single language (Deepgram Aura). SwitchSpeakLanguage moves the session to a
+// voice of the locale's language mid-session, keeping the voice's gender,
+// adds instruction to the model's instructions and returns the voice now
+// speaking. It fails with ErrSpeakLanguageUnsupported when no voice of the
+// provider speaks that language.
+type LiveSpeakLanguageSwitcher interface {
+	SwitchSpeakLanguage(ctx context.Context, locale, instruction string) (voice string, err error)
+}
+
+// ErrSpeakLanguageUnsupported reports that no voice of the session's provider
+// speaks the requested language.
+var ErrSpeakLanguageUnsupported = errors.New("voiceagent: no voice speaks this language")
 
 // LiveSelfToolProvider is implemented by providers that run their own tools
 // (for example a remote agent that owns tool execution). The adapter skips the

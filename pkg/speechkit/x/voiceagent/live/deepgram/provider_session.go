@@ -221,10 +221,16 @@ func (p *Provider) sendSettings(ctx context.Context, cfg live.LiveConfig) error 
 
 	writeCtx, cancel := context.WithTimeout(ctx, deepgramAgentWriteTimeout)
 	defer cancel()
-	body, err := json.Marshal(p.buildSettings(cfg))
+	settings := p.buildSettings(cfg)
+	body, err := json.Marshal(settings)
 	if err != nil {
 		return fmt.Errorf("marshal settings: %w", err)
 	}
+	// The session's own voice comes back when a language switch returns to its language.
+	agent, _ := settings["agent"].(map[string]any)
+	p.mu.Lock()
+	p.sessionSpeak = agent["speak"]
+	p.mu.Unlock()
 	return conn.Write(writeCtx, websocket.MessageText, body)
 }
 

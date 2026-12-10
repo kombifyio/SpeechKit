@@ -257,6 +257,13 @@ realtime_model = "gpt-realtime-2.1"  # Used when [voice_agent].provider = "opena
 # application_credentials_env = "GOOGLE_APPLICATION_CREDENTIALS"
 # stt_model                   = "latest_long"
 # region                      = "europe-west3"
+# Gemini Live, Gemini TTS and Gemini Transcribe on Vertex AI instead of the
+# Gemini API: the project's Cloud Billing account pays, Application Default
+# Credentials authenticate (the runtime account needs roles/aiplatform.user),
+# and no Gemini consumer reads the key.
+# vertex_project              = "my-project"
+# vertex_location             = "eu"
+# vertex_live_model           = "gemini-3.8-live"
 
 # Opt-in bring-your-own-key xAI Grok, never a default. Enabling it makes the
 # Grok Voice Agent switchable; every other surface still needs an explicit

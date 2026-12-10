@@ -161,9 +161,18 @@ func buildSTTRouter(cfg *config.Config) (*stt.Router, []namedProvider, []string)
 		}
 	}
 
-	// Google Cloud STT.
+	// Google Cloud STT, or Gemini Transcribe when the Google STT model is one.
+	// With [providers.google] vertex_* set, Gemini Transcribe runs on Vertex AI
+	// with Application Default Credentials and reads no Google AI API key.
 	if allowed, _ := cfg.ProviderConstructionAllowed("google", provideropts.ModalitySTT); cfg.Providers.Google.Enabled && allowed {
-		if key, ok := config.GoogleSTTUsable(cfg); ok {
+		if config.GeminiVertex(cfg) && config.GoogleSTTCredentialTarget(cfg) == "google" {
+			if vertex, err := geminiTranscribeVertex(cfg); err != nil {
+				notes = append(notes, "Google STT disabled (Gemini Transcribe on Vertex AI "+googleVertexWhere(cfg)+" found no Google Cloud credentials)")
+			} else {
+				enabled.Google = &allproviders.GoogleOpts{Model: cfg.Providers.Google.STTModel, GeminiVertex: vertex}
+				notes = append(notes, "Google STT registered (model="+cfg.Providers.Google.STTModel+", source=Vertex AI "+googleVertexWhere(cfg)+")")
+			}
+		} else if key, ok := config.GoogleSTTUsable(cfg); ok {
 			_, source := credential(config.GoogleSTTCredentialTarget(cfg))
 			enabled.Google = &allproviders.GoogleOpts{
 				APIKey:                    key,

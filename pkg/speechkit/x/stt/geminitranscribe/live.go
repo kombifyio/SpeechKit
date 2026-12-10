@@ -34,9 +34,13 @@ const LiveModel = "gemini-3.5-transcribe-live"
 //   - transcript text arrives as server_content.input_transcription
 //     fragments; finished or turn_complete closes a turn.
 //
-// server_content.interim_input_transcription is not used: its update
-// semantics are not documented yet, so drafts are built from the committed
-// fragments only.
+// On the Gemini API, server_content.interim_input_transcription is not used:
+// its update semantics are not documented yet, so drafts are built from the
+// committed fragments only. Vertex AI (probed 2026-12-09) behaves differently:
+// it sends the turn's text so far as interim_input_transcription, commits the
+// whole turn in one input_transcription without a finished flag, and closes
+// the turn with generation_complete instead of turn_complete; audio_stream_end
+// after real-time audio commits the pending turn the same way.
 
 // liveDrainTimeout bounds how long Receive waits after Finalize for the
 // transcript of the trailing audio. The Live API sends no explicit
@@ -55,6 +59,9 @@ type liveConnectFunc func(ctx context.Context, model string, cfg *genai.LiveConn
 func (p *Provider) connectLive(ctx context.Context, model string, cfg *genai.LiveConnectConfig) (liveSession, error) {
 	if p.liveConnect != nil {
 		return p.liveConnect(ctx, model, cfg)
+	}
+	if p.Vertex != nil {
+		return p.connectVertexLive(ctx, model, cfg)
 	}
 	client, err := genai.NewClient(ctx, &genai.ClientConfig{
 		APIKey:      p.APIKey,
@@ -104,6 +111,7 @@ func (p *Provider) StartDictationStream(ctx context.Context, opts speechkit.Dict
 		language:  liveEventLanguage(opts.Language),
 		sessionID: opts.SessionID,
 		interim:   opts.InterimResults,
+		vertex:    p.Vertex != nil,
 		mimeType:  fmt.Sprintf("audio/pcm;rate=%d", format.SampleRateHz),
 		messages:  make(chan liveMessage, 64),
 		closed:    make(chan struct{}),
@@ -163,7 +171,10 @@ type liveStream struct {
 	language  string
 	sessionID uint64
 	interim   bool
-	mimeType  string
+	// vertex selects Vertex AI's turn shape: interim drafts, one committed
+	// transcript per turn, generation_complete as the turn end.
+	vertex   bool
+	mimeType string
 
 	messages  chan liveMessage
 	closed    chan struct{}
@@ -174,6 +185,7 @@ type liveStream struct {
 
 	segment  uint64
 	text     strings.Builder
+	draft    string // Vertex: the latest interim text of the open turn
 	detected string
 	drainAt  time.Time
 	done     bool
@@ -275,6 +287,9 @@ func (s *liveStream) handle(msg *genai.LiveServerMessage) (speechkit.DictationSt
 		return speechkit.DictationStreamEvent{}, false
 	}
 	content := msg.ServerContent
+	if s.vertex {
+		return s.handleVertex(content)
+	}
 	if tr := content.InputTranscription; tr != nil {
 		s.text.WriteString(tr.Text)
 		if code := strings.TrimSpace(tr.LanguageCode); code != "" {
@@ -299,10 +314,47 @@ func (s *liveStream) handle(msg *genai.LiveServerMessage) (speechkit.DictationSt
 	return speechkit.DictationStreamEvent{}, false
 }
 
+// handleVertex folds one Vertex AI server message into the turn state. The
+// committed transcript replaces the turn's draft; generation_complete (or a
+// turn_complete / finished flag, should Vertex send one) closes the turn,
+// and after Finalize that turn is the last one, as on the Gemini API.
+func (s *liveStream) handleVertex(content *genai.LiveServerContent) (speechkit.DictationStreamEvent, bool) {
+	committed := content.InputTranscription
+	if committed != nil {
+		s.text.WriteString(committed.Text)
+		s.draft = ""
+		if code := strings.TrimSpace(committed.LanguageCode); code != "" {
+			s.detected = code
+		}
+	}
+	if content.GenerationComplete || content.TurnComplete || (committed != nil && committed.Finished) {
+		if s.finalizing.Load() {
+			s.done = true
+		}
+		return s.closeTurn()
+	}
+	interim := content.InterimInputTranscription
+	if interim != nil && interim.Text != "" {
+		s.draft = interim.Text
+	}
+	if s.interim && (committed != nil || interim != nil) {
+		if text := strings.TrimSpace(s.text.String() + s.draft); text != "" {
+			return s.event(text, false), true
+		}
+	}
+	return speechkit.DictationStreamEvent{}, false
+}
+
 // closeTurn emits the pending turn as a final and starts the next segment.
+// A Vertex turn that never got its committed transcript (the drain deadline
+// or the socket ended first) falls back to its latest draft.
 func (s *liveStream) closeTurn() (speechkit.DictationStreamEvent, bool) {
 	text := strings.TrimSpace(s.text.String())
+	if text == "" {
+		text = strings.TrimSpace(s.draft)
+	}
 	s.text.Reset()
+	s.draft = ""
 	if text == "" {
 		return speechkit.DictationStreamEvent{}, false
 	}

@@ -260,7 +260,38 @@ func ProviderCredentialAvailableForProfile(cfg *Config, profile framework.Provid
 		// credentials make a Chirp 3 profile usable.
 		return GoogleSTTServiceAccountPresent(cfg)
 	}
+	if GeminiVertex(cfg) && geminiProfile(profile) && ProviderCredentialTargetForProfile(profile) == "google" {
+		// Gemini on Vertex AI authenticates with the host's Application
+		// Default Credentials, not the Google AI API key.
+		return true
+	}
 	return ProviderCredentialAvailable(cfg, ProviderCredentialTargetForProfile(profile))
+}
+
+// geminiProfile reports whether a Google profile runs on a Gemini model that
+// Vertex AI serves with [providers.google] vertex_*: Gemini Live (Voice
+// Agent), Gemini TTS and Gemini Transcribe. Cloud Text-to-Speech and Cloud
+// Speech-to-Text profiles are not Gemini.
+func geminiProfile(profile framework.ProviderProfile) bool {
+	if framework.NormalizeMode(profile.Mode) == framework.ModeVoiceAgent {
+		return true
+	}
+	switch profile.AdapterKind {
+	case "gemini_tts", "gemini_transcribe":
+		return true
+	}
+	return false
+}
+
+// GeminiVertex reports whether SpeechKit's Gemini consumers (Gemini Live,
+// Gemini TTS, Gemini Transcribe) run on Vertex AI: both [providers.google]
+// vertex_project and vertex_location are set.
+func GeminiVertex(cfg *Config) bool {
+	if cfg == nil {
+		return false
+	}
+	return strings.TrimSpace(cfg.Providers.Google.VertexProject) != "" &&
+		strings.TrimSpace(cfg.Providers.Google.VertexLocation) != ""
 }
 
 func ProviderCredentialStatuses(cfg *Config) []ProviderCredentialStatus {

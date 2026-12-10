@@ -25,6 +25,54 @@ func sessionTimezone(name string) *time.Location {
 	return loc
 }
 
+// spokenLengthRule keeps a spoken answer short enough to listen to: a voice
+// reply cannot be skimmed, and a device without echo cancellation cannot be
+// interrupted by speaking.
+const spokenLengthRule = " Keep every spoken answer short: one to three sentences unless the user asks for detail. " +
+	"Offer more instead of reading out long lists or explanations."
+
+// replyLanguageRule names the language every reply is in: the session
+// language, which is also the language of the session's voice. Without it a
+// request that is only a name or an English word gets an English answer,
+// read out by a voice for another language. The user can still ask for
+// another language.
+func replyLanguageRule(locale string) string {
+	locale = strings.TrimSpace(locale)
+	if !validLocaleTag(locale) {
+		return " Always reply in the language the user speaks."
+	}
+	name := languageName(locale)
+	return " The session language is " + name + ", the language your voice speaks. Always answer in " + name +
+		", also when the user says only a name, a product name or a few words in another language. " +
+		"Answer in another language only when the user explicitly asks you to."
+}
+
+// validLocaleTag reports whether a trimmed locale is a short tag of letters,
+// digits, hyphens and underscores, safe to name in a prompt or a log.
+func validLocaleTag(locale string) bool {
+	return locale != "" && len(locale) <= 35 && strings.Trim(locale, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_") == ""
+}
+
+// languageName names a valid locale for a prompt: "German (de-DE)", or the
+// tag itself for a language without a name here.
+func languageName(locale string) string {
+	base, _, _ := strings.Cut(strings.ReplaceAll(locale, "_", "-"), "-")
+	if n, ok := languageNames[strings.ToLower(base)]; ok {
+		return n + " (" + locale + ")"
+	}
+	return locale
+}
+
+// languageNames covers the release catalogs and the other common speech
+// languages; any other tag is named as it is.
+var languageNames = map[string]string{
+	"ar": "Arabic", "cs": "Czech", "da": "Danish", "de": "German", "el": "Greek", "en": "English",
+	"es": "Spanish", "fi": "Finnish", "fr": "French", "hi": "Hindi", "hu": "Hungarian", "it": "Italian",
+	"ja": "Japanese", "ko": "Korean", "nb": "Norwegian", "nl": "Dutch", "no": "Norwegian", "pl": "Polish",
+	"pt": "Portuguese", "ro": "Romanian", "ru": "Russian", "sv": "Swedish", "tr": "Turkish", "uk": "Ukrainian",
+	"zh": "Chinese",
+}
+
 // appendSessionContext adds what a server-prompted session cannot know on
 // its own: the current local date and time, and, when the session has no
 // tools, that it must not announce checks or actions it cannot perform.
@@ -43,10 +91,8 @@ func appendSessionContext(prompt string, now time.Time, timezone, locale string,
 	b.WriteString(" (")
 	b.WriteString(loc.String())
 	b.WriteString("). Use it for questions about the time, date or day.")
-	if locale = strings.TrimSpace(locale); locale != "" && len(locale) <= 35 && strings.Trim(locale, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_") == "" {
-		b.WriteString(" The session language is " + locale + ".")
-	}
-	b.WriteString(" Always reply in the language the user actually speaks, whatever this clock's region.")
+	b.WriteString(replyLanguageRule(locale))
+	b.WriteString(spokenLengthRule)
 	if !hasTools {
 		b.WriteString("\nYou have no tools in this conversation: you cannot look anything up, check devices or take actions. " +
 			"Never say that you will check, look up, do or come back to something. Answer directly from your own knowledge, " +

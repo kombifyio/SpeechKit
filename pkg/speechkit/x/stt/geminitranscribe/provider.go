@@ -5,7 +5,9 @@
 // clips need no File API upload. Live dictation
 // ([speechkit.DictationStreamProvider]) streams on gemini-3.5-transcribe-live
 // over the Gemini Live API. It is an opt-in bring-your-own-key provider and
-// needs a Gemini API key and public https egress.
+// needs a Gemini API key and public https egress. With [Vertex] both paths
+// run on Vertex AI in a Google Cloud project with OAuth credentials instead
+// of the key.
 //
 // Stability: Experimental — may change in any release.
 package geminitranscribe
@@ -76,7 +78,10 @@ type Provider struct {
 	APIKey  string
 	Model   string
 	// Mode is sent as transcription_config.mode; empty means ModeSmart.
-	Mode       Mode
+	Mode Mode
+	// Vertex, when set, runs both paths on Vertex AI; APIKey is then not
+	// used.
+	Vertex     *Vertex
 	Validation netsec.ValidationOptions
 	client     *http.Client
 	// liveConnect replaces the Gemini Live dial in tests.
@@ -89,6 +94,9 @@ type Options struct {
 	APIKey string
 	// Model is the Gemini model. Empty selects [DefaultModel].
 	Model string
+	// Vertex, when set, runs the provider on Vertex AI instead of the Gemini
+	// API.
+	Vertex *Vertex
 }
 
 // New creates a Gemini Transcribe provider. Zero Options values select the
@@ -103,6 +111,11 @@ func New(opts Options) *Provider {
 		APIKey:  opts.APIKey,
 		Model:   model,
 		Mode:    ModeSmart,
+	}
+	if opts.Vertex != nil {
+		v := *opts.Vertex
+		v.Project, v.Location = strings.TrimSpace(v.Project), strings.TrimSpace(v.Location)
+		p.Vertex = &v
 	}
 	p.client = netsec.NewSafeHTTPClient(netsec.ClientOptions{Timeout: 30 * time.Second, DialValidation: &p.Validation})
 	return p
@@ -165,22 +178,27 @@ func (p *Provider) endpoint(path string) (string, error) {
 // sent inline with opts.Model, else the configured Model. The requested
 // language and language hints become language_codes and keyterms become
 // custom_vocabulary. The response carries no language, so the result
-// Language echoes the requested locale or "multi".
+// Language echoes the requested locale or "multi". With [Provider.Vertex]
+// the request goes to Vertex AI generateContent instead of the Gemini API
+// Interactions endpoint.
 func (p *Provider) Transcribe(ctx context.Context, audio []byte, opts stt.TranscribeOpts) (*stt.Result, error) {
-	endpoint, err := p.endpoint("interactions")
-	if err != nil {
-		return nil, fmt.Errorf("gemini endpoint: %w", err)
-	}
-
 	model := p.Model
 	if opts.Model != "" {
 		model = opts.Model
+	}
+	resolved := stt.ResolveTranscribeOptions("gemini", "stt.gemini.transcribe", opts, nil, nil)
+	if p.Vertex != nil {
+		return p.transcribeVertex(ctx, audio, model, resolved)
+	}
+
+	endpoint, err := p.endpoint("interactions")
+	if err != nil {
+		return nil, fmt.Errorf("gemini endpoint: %w", err)
 	}
 	mode := p.Mode
 	if mode == "" {
 		mode = ModeSmart
 	}
-	resolved := stt.ResolveTranscribeOptions("gemini", "stt.gemini.transcribe", opts, nil, nil)
 	requestBody := interactionRequest{
 		Model: model,
 		Input: []inputStep{{
@@ -334,8 +352,12 @@ func (p *Provider) Name() string {
 }
 
 // Health issues an authenticated GET /v1beta/models/{model}; a transport
-// failure or non-200 status is returned as the error.
+// failure or non-200 status is returned as the error. On Vertex it checks
+// that the credentials mint a token.
 func (p *Provider) Health(ctx context.Context) error {
+	if p.Vertex != nil {
+		return p.vertexHealth(ctx)
+	}
 	endpoint, err := p.endpoint("models/" + url.PathEscape(p.Model))
 	if err != nil {
 		return fmt.Errorf("gemini endpoint: %w", err)

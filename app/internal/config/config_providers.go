@@ -216,7 +216,31 @@ type GoogleProviderConfig struct {
 	// data residency is controlled at the Google Cloud project level. Both the
 	// project region AND this field must match for the audit event to be
 	// accurate. See docs/compliance/byok-gemini-region-pinning.md.
+	// VertexLocation, not this field, decides where Vertex sessions run.
 	Region string `toml:"region"`
+	// VertexProject and VertexLocation move SpeechKit's Gemini consumers
+	// (Gemini Live for the Voice Agent provider "google", Gemini TTS and
+	// Gemini Transcribe) from the Gemini API to Vertex AI in this Google Cloud
+	// project and location, e.g. "my-project" and "eu". The project's Cloud
+	// Billing account pays, and Application Default Credentials authenticate
+	// (on Cloud Run the runtime account, which needs roles/aiplatform.user in
+	// the project): no Gemini consumer then reads the key in APIKeyEnv. Both
+	// set selects Vertex; both empty keeps the Gemini API with that key. The
+	// SpeechKit server wires Vertex; with both set, missing credentials
+	// disable the Gemini consumer (with a startup note) and never fall back to
+	// the key, and a desktop host, which has no Vertex wiring, builds no
+	// Gemini speech. Cloud
+	// Text-to-Speech (no Gemini TTS model) and Cloud Speech-to-Text keep their
+	// own keys. The location must serve the models: on 2026-12-09 "eu" served
+	// gemini-3.8-live, gemini-3.8-flash-tts and gemini-3.5-transcribe(-live),
+	// "europe-west4" none of the latter three.
+	VertexProject  string `toml:"vertex_project"`
+	VertexLocation string `toml:"vertex_location"`
+	// VertexLiveModel is the Live model Vertex serves every Gemini Live
+	// dialogue session, e.g. "gemini-3.8-live": Vertex does not serve every
+	// Gemini API Live model (gemini-4-live is Gemini API only). Empty keeps the
+	// requested model. Translation sessions keep theirs.
+	VertexLiveModel string `toml:"vertex_live_model"`
 }
 
 type DeepgramProviderConfig struct {

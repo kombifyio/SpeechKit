@@ -449,6 +449,18 @@ func (a *Adapter) Run(parent context.Context) {
 			return
 		}
 	}
+	// A Box names an Aura voice for its locale. When the account's model
+	// selects another realtime provider, that provider never receives an id it
+	// does not know: Gemini Live speaks with its prebuilt voice of the same
+	// gender, the others with their own default voice.
+	if strings.HasPrefix(strings.ToLower(strings.TrimSpace(start.Voice)), "aura-") {
+		switch normalizeProviderName(start.Provider) {
+		case "gemini":
+			start.Voice = geminiVoiceForAura(start.Voice)
+		case "openai", "gpt-live", "foundry-gpt-live", "xai", "assemblyai":
+			start.Voice = ""
+		}
+	}
 	cfg, err := a.resolvePersonaConfig(&start, personaFromPref)
 	if err != nil {
 		a.sendFatalError(ctx, "persona_unresolved", "The voice persona could not be resolved.")

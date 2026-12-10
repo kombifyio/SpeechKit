@@ -385,8 +385,16 @@ func buildTTSRouter(cfg *config.Config) (*tts.Router, bool, []string) {
 
 	// Resolve config → enabled-provider opts (shared with the Device-Target via
 	// ttswiring), then delegate the actual router assembly + model_selection
-	// pinning to the shared tts.BuildRouter SSOT.
-	enabled, preNotes := ttswiring.ResolveEnabledProviders(cfg)
+	// pinning to the shared tts.BuildRouter SSOT. With [providers.google]
+	// vertex_* set, Gemini speech authenticates with the shared Application
+	// Default Credentials instead of the Google AI API key.
+	var auth ttswiring.Auth
+	if config.GeminiVertex(cfg) {
+		if _, err := googleVertexCredentials(); err == nil {
+			auth.GoogleVertexToken = googleVertexToken
+		}
+	}
+	enabled, preNotes := ttswiring.ResolveEnabledProvidersWithAuth(cfg, auth)
 
 	router, ok, notes := tts.BuildRouter(tts.Strategy(strings.TrimSpace(cfg.TTS.Strategy)), enabled)
 	notes = append(notes, preNotes...)

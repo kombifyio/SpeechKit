@@ -628,6 +628,22 @@ func (b *deepgramLiveBridge) SupportsLiveKitTransport() bool { return true }
 // NoteThinkRefusal forwards a final denial of the think route to the provider (see deepgram.Provider.NoteThinkRefusal).
 func (b *deepgramLiveBridge) NoteThinkRefusal(code string) { b.inner.NoteThinkRefusal(code) }
 
+// SwitchSpeakLanguage moves the session's Aura voice to the locale's language (UpdateSpeak) and adds the
+// instruction to the agent's prompt (UpdatePrompt adds, never replaces).
+func (b *deepgramLiveBridge) SwitchSpeakLanguage(ctx context.Context, locale, instruction string) (string, error) {
+	voice, err := b.inner.UpdateSpeakLanguage(ctx, locale)
+	if errors.Is(err, deepgram.ErrSpeakLanguageUnsupported) {
+		return "", vsserver.ErrSpeakLanguageUnsupported
+	}
+	if err != nil {
+		return "", err
+	}
+	if err := b.inner.AppendPrompt(ctx, instruction); err != nil {
+		return "", err
+	}
+	return voice, nil
+}
+
 func (b *deepgramLiveBridge) UpdateInstructions(ctx context.Context, cfg vsserver.LiveConfigFrame) error {
 	return b.inner.UpdateInstructions(ctx, live.LiveConfig{
 		FrameworkPrompt:  cfg.SystemPrompt,

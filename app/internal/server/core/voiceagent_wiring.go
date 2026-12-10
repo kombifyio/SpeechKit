@@ -451,12 +451,8 @@ func buildProviderFactory(ctx context.Context, cfg *config.Config, app *App, pro
 		if !cfg.Providers.Google.Enabled && config.EffectiveVoiceAgentProvider(cfg) != ProviderGemini {
 			return nil, "unavailable: Google is an opt-in provider and [providers.google] is not enabled", errors.New("voiceagent: gemini live requires [providers.google] enabled = true")
 		}
-		apiKey := resolveRealtimeAPIKey(cfg, provider)
-		status := "ready (gemini)"
-		if apiKey == "" {
-			status = "degraded: no Google API key; Gemini Live sessions will fail at upgrade"
-		}
-		return &geminiProviderFactory{region: cfg.Providers.Google.Region}, status, nil
+		factory, status := newGeminiProviderFactory(cfg)
+		return factory, status, nil
 
 	case ProviderOpenAI:
 		apiKey := resolveRealtimeAPIKey(cfg, provider)

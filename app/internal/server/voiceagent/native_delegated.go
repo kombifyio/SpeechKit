@@ -63,7 +63,7 @@ func delegatedNativeProvider(provider string) bool {
 
 func applyNativeDelegation(cfg *LiveConfigFrame, provider string) {
 	cfg.NativeClientDelegation = false
-	prompt := "\n\nYou are the user's Companion. Speak naturally and concisely in the user's language. Answer ordinary conversation directly. Only call " + nativeCompanionTool + " when personal account data, memory, homelab/device state or actions are needed. If a tool returns \"" + nativeInterruptedResult + "\", the user interrupted: say nothing and listen."
+	prompt := "\n\nYou are the user's Companion. Speak naturally." + replyLanguageRule(cfg.Locale) + spokenLengthRule + " Answer ordinary conversation directly. Only call " + nativeCompanionTool + " when personal account data, memory, homelab/device state or actions are needed. If a tool returns \"" + nativeInterruptedResult + "\", the user interrupted: say nothing and listen."
 	// Gemini 4 Live (with thinking enabled) and legacy extended-thinking Live models reject blocking tools, and Gemini calls non-blocking natively.
 	behavior := "blocking"
 	if provider == "gemini" {
@@ -175,6 +175,8 @@ func (p *registeredNativeProvider) delegateTurns(message *LiveMessage) bool {
 			go p.startBackgroundTask(p.ctx, call)
 		case (call.Name == nativeWikiSearchTool || call.Name == nativeWikiReadTool) && p.binding.wikiToolsAvailable():
 			go p.answerWiki(call)
+		case call.Name == replyLanguageTool && p.switchesSpeakLanguage():
+			go p.answerReplyLanguage(call)
 		default:
 			remaining = append(remaining, call)
 		}
@@ -531,6 +533,30 @@ func (p *registeredNativeProvider) answerWiki(call ToolCall) {
 		frame.Scheduling = string(live.ToolResponseSchedulingWhenIdle)
 	}
 	_ = responder.SendToolResponse(frame)
+}
+
+// switchesSpeakLanguage reports whether the vendor's voice can follow a requested language (replyLanguageTool).
+func (p *registeredNativeProvider) switchesSpeakLanguage() bool {
+	_, ok := p.LiveProviderAdapter.(LiveSpeakLanguageSwitcher)
+	return ok
+}
+
+// answerReplyLanguage switches the vendor's voice to the language the user asked for and returns the result to
+// the vendor. The voice changes before the result goes back, so the answer that follows is spoken by it.
+func (p *registeredNativeProvider) answerReplyLanguage(call ToolCall) {
+	p.mu.Lock()
+	ctx, closed, sessionID := p.ctx, p.closed, p.sessionID
+	p.mu.Unlock()
+	responder, ok := p.LiveProviderAdapter.(LiveToolResponder)
+	switcher, switches := p.LiveProviderAdapter.(LiveSpeakLanguageSwitcher)
+	if closed || ctx == nil || !ok || !switches {
+		return
+	}
+	response := switchReplyLanguage(ctx, switcher, sessionID, call.Args)
+	if ctx.Err() != nil {
+		return
+	}
+	_ = responder.SendToolResponse(ToolResponseFrame{ID: call.ID, Name: call.Name, Response: response})
 }
 
 // wikiRequestBody validates the model's arguments and builds the endpoint's JSON request.
