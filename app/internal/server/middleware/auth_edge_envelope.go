@@ -11,6 +11,7 @@ import (
 	"errors"
 	"net/http"
 	"os"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -56,6 +57,8 @@ const (
 	edgeEnvelopeDomain    = "speechkit.edge_auth.v2"
 	edgeEnvelopeVersionV3 = "v3"
 	edgeEnvelopeDomainV3  = "speechkit.edge_auth.v3"
+	edgeEnvelopeVersionV4 = "v4"
+	edgeEnvelopeDomainV4  = "speechkit.edge_auth.v4"
 	edgeNonceMaxLen       = 128
 	edgeDeviceIDMaxLen    = 128
 
@@ -114,13 +117,20 @@ func verifyEdgeEnvelope(r *http.Request, keys []EdgeKey, replay *edgeReplayGuard
 	if signature == "" || keyID == "" || ts == "" || nonce == "" || len(nonce) > edgeNonceMaxLen || signedPath == "" || userID == "" || orgID == "" || replay == nil {
 		return Identity{}, false
 	}
-	// v3 binds the device; v2 binds none, and a device header beside a v2
-	// envelope is unsigned and therefore ignored.
+	// v4 is scoped to the hosted voice data plane and signs a device slot
+	// even when no device was resolved. Older envelopes retain their payload.
 	deviceID := ""
-	presented, ok := strings.CutPrefix(signature, edgeEnvelopeVersionV3+"=")
+	presented, continuity := strings.CutPrefix(signature, edgeEnvelopeVersionV4+"=")
+	if continuity && (!voiceContinuityRoute(r) || (role != "" && role != "anonymous")) {
+		return Identity{}, false
+	}
+	ok := continuity
+	if !continuity {
+		presented, ok = strings.CutPrefix(signature, edgeEnvelopeVersionV3+"=")
+	}
 	if ok {
 		deviceID = strings.TrimSpace(r.Header.Get(EdgeDeviceIDHeader))
-		if !validEdgeDeviceID(deviceID) {
+		if (!continuity || deviceID != "") && !validEdgeDeviceID(deviceID) {
 			return Identity{}, false
 		}
 	} else {
@@ -147,6 +157,9 @@ func verifyEdgeEnvelope(r *http.Request, keys []EdgeKey, replay *edgeReplayGuard
 		return Identity{}, false
 	}
 	payload := edgeEnvelopePayload(keyID, r.Method, signedPath, userID, orgID, plan, role, deviceID, ts, nonce)
+	if continuity {
+		payload = voiceContinuityPayload(keyID, r.Method, signedPath, userID, orgID, plan, role, deviceID, ts, nonce)
+	}
 	if !hmacEqual([]byte(presented), []byte(signEdgePayload(secret, payload))) {
 		return Identity{}, false
 	}
@@ -155,7 +168,7 @@ func verifyEdgeEnvelope(r *http.Request, keys []EdgeKey, replay *edgeReplayGuard
 	if !replay.claim(keyID+"\x00"+nonce, time.Unix(secs, 0).Add(edgeHMACMaxSkew), now) {
 		return Identity{}, false
 	}
-	return Identity{UserID: userID, OrgID: orgID, Plan: plan, Role: role, DeviceID: deviceID, Source: "edge_hmac"}, true
+	return Identity{UserID: userID, OrgID: orgID, Plan: plan, Role: role, DeviceID: deviceID, Source: "edge_hmac", VoiceInDoubt: continuity}, true
 }
 
 // edgeEnvelopePayload is the v2 payload for an empty deviceID and the v3
@@ -240,4 +253,28 @@ func SignEdgeEnvelope(r *http.Request, key EdgeKey, id Identity, signedAt time.T
 	payload := edgeEnvelopePayload(key.ID, r.Method, signedPath, id.UserID, id.OrgID, id.Plan, id.Role, id.DeviceID, ts, nonce)
 	r.Header.Set(EdgeAuthSignatureHeader, version+"="+signEdgePayload(key.Secret, payload))
 	return nil
+}
+
+var voiceTicketPath = regexp.MustCompile(`^/v1/(voiceagent|dictation/stream)/sessions/[A-Za-z0-9_-]{1,128}/ws$`)
+
+func voiceContinuityRoute(r *http.Request) bool {
+	path := strings.TrimPrefix(r.URL.EscapedPath(), "/api")
+	switch r.Method {
+	case http.MethodPost:
+		switch path {
+		case "/v1/voiceagent/sessions", "/v1/dictation/stream/sessions", "/v1/dictation/transcribe", "/v1/audio/transcriptions":
+			return true
+		}
+	case http.MethodGet:
+		switch path {
+		case "/v1/words", "/v1/customization/vocabulary":
+			return !r.URL.Query().Has("scope") && !r.URL.Query().Has("scope_key")
+		}
+		return voiceTicketPath.MatchString(path) && strings.EqualFold(r.Header.Get("Upgrade"), "websocket")
+	}
+	return false
+}
+
+func voiceContinuityPayload(keyID, method, path, userID, orgID, plan, role, deviceID, ts, nonce string) string {
+	return strings.Join([]string{edgeEnvelopeDomainV4, keyID, strings.ToUpper(method), path, userID, orgID, plan, role, deviceID, ts, nonce}, "\n")
 }

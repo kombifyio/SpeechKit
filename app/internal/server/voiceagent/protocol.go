@@ -62,10 +62,10 @@ const (
 	MsgError            = "error"
 	MsgSessionEnd       = "session_end"
 	MsgPong             = "pong"
-	// MsgWakeVerified and MsgWakeRejected answer a start frame that carries a
-	// wake candidate, before any provider connects.
+	// MsgWakeVerified answers a start frame that carries a wake candidate,
+	// before any provider connects. A wake candidate is
+	// never dropped, so the server no longer sends wake_rejected.
 	MsgWakeVerified = "wake_verified"
-	MsgWakeRejected = "wake_rejected"
 )
 
 // Provider-neutral event types surfaced on JSON frames as event_type and
@@ -138,9 +138,10 @@ type StartFrame struct {
 	// Wake marks a session a device opened on a wake word candidate. The
 	// device runs its detector at a low cutoff and sends its pre-roll and
 	// the following speech as soon as the server reports state "verifying";
-	// the server verifies the phrase on that audio before any provider
-	// connects, then answers wake_verified (and continues as a normal
-	// session) or wake_rejected (session ends, nothing billed). Ignored for
+	// the server checks the phrase on that audio before any provider
+	// connects and answers wake_verified. The device already cued listening,
+	// so the session always continues: the check only
+	// cuts a matched phrase off the audio the provider hears. Ignored for
 	// LiveKit media and on servers without a wake verifier.
 	Wake *WakeCandidate `json:"wake,omitempty"`
 }
@@ -157,14 +158,11 @@ type WakeCandidate struct {
 	PrerollMs int `json:"preroll_ms,omitempty"`
 }
 
-// WakeResultFrame is wake_verified or wake_rejected. Phrase is the
-// canonical id the server matched; clients and routing may act on it.
+// WakeResultFrame is wake_verified. Phrase is the canonical id of the
+// candidate; clients and routing may act on it.
 type WakeResultFrame struct {
 	Type   string `json:"type"`
 	Phrase string `json:"phrase,omitempty"`
-	// Reason on wake_rejected: "no_match" (the phrase was not heard) or
-	// "no_audio" (too little audio arrived to decide).
-	Reason string `json:"reason,omitempty"`
 }
 
 type ConversationControlStart struct {
@@ -337,7 +335,7 @@ func ErrorRemediation(code string) string { return errorRemediation[code] }
 type SessionEndFrame struct {
 	Type string `json:"type"` // "session_end"
 	EventFrameFields
-	Reason string `json:"reason"` // "idle" | "go_away" | "client" | "error" | "shutdown" | "max_duration" | "authorization_expired" | "wake_rejected"
+	Reason string `json:"reason"` // "idle" | "go_away" | "client" | "error" | "shutdown" | "max_duration" | "authorization_expired"
 }
 
 type PongFrame struct {

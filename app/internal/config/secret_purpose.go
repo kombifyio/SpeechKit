@@ -8,14 +8,14 @@ import (
 	"strings"
 )
 
-// Cloud credential identities. They live here, not in the desktop's
+// kombify Cloud credential identities. They live here, not in the desktop's
 // cloudauth package, because config is part of the public OSS export and must
 // not import desktop-only packages; cloudauth defines its names from these.
 const (
 	// CloudSessionSecretName is the credential-store entry holding the
-	// signed-in Cloud session (refresh token included).
+	// signed-in kombify Cloud session (refresh token included).
 	CloudSessionSecretName = "SPEECHKIT_CLOUD_SESSION"
-	// CloudBearerSecretName is the credential name the Cloud server
+	// CloudBearerSecretName is the credential name the kombify Cloud server
 	// target resolves its bearer from.
 	CloudBearerSecretName = "KOMBIFY_CLOUD_TOKEN"
 	// CloudServerURLEnv is the retired endpoint override name. It is not
@@ -30,7 +30,7 @@ const (
 // environment and Doppler; a purpose narrows which names may be looked up
 // and where the value may be sent, so a name that arrives with a
 // control-plane request can never select an unrelated credential (the
-// Cloud refresh token, a provider API key, AWS_SECRET_ACCESS_KEY).
+// kombify Cloud refresh token, a provider API key, AWS_SECRET_ACCESS_KEY).
 type SecretPurpose int
 
 const (
@@ -136,7 +136,7 @@ func CheckSecretBinding(purpose SecretPurpose, name, targetURL string) error {
 	}
 	if strings.EqualFold(n, CloudBearerSecretName) {
 		if purpose != SecretPurposeServerBearer || !IsKombifyCloudURL(targetURL) {
-			return fmt.Errorf("%w: %q is only sent to Cloud", ErrSecretNameNotAllowed, n)
+			return fmt.Errorf("%w: %q is only sent to kombify Cloud", ErrSecretNameNotAllowed, n)
 		}
 	}
 	return nil

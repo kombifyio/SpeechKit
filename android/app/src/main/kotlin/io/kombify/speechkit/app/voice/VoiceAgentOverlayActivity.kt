@@ -206,7 +206,6 @@ class VoiceAgentOverlayActivity : ComponentActivity() {
                         localReady = { false },
                         target = StoredVoiceAgentTarget(applicationContext).read(current.profile),
                         localHandoff = null,
-                        recoverUnauthorized = { failed -> current.voiceRenewalProfiles.recoverUnauthorized(failed) },
                     )
                 }
             },
@@ -634,7 +633,11 @@ private fun VoiceAgentOverlayContent(
                 when (stage) {
                     OverlayStage.RECOVERY -> OverlayRecoveryBody(
                         needsSetup = needsSetup,
-                        errorText = state.error,
+                        // A passing outage (also an authorization renewed in the background) shows the
+                        // generic text, never the server's sentence about signing in again.
+                        errorText = state.error.takeUnless {
+                            state.errorClass == io.kombify.speechkit.net.VoiceErrorClass.OUTAGE
+                        },
                         onOpenSettings = onOpenSettings,
                         onRetry = onRetry,
                         onDismiss = onDismiss,

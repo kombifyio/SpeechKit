@@ -243,7 +243,7 @@ var adminAuthErrorHTML = `<!doctype html>
     <header class="topbar">
       <div class="mark" aria-hidden="true">SK</div>
       <div>
-        <p class="kicker">SpeechKit</p>
+        <p class="kicker">kombify SpeechKit</p>
         <h1>SpeechKit Admin Sign-In Required</h1>
       </div>
     </header>

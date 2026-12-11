@@ -111,7 +111,7 @@ func classifyOutcome(d *dialogStats, endReason string) string {
 	switch {
 	case d.answered.Load() > 0:
 		return OutcomeAnswered
-	case !d.startAccepted.Load() || endReason == "wake_rejected":
+	case !d.startAccepted.Load():
 		return OutcomeStandbyExpired
 	case failure != "" || !d.providerConnected.Load():
 		return OutcomeProviderFailed

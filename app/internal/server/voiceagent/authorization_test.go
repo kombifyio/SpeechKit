@@ -298,3 +298,38 @@ func TestProviderReadinessTimeoutEndsAndReleasesSession(t *testing.T) {
 		t.Fatal("stalled session was not released")
 	}
 }
+
+func TestVoiceContinuityMintsWithNoBudgetOrPrivateBinding(t *testing.T) {
+	manager := mustManager(t, Options{})
+	handler := &Handler{manager: manager, requireVoiceBudget: true}
+	mint := func(inDoubt bool) *httptest.ResponseRecorder {
+		r := httptest.NewRequest(http.MethodPost, "/v1/voiceagent/sessions",
+			strings.NewReader(`{"provider":"kombify-agent","ai_session_id":"private-chat","target_agent_id":"private-agent","locale":"de"}`))
+		r = r.WithContext(middleware.InjectIdentityForTest(r.Context(), middleware.Identity{
+			UserID: "auth0|voice-owner", OrgID: "default", Source: "edge_hmac", VoiceInDoubt: inDoubt,
+		}))
+		w := httptest.NewRecorder()
+		handler.createSession(w, r)
+		return w
+	}
+	if w := mint(false); w.Code != http.StatusForbidden {
+		t.Fatalf("ordinary hosted admission without a budget got %d: %s", w.Code, w.Body)
+	}
+	w := mint(true)
+	if w.Code != http.StatusCreated {
+		t.Fatalf("voice continuity admission got %d: %s", w.Code, w.Body)
+	}
+	var reply createSessionResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &reply); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { manager.Remove(reply.SessionID) })
+	session, err := manager.Get(reply.SessionID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !session.Owner.VoiceInDoubt || session.AISessionID != "" || session.AgentAuthority != nil || session.ModeAuthority != nil ||
+		session.VoiceBudget.ReservationID != "" || manager.VerifyTicket(reply.SessionID, reply.Ticket) != nil {
+		t.Fatal("continuity did not mint an isolated, ticketed session")
+	}
+}

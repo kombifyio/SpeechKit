@@ -28,6 +28,9 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 
 /** Panel FSM states. See [VoicePanelController] for the transition map. */
 sealed interface VoicePanelState {
@@ -269,6 +272,13 @@ class VoicePanelController(
 
     private fun startDictation() {
         _state.value = VoicePanelState.Connecting
+        // Capture is the primitive (golden rule 1): the microphone opens on the
+        // press, and its frames wait until the session that takes them has
+        // started, also while a bearer is renewed or the hosted mint answers.
+        hasSpokenInSegment = false
+        lastActivityAtMs = SystemClock.elapsedRealtime()
+        val held = startHeldCapture()
+        val capture = captureJob
         openingJob = scope.launch {
             val options = DictationSegmentOptions(language = _language.value)
             if (session != null && sessionOptions != options) releaseSession()
@@ -284,6 +294,7 @@ class VoicePanelController(
                 }
                 .getOrElse { error ->
                     if (error is CancellationException) throw error
+                    stopHeldCapture(capture)
                     VoiceLog.w(VoiceLog.DICTATION, "voice panel session open failed", error)
                     // A plan denial is not a hiccup: retrying cannot change it.
                     // The panel offers the plans page instead.
@@ -291,7 +302,10 @@ class VoicePanelController(
                     // SpeechKit names the reason class of its own refusals (the
                     // stream cap is a limit, a 503 an outage): the panel says that,
                     // never the server's English sentence.
-                    val errorClass = (error as? SpeechKitApiException)?.errorClass
+                    // A bearer that could not be renewed is never the person's to fix.
+                    val errorClass = (error as? SpeechKitApiException)?.let { failure ->
+                        (failure.errorClass ?: VoiceErrorClass.OUTAGE.takeIf { failure.httpStatus == 401 })?.shown()
+                    }
                     _state.value = VoicePanelState.Error(
                         code = planCode
                             ?: errorClass?.let(::classPanelCode)
@@ -304,18 +318,25 @@ class VoicePanelController(
                     return@launch
                 }
 
-            // Sequence startSegment -> capture in ONE coroutine: two racing
-            // launches could enqueue PCM before the start frame (same rule as
-            // the dev screen's pipeline).
+            // The system recognizer records the microphone itself and takes no
+            // PCM: release ours before it starts (the held frames cannot reach it).
+            if (open.capturesOwnAudio && captureJob === capture) {
+                capture?.cancelAndJoin()
+                captureJob = null
+            }
+            // Sequence startSegment -> held frames -> live frames: the session
+            // never gets PCM before its start frame (same rule as the dev
+            // screen's pipeline).
             try {
                 open.startSegment(sessionOptions ?: options)
             } catch (error: CancellationException) {
                 throw error
             } catch (error: Exception) {
                 VoiceLog.w(VoiceLog.DICTATION, "voice panel segment start failed", error)
+                stopHeldCapture(capture)
                 if (session === open) releaseSession()
                 val planCode = planDenialCode(error)
-                val errorClass = (error as? SpeechKitApiException)?.errorClass
+                val errorClass = (error as? SpeechKitApiException)?.errorClass?.shown()
                 _state.value = VoicePanelState.Error(
                     code = planCode
                         ?: errorClass?.let(::classPanelCode)
@@ -331,8 +352,10 @@ class VoicePanelController(
             // A recognizer can report an open/start failure as an event before
             // startSegment returns. Keep that host error instead of replacing
             // it with Listening.
-            if (state.value !is VoicePanelState.Connecting) return@launch
-            hasSpokenInSegment = false
+            if (state.value !is VoicePanelState.Connecting) {
+                stopHeldCapture(capture)
+                return@launch
+            }
             lastDraftText = ""
             editorDraftText = ""
             editorLeadingSpace = null
@@ -358,31 +381,72 @@ class VoicePanelController(
                 }
                 return@launch
             }
-            captureJob = scope.launch {
-                runCatching {
-                    audioCapture.frames().collect { pcm ->
-                        val level = dictationPcmLevel(pcm)
-                        _inputLevel.value = level
-                        if (level >= SPEECH_LEVEL_THRESHOLD) {
-                            hasSpokenInSegment = true
-                            lastActivityAtMs = SystemClock.elapsedRealtime()
-                        }
-                        open.sendAudio(pcm)
-                    }
-                }.onFailure { error ->
-                    _inputLevel.value = 0f
-                    if (error is CancellationException) throw error
-                    VoiceLog.w(VoiceLog.AUDIO, "voice panel capture failed", error)
-                    abandonComposingText()
-                    _state.value = VoicePanelState.Error(
-                        code = ERROR_AUDIO_CAPTURE,
-                        message = error.message ?: "audio capture failed",
-                        retryable = true,
-                    )
-                }
-                _inputLevel.value = 0f
-            }
+            attachHeldCapture(held, open)
         }
+    }
+
+    /** Frames captured before the session that takes them has started. */
+    private class HeldCapture {
+        val lock = Mutex()
+        val frames = ArrayList<ByteArray>()
+        var bytes = 0
+        var sink: StreamingSttSession? = null
+    }
+
+    private fun startHeldCapture(): HeldCapture {
+        val held = HeldCapture()
+        captureJob?.cancel()
+        captureJob = scope.launch {
+            runCatching {
+                audioCapture.frames().collect { pcm ->
+                    val level = dictationPcmLevel(pcm)
+                    _inputLevel.value = level
+                    if (level >= SPEECH_LEVEL_THRESHOLD) {
+                        hasSpokenInSegment = true
+                        lastActivityAtMs = SystemClock.elapsedRealtime()
+                    }
+                    val sink = held.lock.withLock {
+                        val target = held.sink
+                        if (target == null && held.bytes + pcm.size <= MAX_HELD_BYTES) {
+                            held.frames += pcm.copyOf()
+                            held.bytes += pcm.size
+                        }
+                        target
+                    }
+                    sink?.sendAudio(pcm)
+                }
+            }.onFailure { error ->
+                _inputLevel.value = 0f
+                if (error is CancellationException) throw error
+                VoiceLog.w(VoiceLog.AUDIO, "voice panel capture failed", error)
+                abandonComposingText()
+                _state.value = VoicePanelState.Error(
+                    code = ERROR_AUDIO_CAPTURE,
+                    message = error.message ?: "audio capture failed",
+                    retryable = true,
+                )
+            }
+            _inputLevel.value = 0f
+        }
+        return held
+    }
+
+    /** Sends the held frames to [open] after its segment started, then every live frame. */
+    private suspend fun attachHeldCapture(held: HeldCapture, open: StreamingSttSession) {
+        held.lock.withLock {
+            held.frames.forEach { open.sendAudio(it) }
+            held.frames.clear()
+            held.bytes = 0
+            held.sink = open
+        }
+    }
+
+    /** Ends a capture whose session never started; a newer press keeps its own. */
+    private fun stopHeldCapture(capture: Job?) {
+        if (capture == null || captureJob !== capture) return
+        capture.cancel()
+        captureJob = null
+        _inputLevel.value = 0f
     }
 
     private fun startSilenceWatchdog() {
@@ -660,6 +724,9 @@ class VoicePanelController(
 
     companion object {
         private const val SPEECH_LEVEL_THRESHOLD = 0.14f
+
+        /** At most one minute of 16 kHz mono PCM16 waits for a session to start. */
+        private const val MAX_HELD_BYTES = 16_000 * 2 * 60
         /** Stay active across short thinking pauses; auto-stop cleanly on a longer pause. */
         private const val SILENCE_AFTER_SPEECH_MS = 4_500L
         /** Auto-stop when the mic was opened but no speech ever arrived. */
@@ -690,7 +757,8 @@ class VoicePanelController(
             VoiceErrorClass.OUTAGE -> ERROR_OUTAGE
             VoiceErrorClass.RIGHT -> ERROR_RIGHT
             VoiceErrorClass.CONSENT -> ERROR_CONSENT
-            VoiceErrorClass.EXPIRED -> ERROR_EXPIRED
+            // Never an expired or sign-in text for voice (VoiceErrorClass.shown).
+            VoiceErrorClass.EXPIRED -> ERROR_OUTAGE
         }
 
         /** Whether [code] is one of the plan denial codes: the panel offers the plans page, not a retry. */

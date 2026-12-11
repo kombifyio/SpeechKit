@@ -15,13 +15,11 @@ import io.kombify.speechkit.shortcuts.ShortcutResolver
 import io.kombify.speechkit.app.companion.BinderCoinstallTurnTransport
 import io.kombify.speechkit.app.companion.CoinstallTurnClient
 import io.kombify.speechkit.app.companion.CompanionProvisioner
-import io.kombify.speechkit.app.companion.recoverCloudSession
 import io.kombify.speechkit.app.companion.voiceRenewalProfile
 import io.kombify.speechkit.app.build.ShippedDefaults
 import io.kombify.speechkit.domain.ConnectionProfile
 import io.kombify.speechkit.domain.ConnectionProfileSource
 import io.kombify.speechkit.net.VoiceRenewalProfileSource
-import io.kombify.speechkit.assistant.intent.CloudSessionRecovery
 import io.kombify.speechkit.assistant.intent.CompanionTurnExecutor
 import io.kombify.speechkit.assistant.intent.LocalTextExecutor
 import io.kombify.speechkit.assistant.intent.ActionResult
@@ -81,14 +79,6 @@ object AppModule {
 
     @Provides
     @Singleton
-    fun provideCloudSessionRecovery(
-        @ApplicationContext context: Context,
-        companion: CompanionProvisioner,
-    ): CloudSessionRecovery =
-        CloudSessionRecovery { failed -> recoverCloudSession(context, companion, failed) }
-
-    @Provides
-    @Singleton
     fun provideVoiceRenewalProfileSource(
         @ApplicationContext context: Context,
         companion: CompanionProvisioner,
@@ -98,11 +88,6 @@ object AppModule {
 
         override suspend fun profileForRenewal(original: ConnectionProfile): ConnectionProfile =
             voiceRenewalProfile(context, companion, profiles, original, claimNamespace)
-
-        override suspend fun recoverUnauthorized(failed: ConnectionProfile.Server): ConnectionProfile.Server? =
-            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-                recoverCloudSession(context, companion, failed)
-            }
     }
 
     /** The optional downloaded neural voice for assistant replies; the platform voice is its fallback. */

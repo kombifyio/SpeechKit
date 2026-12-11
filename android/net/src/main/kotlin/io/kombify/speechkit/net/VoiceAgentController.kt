@@ -134,7 +134,6 @@ class VoiceAgentController(
     private val localHandoff: (() -> Unit)? = null,
     private val localReady: suspend () -> Boolean = { false },
     private val policyOverride: io.kombify.speechkit.domain.ExecutionPolicy? = null,
-    private val recoverUnauthorized: (suspend (ConnectionProfile.Server) -> ConnectionProfile.Server?)? = null,
 ) : VoiceAgentSessionDriver {
 
     private val _state = MutableStateFlow(VoiceAgentUiState())
@@ -178,24 +177,16 @@ class VoiceAgentController(
         VoiceLog.i(VoiceLog.AGENT, "start ${profile.describe()}")
         cancelRenewal()
         _state.value = VoiceAgentUiState(phase = VoiceAgentUiState.Phase.Connecting)
-        var activeServer = server
+        // A rejected bearer is renewed once inside the API (own refresh token or
+        // Companion) and the mint retried once; never again with the same bearer.
+        val activeServer = server
         val mint = try {
-            try {
-                SpeechKitServerApi(activeServer, okHttp, context = context).createVoiceAgentSession(target)
-            } catch (unauthorized: SpeechKitApiException) {
-                if (unauthorized.httpStatus != 401) throw unauthorized
-                val refreshed = recoverUnauthorized?.invoke(activeServer)
-                    ?: renewalServer(activeServer)
-                    ?: throw unauthorized
-                activeServer = if (refreshed.selectionRevision == null) {
-                    refreshed.copy(selectionRevision = activeServer.selectionRevision)
-                } else {
-                    refreshed
-                }
-                SpeechKitServerApi(activeServer, okHttp, context = context).createVoiceAgentSession(target)
-            }
-        } catch (failure: java.io.IOException) {
-            if (failure is SpeechKitApiException && (failure.denial != null || failure.httpStatus < 500)) throw failure
+            SpeechKitServerApi(activeServer, okHttp, context = context).createVoiceAgentSession(target)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Exception) {
+            // Any hosted failure (refused bearer, plan, server, network) hands over to
+            // the local voice assistant when one is ready, instead of an error.
             if (policy.mode == ExecutionMode.PREFER_ENDPOINT && localHandoff != null && localReady()) {
                 localHandoff.invoke()
                 throw localVoiceHandoffFailure()
@@ -429,7 +420,8 @@ fun reduceVoiceAgentState(state: VoiceAgentUiState, event: VoiceAgentEvent): Voi
                 state.copy(
                     error = event.message,
                     errorCode = event.code,
-                    errorClass = event.errorClass,
+                    // A live auth_expired frame is renewed, never shown as expired.
+                    errorClass = (event.errorClass ?: VoiceErrorClass.forCode(event.code))?.shown(),
                 )
             }
 

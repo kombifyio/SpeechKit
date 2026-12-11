@@ -62,17 +62,9 @@ func (c *RecordingController) stopInternal(opts speechkit.RecordingStopOptions, 
 		return false, nil
 	}
 	c.stopping = true
-	c.wakeDropLatched = false
-	c.watcherGen++
 	sessionID := c.sessionID
-	// Tear down any active idle watcher so it does not fire a stale
-	// callback against the next session. Closing the channel signals
-	// the goroutine to exit on its next select iteration.
-	if c.idleWatcherCh != nil {
-		close(c.idleWatcherCh)
-		c.idleWatcherCh = nil
-	}
-	c.stopMaxDurationTimerLocked()
+	showProcessing := c.current.LiveCommitMode == LiveCommitSession
+	c.clearStopWatchersLocked()
 	c.mu.Unlock()
 	defer c.clearStopping()
 
@@ -107,6 +99,11 @@ func (c *RecordingController) stopInternal(opts speechkit.RecordingStopOptions, 
 	c.pendingStreamPCM = nil
 	c.mu.Unlock()
 	c.pcmMu.Unlock()
+	// The mic is closed. A single-commit session can still be draining
+	// its provider stream before it delivers the final text.
+	if showProcessing {
+		c.onState("processing", "")
+	}
 	// A recording whose job does not take the chunks (too short, stale, handled
 	// by a stream's finals) drops them; discard is a no-op once finish handed
 	// them to the job.
@@ -123,7 +120,7 @@ func (c *RecordingController) stopInternal(opts speechkit.RecordingStopOptions, 
 			// The buffer holds audio from before this recording, so the
 			// stream finals are the only transcript of what was just said.
 			nativeStream.recordingUnusable.Store(true)
-			if finals := c.finishNativeDictationStream(nativeStream, nil); finals > 0 {
+			if finals := c.finishNativeDictationStream(nativeStream, nil); finals > 0 && !nativeStream.replayFull.Load() {
 				c.onLog(fmt.Sprintf("Provider-stream dictation finalized with %d committed segment(s)", finals), "info")
 				return true, nil
 			}
@@ -142,7 +139,7 @@ func (c *RecordingController) stopInternal(opts speechkit.RecordingStopOptions, 
 			switch {
 			case finals > 0 && nativeStream.draftsOnly.Load():
 				streamHeardSpeech = true
-			case finals > 0:
+			case finals > 0 && !nativeStream.replayFull.Load():
 				c.onLog(fmt.Sprintf("Provider-stream dictation finalized with %d committed segment(s)", finals), "info")
 				return true, nil
 			}
@@ -298,6 +295,11 @@ func (c *RecordingController) stopInternal(opts speechkit.RecordingStopOptions, 
 		}
 	}
 
+	// Publish before submitting: a fast worker can reach its terminal
+	// state before Submit returns.
+	if !showProcessing {
+		c.onState("processing", "")
+	}
 	capturedStartMs := elapsedCaptureMs(captureEpoch(current, startedAt), startedAt) + tailOffsetMs
 	if err := c.submitter.Submit(speechkit.TranscriptionJob{
 		Submission: speechkit.Submission{
@@ -321,11 +323,6 @@ func (c *RecordingController) stopInternal(opts speechkit.RecordingStopOptions, 
 		return true, err
 	}
 
-	// Capture has physically stopped and the job is queued. Without this the
-	// UI keeps showing "recording" until the worker dequeues the job — which
-	// can lag by seconds when earlier jobs are still in flight.
-	c.onState("processing", "")
-
 	return true, nil
 }
 
@@ -347,14 +344,8 @@ func (c *RecordingController) Cancel(opts speechkit.RecordingCancelOptions) erro
 		return fmt.Errorf("speechkit: recording is already stopping")
 	}
 	c.stopping = true
-	c.wakeDropLatched = false
-	c.watcherGen++
 	sessionID := c.sessionID
-	if c.idleWatcherCh != nil {
-		close(c.idleWatcherCh)
-		c.idleWatcherCh = nil
-	}
-	c.stopMaxDurationTimerLocked()
+	c.clearStopWatchersLocked()
 	c.mu.Unlock()
 	defer c.clearStopping()
 

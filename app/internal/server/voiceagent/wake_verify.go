@@ -525,65 +525,64 @@ func (a *Adapter) readWakeAudio(ctx context.Context, buf []byte, target int) ([]
 	return buf, false, nil
 }
 
-// verifyWake runs the second stage. It returns the audio to replay to the
-// provider after Connect, and false when the session must end (rejected,
-// stopped or broken). Verifier errors fail open: the device already heard
-// a candidate, and a missed request costs the user more than one
-// unverified session.
+// verifyWake runs the second stage. The device already cued listening for the
+// candidate (its chime, its light), so the turn is never dropped: the
+// verdict only cuts the matched phrase off the audio
+// the provider hears, and it is logged with the device's score. It returns
+// the audio to replay to the provider after Connect, and false only when the
+// client stopped or its socket broke.
 func (a *Adapter) verifyWake(ctx context.Context, start StartFrame) ([]byte, bool, string) {
 	a.sendJSON(ctx, StateFrame{Type: MsgState, State: "verifying"})
 	audio, stopped, err := a.collectWakeAudio(ctx)
 	if err != nil || stopped {
 		return nil, false, "client"
 	}
-	if len(audio) < wakeVerifyMinBytes {
-		a.sendJSON(ctx, WakeResultFrame{Type: MsgWakeRejected, Phrase: start.Wake.Phrase, Reason: "no_audio"})
-		return nil, false, "wake_rejected"
-	}
-	vctx, cancel := context.WithTimeout(ctx, wakeVerifyTimeout)
-	defer cancel()
 	began := time.Now()
-	verdict, err := a.WakeVerifier.VerifyWake(vctx, audio, start.Wake.Phrase, start.Locale)
-	// A weak word alone never accepts without the cloud pass, not even when
-	// that pass fails.
-	weakOnly := err == nil && verdict.Undecided && verdict.Weak
-	if err == nil && verdict.Undecided {
-		// The first pass could not decide (local pass unavailable, slow, or a
-		// weak word alone): the cloud pass gets its own, longer window.
-		staged, ok := a.WakeVerifier.(wakeStaged)
-		if !ok {
-			verdict = WakeVerdict{Phrase: start.Wake.Phrase}
-		} else {
-			if len(audio) < wakeVerifyAudioBytes {
-				rctx, rcancel := context.WithTimeout(ctx, wakeCollectTimeout)
-				var more bool
-				audio, more, err = a.readWakeAudio(rctx, audio, wakeVerifyAudioBytes)
-				rcancel()
-				if err != nil || more {
-					return nil, false, "client"
+	verdict := WakeVerdict{Phrase: start.Wake.Phrase}
+	if len(audio) >= wakeVerifyMinBytes {
+		vctx, cancel := context.WithTimeout(ctx, wakeVerifyTimeout)
+		verdict, err = a.WakeVerifier.VerifyWake(vctx, audio, start.Wake.Phrase, start.Locale)
+		cancel()
+		if err == nil && verdict.Undecided {
+			// The first pass could not decide (local pass unavailable, slow,
+			// or a weak word alone): the cloud pass gets its own, longer
+			// window. It only decides whether the phrase is cut off.
+			if staged, ok := a.WakeVerifier.(wakeStaged); ok {
+				if len(audio) < wakeVerifyAudioBytes {
+					rctx, rcancel := context.WithTimeout(ctx, wakeCollectTimeout)
+					var more bool
+					audio, more, err = a.readWakeAudio(rctx, audio, wakeVerifyAudioBytes)
+					rcancel()
+					if err != nil || more {
+						return nil, false, "client"
+					}
 				}
+				cctx, ccancel := context.WithTimeout(ctx, wakeVerifyTimeout)
+				verdict, err = staged.VerifyWakeCloud(cctx, audio, start.Wake.Phrase, start.Locale)
+				ccancel()
 			}
-			cctx, ccancel := context.WithTimeout(ctx, wakeVerifyTimeout)
-			verdict, err = staged.VerifyWakeCloud(cctx, audio, start.Wake.Phrase, start.Locale)
-			ccancel()
+		}
+		if err != nil {
+			slog.Warn("voiceagent: wake verification unavailable, the turn goes on without cutting the phrase", "phrase", start.Wake.Phrase, "ms", time.Since(began).Milliseconds(), "err", err)
+			verdict = WakeVerdict{Phrase: start.Wake.Phrase}
 		}
 	}
-	elapsed := time.Since(began).Milliseconds()
-	if err != nil && weakOnly {
-		slog.Warn("voiceagent: cloud wake verification unavailable, rejecting a weak-word candidate", "phrase", start.Wake.Phrase, "ms", elapsed, "err", err)
-		verdict = WakeVerdict{Phrase: start.Wake.Phrase, Stage: "local"}
-	} else if err != nil {
-		slog.Warn("voiceagent: wake verification unavailable, accepting candidate", "phrase", start.Wake.Phrase, "ms", elapsed, "err", err)
-		verdict = WakeVerdict{Accepted: true, Phrase: start.Wake.Phrase}
+	matched := verdict.Accepted && !verdict.Undecided
+	if verdict.Phrase == "" {
+		verdict.Phrase = start.Wake.Phrase
 	}
-	slog.Info("voiceagent: wake candidate", "phrase", start.Wake.Phrase, "score", start.Wake.Score, "accepted", verdict.Accepted, "ms", elapsed, "audio_ms", len(audio)*1000/wakePCMBytesPerSecond, "stage", verdict.Stage)
-	if !verdict.Accepted {
-		a.sendJSON(ctx, WakeResultFrame{Type: MsgWakeRejected, Phrase: verdict.Phrase, Reason: "no_match"})
-		return nil, false, "wake_rejected"
-	}
+	slog.Info("voiceagent: wake candidate", "phrase", verdict.Phrase, "score", start.Wake.Score, "matched", matched, "ms", time.Since(began).Milliseconds(), "audio_ms", len(audio)*1000/wakePCMBytesPerSecond, "stage", verdict.Stage)
 	a.sendJSON(ctx, WakeResultFrame{Type: MsgWakeVerified, Phrase: verdict.Phrase})
-	if verdict.TrimBytes > 0 && verdict.TrimBytes < len(audio) {
+	if matched && verdict.TrimBytes > 0 && verdict.TrimBytes < len(audio) {
 		audio = audio[verdict.TrimBytes:]
 	}
 	return audio, true, ""
+}
+
+// wakeCheckResult is what verifyWake returned, handed from its goroutine to
+// the session that connects the provider meanwhile (see Adapter.Run).
+type wakeCheckResult struct {
+	audio  []byte
+	ok     bool
+	reason string
 }

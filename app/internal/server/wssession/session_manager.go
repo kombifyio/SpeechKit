@@ -69,7 +69,8 @@ type Identity struct {
 	// DeviceID is the edge-signed device of the caller (middleware Identity
 	// from a v3 edge envelope); empty for a caller without one. Admission
 	// counts per (UserID, DeviceID), never per account (D-2026-10-26-14).
-	DeviceID string
+	DeviceID     string
+	VoiceInDoubt bool
 }
 
 // admissionKey is the unit every per-identity cap counts: one device of one
@@ -612,6 +613,12 @@ func (m *SessionManager) startConversationLocked(id string) error {
 	if s.conversationStarted {
 		return ErrSessionAlreadyActive
 	}
+	if s.Owner.VoiceInDoubt && s.Owner.Role == "anonymous" {
+		_, active := m.voiceContinuityCountsLocked(s.Owner.UserID)
+		if active >= maxVoiceContinuityActivePerNetwork {
+			return ErrIdentityLimitExceeded
+		}
+	}
 	if m.opts.MaxPreparedPerIdentitySessions > 0 {
 		// The device cap counts only this device's own conversations and is
 		// reported first; the abuse ceiling counts those of every caller.
@@ -973,7 +980,34 @@ func (m *SessionManager) hmacTicket(buf []byte) []byte {
 	return h.Sum(nil)
 }
 
+const (
+	// The signed anonymous subject names a network. Ten rooms can start
+	// concurrently, with headroom, while one network cannot use all 40
+	// hosted provider slots by rotating device hints.
+	maxVoiceContinuityActivePerNetwork   = 12
+	maxVoiceContinuityPreparedPerNetwork = 24
+)
+
+func (m *SessionManager) voiceContinuityCountsLocked(subject string) (prepared, active int) {
+	for _, session := range m.sessions {
+		if session.Owner.UserID == subject && session.Owner.VoiceInDoubt {
+			if session.conversationStarted {
+				active++
+			} else {
+				prepared++
+			}
+		}
+	}
+	return prepared, active
+}
+
 func (m *SessionManager) admitPreparedLocked(owner Identity) error {
+	if owner.VoiceInDoubt && owner.Role == "anonymous" {
+		prepared, _ := m.voiceContinuityCountsLocked(owner.UserID)
+		if prepared >= maxVoiceContinuityPreparedPerNetwork {
+			return ErrIdentityLimitExceeded
+		}
+	}
 	if m.draining {
 		return ErrDraining
 	}

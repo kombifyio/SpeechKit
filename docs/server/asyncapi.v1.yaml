@@ -337,8 +337,8 @@ components:
         $ref: '#/components/schemas/PongFrame'
 
     WakeResultFrame:
-      title: Wake verified / rejected
-      summary: Second-stage verdict on a start frame's wake candidate.
+      title: Wake verified
+      summary: Second-stage check of a start frame's wake candidate; the session always continues.
       contentType: application/json
       payload:
         $ref: '#/components/schemas/WakeResultFrame'
@@ -437,12 +437,14 @@ components:
             a low cutoff and only nominates a candidate. The server answers
             State "verifying"; the client then sends its pre-roll and the
             following speech as binary audio at once. The server transcribes
-            the first 3 s without provider retention and matches the phrase
-            before any provider connects: WakeResultFrame wake_verified (the
-            session continues; the audio after the phrase is replayed to the
-            provider) or wake_rejected (SessionEnd reason wake_rejected,
-            nothing billed). Ignored for media_transport livekit and by
-            servers without a verifier, which go straight to listening.
+            the first 3 s without provider retention and checks the phrase
+            before any provider connects, then answers WakeResultFrame
+            wake_verified. The device already cued listening, so the session
+            always continues: a matched phrase is cut off the audio replayed
+            to the provider, an unmatched or undecided one is kept, and the
+            check is only logged with the device score. The server never ends
+            a session on the wake check. Ignored for media_transport livekit
+            and by servers without a verifier, which go straight to listening.
           properties:
             phrase:
               type: string
@@ -894,7 +896,7 @@ components:
           additionalProperties: true
         reason:
           type: string
-          enum: [idle, go_away, client, error, shutdown, max_duration, authorization_expired, wake_rejected]
+          enum: [idle, go_away, client, error, shutdown, max_duration, authorization_expired]
           description: |
             Registered-agent sessions end at the earliest capability-lease,
             delegated JWT, or signed issuer credential expiry, even while active.
@@ -917,11 +919,7 @@ components:
       type: object
       required: [type]
       properties:
-        type: { type: string, enum: [wake_verified, wake_rejected] }
+        type: { type: string, const: wake_verified }
         phrase:
           type: string
-          description: Canonical phrase id the server matched (or checked, on rejection).
-        reason:
-          type: string
-          enum: [no_match, no_audio]
-          description: Only on wake_rejected.
+          description: Canonical phrase id of the candidate.

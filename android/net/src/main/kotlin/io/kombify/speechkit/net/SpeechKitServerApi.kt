@@ -190,14 +190,14 @@ class SpeechKitServerApi(
     /** Mints a streaming session ticket. Requires auth per server config. */
     suspend fun createDictationStreamSession(): CreateStreamSessionResponse =
         withContext(Dispatchers.IO) {
-            val request = authorized(
+            val mintClient = client.newBuilder().followRedirects(false).followSslRedirects(false).build()
+            send(
                 Request.Builder()
                     .url(profile.endpoint("/v1/dictation/stream/sessions"))
                     .post(EMPTY_JSON.toRequestBody(JSON_MEDIA_TYPE)),
+                mintClient,
                 mintsSession = true,
-            ).build()
-            val mintClient = client.newBuilder().followRedirects(false).followSslRedirects(false).build()
-            awaitParsed(mintClient.newCall(request)) { response ->
+            ) { response ->
                 val body = requireSuccess(response)
                 sessionAdapter.fromJson(body)
                     ?: throw SpeechKitApiException(response.code, "invalid_response", "empty session response")
@@ -209,8 +209,7 @@ class SpeechKitServerApi(
         require(Regex("[a-z0-9_-]{1,32}").matches(surface))
         require(profile.normalizedBaseUrl.endsWith("/v1/speechkit")) { "Agent discovery requires a Gateway profile" }
         val origin = profile.normalizedBaseUrl.removeSuffix("/v1/speechkit")
-        val request = authorized(Request.Builder().url("$origin/v1/agents/harnesses?surface=$surface").get()).build()
-        awaitParsed(client.newCall(request)) { response ->
+        send(Request.Builder().url("$origin/v1/agents/harnesses?surface=$surface").get()) { response ->
             val catalog = voiceHarnessCatalogAdapter.fromJson(requireSuccess(response))
                 ?: throw SpeechKitApiException(response.code, "invalid_response", "empty agent catalog")
             catalog.harnesses.filter { it.availability.allowed && it.availability.state == "available" && it.voice.voiceAgentEntry != "unavailable" && it.dispatch.agentId.isNotBlank() }
@@ -219,10 +218,7 @@ class SpeechKitServerApi(
 
     /** Read the canonical Voice Agent profile catalog from this endpoint. */
     suspend fun voiceAgentProfiles(): List<VoiceAgentProfile> = withContext(Dispatchers.IO) {
-        val request = authorized(
-            Request.Builder().url(profile.endpoint("/v1/catalog/profiles?mode=voice_agent")).get(),
-        ).build()
-        awaitParsed(client.newCall(request)) { response ->
+        send(Request.Builder().url(profile.endpoint("/v1/catalog/profiles?mode=voice_agent")).get()) { response ->
             val catalog = voiceAgentProfileCatalogAdapter.fromJson(requireSuccess(response))
                 ?: throw SpeechKitApiException(response.code, "invalid_response", "empty Voice Agent profile catalog")
             catalog.profiles.filter { it.mode == "voice_agent" }
@@ -231,10 +227,7 @@ class SpeechKitServerApi(
 
     /** Read endpoint-specific runtime readiness for profiles from the catalog. */
     suspend fun voiceAgentReadiness(): List<VoiceAgentReadiness> = withContext(Dispatchers.IO) {
-        val request = authorized(
-            Request.Builder().url(profile.endpoint("/v1/catalog/readiness")).get(),
-        ).build()
-        awaitParsed(client.newCall(request)) { response ->
+        send(Request.Builder().url(profile.endpoint("/v1/catalog/readiness")).get()) { response ->
             val catalog = voiceAgentReadinessCatalogAdapter.fromJson(requireSuccess(response))
                 ?: throw SpeechKitApiException(response.code, "invalid_response", "empty Voice Agent readiness catalog")
             catalog.readiness.filter { it.mode == "voice_agent" }
@@ -251,9 +244,9 @@ class SpeechKitServerApi(
         val json = createAgentChatAdapter.toJson(CreateAgentChatRequest("SpeechKit", CreateAgentChatMetadata(harness.id, harness.dispatch.agentId)))
         val builder = Request.Builder().url("$origin/v1/ai/sessions").post(json.toRequestBody(JSON_MEDIA_TYPE))
             .header("Idempotency-Key", java.util.UUID.randomUUID().toString())
-        val request = authorized(builder, mintsSession = true).build()
         val chatClient = client.newBuilder().retryOnConnectionFailure(false).followRedirects(false).followSslRedirects(false).build()
-        awaitParsed(chatClient.newCall(request)) { response ->
+        // A 401 is a definite refusal, so the one renewed retry cannot create a second chat.
+        send(builder, chatClient, mintsSession = true) { response ->
                 val session = agentChatResponseAdapter.fromJson(requireSuccess(response))
                     ?: throw SpeechKitApiException(response.code, "invalid_response", "empty chat response")
                 require(Regex("[A-Za-z0-9_-]{1,128}").matches(session.id))
@@ -264,8 +257,7 @@ class SpeechKitServerApi(
     /** Reconcile server-owned turns even when their original socket event was lost. */
     suspend fun listVoiceTurnReceipts(sessionId: String): List<VoiceTurnReceipt> = withContext(Dispatchers.IO) {
         require(isVoiceSessionId(sessionId))
-        val request = authorized(Request.Builder().url(profile.endpoint("/v1/voiceagent/sessions/$sessionId/turns")).get()).build()
-        awaitParsed(client.newCall(request)) { response ->
+        send(Request.Builder().url(profile.endpoint("/v1/voiceagent/sessions/$sessionId/turns")).get()) { response ->
             val result = voiceTurnReceiptListAdapter.fromJson(requireSuccess(response))
                 ?: throw SpeechKitApiException(response.code, "invalid_response", "empty turn list")
             require(result.sessionId == sessionId && result.turns.size <= 256)
@@ -279,8 +271,7 @@ class SpeechKitServerApi(
     /** Fetch a previously observed server turn; an unknown result is never replayed. */
     suspend fun getVoiceTurnReceipt(sessionId: String, turnId: String): VoiceTurnReceipt = withContext(Dispatchers.IO) {
         require(isVoiceSessionId(sessionId) && turnId.startsWith("$sessionId:") && Regex("[A-Za-z0-9._:-]{1,256}").matches(turnId))
-        val request = authorized(Request.Builder().url(profile.endpoint("/v1/voiceagent/sessions/$sessionId/turns/$turnId")).get()).build()
-        awaitParsed(client.newCall(request)) { response ->
+        send(Request.Builder().url(profile.endpoint("/v1/voiceagent/sessions/$sessionId/turns/$turnId")).get()) { response ->
             val receipt = voiceTurnReceiptAdapter.fromJson(requireSuccess(response))
                 ?: throw SpeechKitApiException(response.code, "invalid_response", "empty turn receipt")
             require(receipt.sessionId == sessionId && receipt.turnId == turnId && receipt.status in setOf("unknown", "dispatched", "completed"))
@@ -297,9 +288,8 @@ class SpeechKitServerApi(
             val builder = Request.Builder()
                 .url(profile.endpoint("/v1/voiceagent/sessions"))
                 .post(payload.toRequestBody(JSON_MEDIA_TYPE))
-            val request = authorized(builder, mintsSession = true).build()
             val mintClient = client.newBuilder().followRedirects(false).followSslRedirects(false).build()
-            awaitParsed(mintClient.newCall(request)) { response ->
+            send(builder, mintClient, mintsSession = true) { response ->
                 val body = requireSuccess(response)
                 voiceAgentSessionAdapter.fromJson(body)
                     ?: throw SpeechKitApiException(
@@ -321,14 +311,15 @@ class SpeechKitServerApi(
     suspend fun renewVoiceAgentSession(sessionId: String, target: RegisteredAgentTarget? = null): RenewVoiceAgentSessionResponse {
         require(isVoiceSessionId(sessionId)) { "invalid voice agent session id" }
         return withContext(Dispatchers.IO) {
-            val request = authorized(
+            val renewalClient = client.newBuilder().retryOnConnectionFailure(false)
+                .followRedirects(false).followSslRedirects(false).build()
+            // A 401 is a definite refusal: the server adopted no reservation, so one renewed retry is safe.
+            send(
                 Request.Builder()
                     .url(profile.endpoint("/v1/voiceagent/sessions/$sessionId/renew"))
                     .post((if (target == null) EMPTY_JSON else voiceAgentRequestAdapter.toJson(VoiceAgentSessionRequest(provider = "kombify-agent"))).toRequestBody(JSON_MEDIA_TYPE)),
-            ).build()
-            val renewalClient = client.newBuilder().retryOnConnectionFailure(false)
-                .followRedirects(false).followSslRedirects(false).build()
-            awaitParsed(renewalClient.newCall(request)) { response ->
+                renewalClient,
+            ) { response ->
                 val body = requireSuccess(response)
                 renewVoiceAgentSessionAdapter.fromJson(body)
                     ?: throw SpeechKitApiException(response.code, "invalid_response", "empty voice agent renewal response")
@@ -339,12 +330,11 @@ class SpeechKitServerApi(
     /** Tears a streaming session down early. Best-effort. */
     suspend fun deleteDictationStreamSession(sessionId: String): Unit =
         withContext(Dispatchers.IO) {
-            val request = authorized(
+            send(
                 Request.Builder()
                     .url(profile.endpoint("/v1/dictation/stream/sessions/$sessionId"))
                     .delete(),
-            ).build()
-            awaitParsed(client.newCall(request)) { requireSuccess(it) }
+            ) { requireSuccess(it) }
         }
 
     /** Batch transcription: one audio file in, one transcript out. */
@@ -375,12 +365,11 @@ class SpeechKitServerApi(
                         ?.let { addFormDataPart("keyterms", it.joinToString(",")) }
                 }
                 .build()
-            val request = authorized(
+            send(
                 Request.Builder()
                     .url(profile.endpoint("/v1/dictation/transcribe"))
                     .post(multipart),
-            ).build()
-            awaitParsed(client.newCall(request)) { response ->
+            ) { response ->
                 val body = requireSuccess(response)
                 batchAdapter.fromJson(body)
                     ?: throw SpeechKitApiException(response.code, "invalid_response", "empty transcribe response")
@@ -401,12 +390,11 @@ class SpeechKitServerApi(
                 tts = false,
             )
             val json = assistRequestAdapter.toJson(payload)
-            val request = authorized(
+            send(
                 Request.Builder()
                     .url(profile.endpoint("/v1/assist/process"))
                     .post(json.toRequestBody(JSON_MEDIA_TYPE)),
-            ).build()
-            awaitParsed(client.newCall(request)) { response ->
+            ) { response ->
                 val body = requireSuccess(response)
                 assistResponseAdapter.fromJson(body)
                     ?: throw SpeechKitApiException(
@@ -455,32 +443,57 @@ class SpeechKitServerApi(
         }
 
     /**
-     * Adds the bearer. A cloud-session bearer close to expiry is renewed first
-     * (see [CloudBearer]); any other bearer is sent as the profile has it.
+     * Sends [builder] with the bearer. A Cloud bearer close to expiry is renewed
+     * first (see [CloudBearer]); any other bearer is sent as the profile has it.
+     * A 401 renews the bearer once and sends the request once more; a bearer
+     * that could not be renewed is never sent again, so a rejected token cannot
+     * loop.
      *
-     * @param mintsSession true for the calls that open a hosted voice
-     *   session, using [CloudBearer.freshForSession] to avoid sending a
-     *   bearer close to expiry.
+     * @param mintsSession true for the calls that open a hosted voice session,
+     *   using [CloudBearer.freshForSession] to avoid sending a bearer close to
+     *   expiry.
      */
-    private suspend fun authorized(
+    private suspend fun <T> send(
         builder: Request.Builder,
+        http: OkHttpClient = client,
         mintsSession: Boolean = false,
-    ): Request.Builder {
+        parse: (Response) -> T,
+    ): T {
+        val bearer = networkBound {
+            val fresh = if (mintsSession) {
+                CloudBearer.freshForSession(profile.bearerToken, profile.cloudSessionGeneration, profile.normalizedBaseUrl)
+            } else {
+                CloudBearer.fresh(profile.bearerToken, profile.cloudSessionGeneration, profile.normalizedBaseUrl)
+            }
+            if (profile.cloudSessionGeneration != null && fresh == null) {
+                throw SpeechKitApiException(401, "cloud_session_changed", "The Cloud session is no longer current")
+            }
+            fresh?.takeIf { it.isNotBlank() }
+        }
+        bearer?.let { builder.header("Authorization", "Bearer $it") }
+        val request = builder.build()
+        try {
+            return awaitParsed(http.newCall(request), parse)
+        } catch (rejected: SpeechKitApiException) {
+            if (rejected.httpStatus != 401 || bearer == null) throw rejected
+            val renewed = networkBound {
+                CloudBearer.recoverRejected(bearer, profile.cloudSessionGeneration, profile.normalizedBaseUrl)
+            }
+            if (renewed.isNullOrBlank() || renewed == bearer) throw rejected
+            VoiceLog.i(VoiceLog.NET, "bearer renewed after 401, retrying once host=${profile.normalizedBaseUrl}")
+            val retry = request.newBuilder().header("Authorization", "Bearer $renewed").build()
+            return awaitParsed(http.newCall(retry), parse)
+        }
+    }
+
+    /** Runs [block] (which may reach the token endpoint or Companion) only while this destination is permitted. */
+    private suspend fun <T> networkBound(block: suspend () -> T): T {
         val job = checkNotNull(kotlinx.coroutines.currentCoroutineContext()[kotlinx.coroutines.Job])
         val register = { NetworkUseGuard.listenIfAllowed { job.cancel(); listOf(job) } }
         val listener = (if (selection != null) selection.withCurrent(profile, register) else register())
             ?: throw IllegalStateException("Network destination is not permitted")
         try {
-            val bearer = if (mintsSession) {
-                CloudBearer.freshForSession(profile.bearerToken, profile.cloudSessionGeneration)
-            } else {
-                CloudBearer.fresh(profile.bearerToken, profile.cloudSessionGeneration)
-            }
-            if (profile.cloudSessionGeneration != null && bearer == null) {
-                throw SpeechKitApiException(401, "cloud_session_changed", "The Cloud session is no longer current")
-            }
-            bearer?.takeIf { it.isNotBlank() }?.let { builder.header("Authorization", "Bearer $it") }
-            return builder
+            return block()
         } finally { listener.close() }
     }
 

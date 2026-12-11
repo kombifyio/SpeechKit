@@ -487,12 +487,16 @@ class ImeVoiceAgentController(
                     else -> null
                 }
                 val apiClass = apiError?.errorClass ?: when (apiError?.httpStatus) {
-                    401 -> VoiceErrorClass.EXPIRED
+                    401 -> VoiceErrorClass.OUTAGE
                     403 -> VoiceErrorClass.RIGHT
                     in 500..599 -> VoiceErrorClass.OUTAGE
                     else -> null
                 }
-                val resolvedClass = if (planCode == null) setup?.errorClass ?: execClass ?: apiClass else null
+                val resolvedClass = if (planCode == null) {
+                    (setup?.errorClass ?: execClass ?: apiClass ?: VoiceErrorClass.forCode(setup?.code))?.shown()
+                } else {
+                    null
+                }
                 val resolvedCode = if (setup != null) {
                     safeVoiceAgentCode(setup.code, VoiceAgentWsClient.SETUP_FAILURE_CODE)
                 } else if (noServer) {

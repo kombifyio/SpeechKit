@@ -175,6 +175,148 @@ Experimental integrations use a separate module. Voice agents now recognize
 their adapter names when resolving supported options. Command-line and MCP
 behavior is unchanged.
 
+## 0.83.0 (2026-12-11)
+
+### Features
+
+* **box:** pin the qualified round-2 Hey Kombify wake model
+* **box:** retrained Hey Kubi wake model with partner voices
+* **speechkit-android:** debug build may carry a registered App Check token
+* **speechkit-android:** floating upper-screen Voice Agent overlay with screen context and post-dialog actions
+* **speechkit-android:** hands-free Hero Orbit Voice Agent stage and compact-only dictation wave
+* **speechkit-android:** immediate dictation and voice agent start with ready greeting
+* **speechkit-android:** inline local Voice Agent, dictation auto-stop/checkmark, and live Orbit aura wave
+* **speechkit-android:** settings in three tabs and a Test connections page per feature
+* **speechkit-web:** move the technical getting-started, standards and prompt pages into the message catalogs, German values for review
+* **speechkit:** activate deferred voice budget at conversation start
+* **speechkit:** adopt Gemini 4 Live and Live Translate with single-source catalog
+* **speechkit:** adopt hosted data profile wire v2 projection from go-common v0.12.0
+* **speechkit:** enforce versioned vc1 AI-credit receipts and settle via Gateway broker
+* **speechkit:** Gemini Live over Vertex AI in cloud, no API key
+* **speechkit:** Gemini TTS and Gemini Transcribe over Vertex AI in cloud, no API key
+* **speechkit:** offer the single-word Kombify wake phrase on the desktop
+* **speechkit:** renew a registered voice session's delegation with its budget
+* **speechkit:** show concrete server model names and IDs in Companion model picker
+* **speechkit:** sign Windows releases with Azure Artifact Signing Public Trust
+* **speechkit:** subject-erasure protocol, voice-journal pseudonymisation and executor wiring
+* **speechkit:** support explicit ambient ADC opt-in for Google STT v2 workload identity
+* **speechkit:** train wake words on Colab and record consented real speakers
+* **speechkit:** train wake words with native partner TTS voices
+* **speechkit:** voice follows an explicitly requested reply language; Box Aura voice maps to Gemini Kore/Charon
+* **speechkit:** voiceagentprobe sends start-model and transcription mode and accepts Foundry ids on the server transport
+* **speechkit:** wake-word training in learning-rate phases with a last-phase checkpoint
+* **speechkit:** wake-word training round 2 with held-out Gemini voices
+* **speechkit:** write hosted Voice Agent turns to AI PostgreSQL
+* **voice:** direct native realtime conversation, echo guard, and removal of spoken disclosures (, )
+* **voice:** signed Wiki briefing & direct reads, non-blocking background tasks, and platform think_mode
+
+### Bug Fixes
+
+* **a11y:** modal focus for Workbench and SpeechKit dialogs, labels tied to fields, names for unnamed controls
+* **box:** capture is the primitive: a chimed wake is never dropped and a refused or broken session start replays the turn
+* **ci:** pin govulncheck, gcloud and uv, and take SpeechKit server packages from the pinned base
+* **ci:** repair model matrix, custody smoke and model freshness on main
+* **ci:** resolve SpeechKit go-quality golangci-lint, egress client, and sign-input failures
+* **ci:** run workflow lint credential-free with pinned actionlint
+* **cloudauth:** retry device family binding while Auth0 lists new credentials
+* **copy:** household-facing wording without developer jargon in Studio, Companion and SpeechKit onboarding (en, de)
+* **i18n:** German du instead of Sie in Companion and SpeechKit, lowercase kombify brand
+* live desktop retention, per-install scope, and data hygiene
+* **security:** harden desktop release pipeline, updater and installer
+* **security:** patch 9 npm/pnpm OSV advisories across all workspace roots
+* **speechkit-android:** fast Firebase text model default and read the stored text model again
+* **speechkit-android:** hands-free Voice Agent answers on Firebase and direct Gemini (automatic end-of-speech)
+* **speechkit-android:** keep Firebase Live replies from overflowing playback; debug chat demo host and audio bridge
+* **speechkit-android:** keep the hosted Cloud route check out of the exported token lifecycle (unblocks Publish OSS)
+* **speechkit-android:** live phrase drafts in dictation and a larger, truthful Voice Agent panel
+* **speechkit-android:** name the refused Companion bearer so provision can renew instead of repeating it
+* **speechkit-android:** probe STABLE Gemini Nano by default and keep on-device SDK in R8
+* **speechkit-android:** renew the Companion bearer, retry a 401 once, keep speech from the press and dictate on the device on any hosted failure
+* **speechkit-android:** replace live dictation drafts atomically instead of setComposingText
+* **speechkit-android:** tap runs the action, dictation inserts each round once, Voice Agent answers without waiting
+* **speechkit-android:** whole-segment final transcription and plain-text transcripts
+* **speechkit-voice:** a client-ended session reports reason client, outcome events name the build
+* **speechkit-voice:** delegated Gemini Extended Thinking sessions speak through Gemini 3.8 Live
+* **speechkit-voice:** Gemini Extended Thinking speaks the delegated answer before the turn ends
+* **speechkit-voice:** GPT-Live and OpenAI turns end, xAI and Realtime replies no longer repeat
+* **speechkit-voice:** GPT-Live turn ends on a quiet transcript, Gemini Extended Thinking speaks the answer
+* **speechkit:** accept the registered voice session renewal without its agent binding
+* **speechkit:** add EU AI Act Art. 50 disclosure to public anonymous Voice Agent sessions
+* **speechkit:** admin session only from a same-origin login; Basic auth mints no cookie; test-UI login pairs the CSRF cookie
+* **speechkit:** align kombify default wake phrase to hey_kubi per
+* **speechkit:** authorize the customization scope selection against the caller
+* **speechkit:** backpressure voice output queue admission
+* **speechkit:** cancel held chords on non-modifier keys and mask Windows Start menu
+* **speechkit:** child launches, secret stores and safepath family of the 2026-10-02 desktop review
+* **speechkit:** clear all 46 public SDK golangci-lint findings and gofmt failures
+* **speechkit:** clear golangci-lint findings across 140 packages and bump go-quality.yml to Go 1.27.4
+* **speechkit:** clipboard, selection and synthetic-input hardening of the 2026-10-02 desktop review
+* **speechkit:** credential and pairing family of the 2026-10-02 desktop review, review reconciled against main
+* **speechkit:** Deepgram Voice Agent no longer sends agent.language multi
+* **speechkit:** default hosted voice agent to auto locale and finalize streaming turns
+* **speechkit:** deploy the exact server image to Cloud Run and restore the OSS Android publish slot
+* **speechkit:** eliminate publish-oss script injection, bind release HEAD SHA and enable production build tag
+* **speechkit:** embed vendored schema classifier identity at build time and lift go-common hold
+* **speechkit:** enforce local-volume Codex binary admission & Foundry credential endpoint binding
+* **speechkit:** enforce Postgres verify-full, OTLP verified TLS & Piper voice_dir confinement
+* **speechkit:** enforce server delegate policy, block credential URL retargeting & verify update manifests before selection
+* **speechkit:** enforce SERVICE_AUTH_REQUIRE_ED25519 in voiceagent, remotevoice, and render-deploy
+* **speechkit:** Gemini Live extended-thinking and Live Translate setups
+* **speechkit:** GPT-Live delegation prompt delegates every caller turn so the speech gate no longer swallows self-answers
+* **speechkit:** harden coding-agent approval cards, agent output, export and links (LLM-1..LLM-5)
+* **speechkit:** harden model path containment (SC-2), name-bound filecrypt AAD (SEC-3) & discovery/server-token origin binding (CP-2)
+* **speechkit:** harden model supply, child env scrubbing and egress vetting (SC-2, SC-6, SEC-5, SEC-6, SEC-8)
+* **speechkit:** harden WebView2 signer verification and control-plane origin/runtime guards
+* **speechkit:** harden whisper-server loopback path secret & identity fail-closed and reconcile 2026-10-02 security review
+* **speechkit:** honor Gateway voice continuity admission
+* **speechkit:** hosted Gemini Voice Agent declares valid function schemas and an extended-thinking-safe delegate tool
+* **speechkit:** install the spaCy model kokoro's G2P needs into the TTS venv
+* **speechkit:** isolate per-device voice mint buckets with aggregate account cap
+* **speechkit:** keep hosted mode tests private and vet/compile exported OSS tests
+* **speechkit:** keep update check control in place and never install a stale version
+* **speechkit:** keep window picker WH_MOUSE_LL hook to recording point and clicks only
+* **speechkit:** lock java to the existing temurin-17.0.20.1+1
+* **speechkit:** log the provider's reason when a voice session fails
+* **speechkit:** omit client_side from Deepgram agent.think.functions Settings
+* **speechkit:** pass the OSS boundary and authenticate the MSI child with the current verifier
+* **speechkit:** public OSS export compiles again; pre-merge compiles the exported tree
+* **speechkit:** recover hold-to-talk captures when a waking keyboard drops all chord keys
+* **speechkit:** regenerate OpenAPI client types for session_expires_at
+* **speechkit:** renew voice sessions before session_expires_at
+* **speechkit:** repair OSS export build and unify Android catalog retirements
+* **speechkit:** resolve allowlist path before cd to speechkit module root in check-import-graph.sh
+* **speechkit:** reuse not_required Android delivery and include redacted Docker diagnostics
+* **speechkit:** serve Hugging Face and OpenRouter pipeline profiles and Gemini Live to app users
+* **speechkit:** set KOMBIFY_VOICE_CREDITS_ENDPOINT on every Cloud Run deploy so service-mode releases boot
+* **speechkit:** skip repo copy size guard in MetadataOnly installer mirror
+* **speechkit:** strip credential headers on cross-origin redirects and scrub DSNs/passwords in procguard
+* **speechkit:** the classifier rule set stays a deliberate literal; module and workspace files trigger the schema check
+* **speechkit:** two internal markers out of the public export (changelog entry, test message)
+* **speechkit:** use exclusive temp file for installer downloads and bound HTTP model byte budgets
+* **speechkit:** verify subject-rights calls with per-caller EdDSA only
+* **speechkit:** voice replies stay in the session language and short; no Aura voice for other providers
+* **toolchain:** align speechkit mise Go and Node pins to 1.27.4 and 26.12.1
+* **voice:** remove post-onboarding spoken and written AI disclosures
+
+### Performance Improvements
+
+* **ci:** remove duplicate Windows release handoff
+* **speechkit:** connect the voice provider while the wake check reads the request
+* **speechkit:** share Gateway TLS pool (22x), drop wake/binding regex compiles & cache segment dictionary
+* **speechkit:** single-alloc audio frames (2-3.5x), int64 RMS, regex cache & zero-alloc queue sizing
+* **speechkit:** split Website & dashboard bundles with AST Paraglide tree-shaking
+
+## 0.82.19 (2026-12-10)
+
+### Features
+
+* **speechkit:** wake-word training in learning-rate phases with a last-phase checkpoint
+
+### Bug Fixes
+
+* **speechkit-android:** renew the Companion bearer, retry a 401 once, keep speech from the press and dictate on the device on any hosted failure
+* **speechkit:** honor Gateway voice continuity admission
+
 ## 0.82.18 (2026-12-10)
 
 ### Features

@@ -69,7 +69,7 @@ type RecordingController struct {
 	mu               sync.Mutex
 	recording        bool
 	stopping         bool
-	wakeDropLatched  bool
+	holdReleaseTimer *time.Timer
 	sessionID        uint64
 	watcherGen       uint64
 	startedAt        time.Time

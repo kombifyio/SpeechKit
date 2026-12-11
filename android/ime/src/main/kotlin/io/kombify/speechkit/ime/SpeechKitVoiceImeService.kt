@@ -97,7 +97,6 @@ class SpeechKitVoiceImeService : InputMethodService() {
                             .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
                         if (handoff.resolveActivity(this@SpeechKitVoiceImeService.packageManager) != null) this@SpeechKitVoiceImeService.startActivity(handoff)
                     },
-                    recoverUnauthorized = { failed -> voiceRenewalProfiles.recoverUnauthorized(failed) },
                 )
             },
             audioCapture = MicAudioCapture(),

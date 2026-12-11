@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"sync"
 	"testing"
@@ -700,5 +701,45 @@ func TestSessionManager_DeferredBudgetOnlyStartsAConversation(t *testing.T) {
 	}
 	if _, _, err := m.CreateWithVoiceBudget(owner, "", deferred, nil); err != nil {
 		t.Fatalf("a refused attempt claimed the prepared reservation: %v", err)
+	}
+}
+
+func TestAnonymousVoiceContinuityBoundsOneNetworkAcrossDeviceHints(t *testing.T) {
+	manager := mustManager(t, Options{MaxGlobalSessions: 40, MaxPerIdentitySessions: 4, MaxPreparedPerIdentitySessions: 8})
+	network := Identity{UserID: "anonymous:voice:network", Role: "anonymous", VoiceInDoubt: true}
+	create := func(owner Identity, n int) string {
+		t.Helper()
+		owner.DeviceID = fmt.Sprintf("device-%d", n)
+		session, _, err := manager.Create(owner)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { manager.Remove(session.ID) })
+		return session.ID
+	}
+	for i := range maxVoiceContinuityActivePerNetwork {
+		id := create(network, i)
+		if err := manager.Attach(id); err != nil {
+			t.Fatal(err)
+		}
+		if err := manager.StartConversation(id); err != nil {
+			t.Fatalf("network conversation %d: %v", i, err)
+		}
+	}
+	extra := create(network, 100)
+	if err := manager.Attach(extra); err != nil {
+		t.Fatal(err)
+	}
+	if err := manager.StartConversation(extra); !errors.Is(err, ErrIdentityLimitExceeded) {
+		t.Fatalf("extra device bypassed the network cap: %v", err)
+	}
+	otherNetwork := network
+	otherNetwork.UserID = "anonymous:voice:other-network"
+	other := create(otherNetwork, 100)
+	if err := manager.Attach(other); err != nil {
+		t.Fatal(err)
+	}
+	if err := manager.StartConversation(other); err != nil {
+		t.Fatalf("another network lost capacity: %v", err)
 	}
 }

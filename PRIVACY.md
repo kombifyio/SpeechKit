@@ -1,9 +1,9 @@
-# Privacy Policy — SpeechKit
+# Privacy Policy — kombify SpeechKit
 
 **Effective date:** 2026-03-30
 **Last updated:** 2026-12-09
 
-SpeechKit ("SpeechKit", "the App") is a speech-to-text framework with a desktop host application and an Android companion app. This privacy policy explains what data SpeechKit processes, where it is stored, and what choices you have.
+kombify SpeechKit ("SpeechKit", "the App") is a speech-to-text framework with a desktop host application and an Android companion app. This privacy policy explains what data SpeechKit processes, where it is stored, and what choices you have.
 
 ## 1. Data We Process
 

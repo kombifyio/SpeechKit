@@ -23,8 +23,26 @@ enum class VoiceErrorClass(val wire: String) {
     EXPIRED("expired"),
     ;
 
+    /**
+     * The class a person is shown. An authorization that ran out is renewed in
+     * the background and is never the person's to fix, so it reads as a
+     * passing outage with a retry, never as a sign-in or session error.
+     */
+    fun shown(): VoiceErrorClass = if (this == EXPIRED) OUTAGE else this
+
     companion object {
         /** The class a server named, or null when it named none or an unknown one. */
         fun fromWire(value: String?): VoiceErrorClass? = entries.firstOrNull { it.wire == value }
+
+        private val AUTHORIZATION_CODES = setOf(
+            "auth_expired", "authorization_expired", "auth_required", "unauthorized",
+            "token_expired", "authentication_failed",
+        )
+
+        /**
+         * The class of a failure that arrived without one: an authorization code
+         * is renewed in the background and reads as a passing outage.
+         */
+        fun forCode(code: String?): VoiceErrorClass? = if (code in AUTHORIZATION_CODES) OUTAGE else null
     }
 }

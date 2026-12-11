@@ -81,12 +81,14 @@ object AccountVocabulary {
         val startEpoch = synchronized(lock) { epoch }
         val profile = StoredServerProfile.loadCloud(context) ?: return@withContext false
         val url = profile.normalizedBaseUrl.trimEnd('/') + PACK_PATH
-        var bearer = CloudBearer.fresh(profile.bearerToken, profile.cloudSessionGeneration)?.takeIf { it.isNotBlank() }
+        var bearer = CloudBearer.fresh(profile.bearerToken, profile.cloudSessionGeneration, profile.normalizedBaseUrl)
+            ?.takeIf { it.isNotBlank() }
             ?: return@withContext false
 
         var reply = get(client, url, bearer)
         if (reply.status == 401) {
-            bearer = CloudBearer.recoverRejected(bearer, profile.cloudSessionGeneration) ?: return@withContext false
+            bearer = CloudBearer.recoverRejected(bearer, profile.cloudSessionGeneration, profile.normalizedBaseUrl)
+                ?: return@withContext false
             reply = get(client, url, bearer)
         }
         if (reply.status !in 200..299) {

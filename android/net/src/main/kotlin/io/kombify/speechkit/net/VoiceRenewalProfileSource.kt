@@ -10,9 +10,6 @@ interface VoiceRenewalProfileSource {
     val claimNamespace: String
 
     suspend fun profileForRenewal(original: ConnectionProfile): ConnectionProfile
-
-    /** Recovers a Cloud or Companion session whose bearer was rejected with HTTP 401. */
-    suspend fun recoverUnauthorized(failed: ConnectionProfile.Server): ConnectionProfile.Server? = null
 }
 
 /**

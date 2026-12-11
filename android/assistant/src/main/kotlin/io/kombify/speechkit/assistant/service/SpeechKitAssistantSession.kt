@@ -18,7 +18,6 @@ import androidx.compose.ui.platform.ComposeView
 import dagger.hilt.android.AndroidEntryPoint
 import io.kombify.speechkit.assistant.R
 import io.kombify.speechkit.assistant.intent.ActionResult
-import io.kombify.speechkit.assistant.intent.CloudSessionRecovery
 import io.kombify.speechkit.assistant.intent.CompanionTurnExecutor
 import io.kombify.speechkit.assistant.intent.GeneralQueryExecutor
 import io.kombify.speechkit.assistant.intent.IntentRouter
@@ -45,7 +44,6 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 import javax.inject.Inject
 
 /**
@@ -61,12 +59,11 @@ class SpeechKitAssistantSessionService : VoiceInteractionSessionService() {
 
     @Inject lateinit var profileSource: ConnectionProfileSource
     @Inject lateinit var companionTurns: CompanionTurnExecutor
-    @Inject lateinit var cloudRecovery: CloudSessionRecovery
     @Inject lateinit var neuralVoice: NeuralReplyVoice
     @Inject lateinit var localTextExecutor: LocalTextExecutor
 
     override fun onNewSession(args: Bundle?): VoiceInteractionSession =
-        SpeechKitVoiceSession(this, profileSource, companionTurns, cloudRecovery, neuralVoice, localTextExecutor)
+        SpeechKitVoiceSession(this, profileSource, companionTurns, neuralVoice, localTextExecutor)
 }
 
 /**
@@ -86,7 +83,6 @@ class SpeechKitVoiceSession(
     context: Context,
     private val profileSource: ConnectionProfileSource,
     private val companionTurns: CompanionTurnExecutor? = null,
-    private val cloudRecovery: CloudSessionRecovery? = null,
     private val neuralVoice: NeuralReplyVoice = NeuralReplyVoice.None,
     localTextExecutor: LocalTextExecutor? = null,
 ) : VoiceInteractionSession(context) {
@@ -188,19 +184,9 @@ class SpeechKitVoiceSession(
                 _uiState.value = AssistantUiState.Listening()
 
                 val outcome = AssistantListenTurn(
-                    sessionFactory = {
-                        try {
-                            DictationController(profile, context = context).openSession()
-                        } catch (e: SpeechKitApiException) {
-                            // The recovery blocks on the network and on a Companion
-                            // bind the system delivers on this very (main) thread:
-                            // run it on IO or it times out and freezes the overlay.
-                            val next = withContext(Dispatchers.IO) {
-                                recoveredListenProfile(profile, e, cloudRecovery)
-                            } ?: throw e
-                            DictationController(next, context = context).openSession()
-                        }
-                    },
+                    // A rejected bearer is renewed once inside the API; any hosted
+                    // failure after that listens with the on-device model.
+                    sessionFactory = { DictationController(profile, context = context).openSession() },
                     audioCapture = MicAudioCapture(),
                     intentRouter = intentRouter,
                     executeIntent = { intent -> intentRouter.execute(context, intent) },
@@ -260,7 +246,8 @@ class SpeechKitVoiceSession(
                 _uiState.value = if (denial != null) {
                     planDenied(denial)
                 } else {
-                    AssistantUiState.Error("Server ${e.httpStatus} (${e.code})")
+                    // Never a status code, token or sign-in text: say recognition failed.
+                    AssistantUiState.Error(context.getString(R.string.speechkit_assistant_stream_failed))
                 }
             } catch (e: Exception) {
                 VoiceLog.e(VoiceLog.ASSIST, "listen failed", e)

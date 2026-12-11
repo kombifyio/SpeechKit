@@ -89,7 +89,11 @@ func (h *Handler) transcribe(r *http.Request, raw []byte, contentType string, op
 	scope.UserID, scope.TenantID = owner.UserID, owner.OrgID
 	ctx = speechstorage.WithScope(ctx, scope)
 	ctx = internalcustomize.WithVocabularyRef(ctx, middleware.VoicePrefsFromContext(r.Context()).Vocabulary)
-	opts, replacements := h.applyCustomizationHints(ctx, opts)
+	inDoubt := middleware.IdentityFromContext(r.Context()).VoiceInDoubt
+	var replacements []speechcustomize.Replacement
+	if !inDoubt {
+		opts, replacements = h.applyCustomizationHints(ctx, opts)
+	}
 	result, err := h.router.Route(ctx, decoded.PCM, durationSecs, opts)
 	latency := time.Since(started)
 
@@ -138,7 +142,7 @@ func (h *Handler) transcribe(r *http.Request, raw []byte, contentType string, op
 		Speakers:             result.Speakers,
 		CustomizationActions: customizationActions,
 	}
-	if h.store != nil {
+	if h.store != nil && !inDoubt {
 		// History uses the established request scope plus verified ownership.
 		// The recognition-only user scope must not relocate existing history.
 		persistCtx := storageauth.ContextWithRequestOwner(r.Context(), r)

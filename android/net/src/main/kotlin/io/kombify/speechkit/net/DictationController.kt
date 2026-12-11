@@ -12,12 +12,14 @@ import io.kombify.speechkit.stt.parakeet.LocalParakeetSession
 import io.kombify.speechkit.stt.parakeet.ParakeetOnDevice
 import io.kombify.speechkit.stt.streaming.KeepAliveSession
 import io.kombify.speechkit.stt.streaming.StreamingSttSession
+import io.kombify.speechkit.stt.streaming.TranscriptEvent
 import io.kombify.speechkit.stt.streaming.DictationSegmentOptions
 import io.kombify.speechkit.stt.LocalSpeechAudio
 import io.kombify.speechkit.stt.LocalSpeechLimits
 import io.kombify.speechkit.stt.streaming.VocabularySession
 import io.kombify.speechkit.stt.system.SystemSpeechRecognizerSession
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.flow.takeWhile
 import okhttp3.OkHttpClient
 
 /**
@@ -53,8 +55,9 @@ class DictationController(
      * [StreamingSttSession.capturesOwnAudio] before starting their own
      * AudioRecord capture — the system tier records the mic itself.
      *
-     * @throws SpeechKitApiException when a server session mint is rejected
-     *   (unauthenticated, per-user limit, server down).
+     * @throws SpeechKitApiException when a server session mint fails for any
+     *   reason and no permitted on-device model can take over; with one, the
+     *   session dictates on the device instead and nothing is thrown.
      * @throws IllegalStateException for [ConnectionProfile.SystemOnDevice]
      *   or [ConnectionProfile.Local] without a [context], and for
      *   [ConnectionProfile.Local] when no usable Parakeet model is installed
@@ -113,9 +116,11 @@ class DictationController(
                     else -> throw io.kombify.speechkit.domain.ExecutionFailure(io.kombify.speechkit.domain.ExecutionFailureKind.UNAVAILABLE, "No cloud transcription adapter")
                 }
             } catch (error: CancellationException) { throw error }
+              catch (error: io.kombify.speechkit.domain.ExecutionFailure) { throw error }
               catch (error: Exception) {
-                if (offlineFallbackAllowed(error)) throw io.kombify.speechkit.domain.ExecutionFailure(io.kombify.speechkit.domain.ExecutionFailureKind.TRANSIENT, "Speech endpoint unavailable", error)
-                throw error
+                // Any hosted failure (also a bearer refused after its one renewal) lets a permitted
+                // on-device model take over; the user never gets a sign-in or server error for it.
+                throw io.kombify.speechkit.domain.ExecutionFailure(io.kombify.speechkit.domain.ExecutionFailureKind.TRANSIENT, "Speech endpoint unavailable", error)
             } finally { wav.fill(0) }
         }
         suspend fun localPcm(pcm: ByteArray, options: DictationSegmentOptions): String {
@@ -126,6 +131,18 @@ class DictationController(
             localEngineId = result.engineId
             if (result.fallbackFrom != null) fallbackReason = "local_adapter_unavailable"
             return result.text
+        }
+        // On-device transcription of buffered audio: the local adapter router, else the Parakeet model.
+        val replayableLocal: (suspend (ByteArray, DictationSegmentOptions) -> String)? = when {
+            !localAllowed -> null
+            localSpeech?.available(options) == true -> ({ pcm, segment -> localPcm(pcm, segment) })
+            nativeFiles != null -> ({ pcm, segment ->
+                requireInvocation()
+                val text = transcribeOnce(LocalParakeetSession(nativeFiles), pcm, segment)
+                requireInvocation()
+                text
+            })
+            else -> null
         }
         fun localSession(): StreamingSttSession = when {
             bufferedLocal -> BatchDictationSession.withPcmTranscriber(LocalSpeechLimits.MAX_PCM_BYTES, phraseDrafts = true) { pcm, segment ->
@@ -147,7 +164,7 @@ class DictationController(
         fun endpointBatch(): StreamingSttSession = BatchDictationSession.withPcmTranscriber(FirebaseAudioTranscriber.MAX_AUDIO_BYTES - 44, phraseDrafts = true) { pcm, segment ->
             val result = io.kombify.speechkit.domain.executeGeneration(
                 policy ?: io.kombify.speechkit.domain.ExecutionPolicy(io.kombify.speechkit.domain.ExecutionMode.ENDPOINT_ONLY, true),
-                if (localSpeech != null && policy?.mode == io.kombify.speechkit.domain.ExecutionMode.PREFER_ENDPOINT) ({ localPcm(pcm, segment) }) else null,
+                if (policy?.mode == io.kombify.speechkit.domain.ExecutionMode.PREFER_ENDPOINT) replayableLocal?.let { local -> { local(pcm, segment) } } else null,
                 { remotePcm(pcm, segment) },
             )
             requireInvocation()
@@ -176,22 +193,28 @@ class DictationController(
                     )
 
                 is ConnectionProfile.Server -> {
-                    val api = SpeechKitServerApi(selected, okHttp, context = context)
+                    var api: SpeechKitServerApi? = null
                     val mint = try {
-                        api.createDictationStreamSession()
+                        SpeechKitServerApi(selected, okHttp, context = context).also { api = it }.createDictationStreamSession()
                     } catch (e: CancellationException) {
                         throw e
                     } catch (e: Exception) {
-                        // Server down or no network: dictate with the ready offline model instead of failing.
-                        // A rejected sign-in (401/403) or a plan denial is never masked: the caller's recovery
-                        // (token refresh, sign-in prompt, plan notice) must run, so those always propagate.
-                        if (!offlineFallbackAllowed(e)) throw e
+                        // The hosted path failed for any reason: refused or expired bearer after its one
+                        // renewal, plan, server down, no network. Dictate with the ready on-device model at
+                        // once instead of failing; voice is never refused on the device (golden rule 2).
+                        VoiceLog.w(VoiceLog.DICTATION, "hosted session unavailable (${(e as? SpeechKitApiException)?.httpStatus ?: e.javaClass.simpleName}); trying on-device")
                         val app = context ?: throw e
                         val fallbackProfile = if (policy == null) {
                             if (OnDeviceEngine.choice(app) == OnDeviceEngine.Choice.PARAKEET && ParakeetOnDevice.usableFiles(app) != null) ConnectionProfile.Local else null
                         } else if (candidates?.contains(ExecutionLocation.DEVICE) == true) localProfile else null
                         if (fallbackProfile == null) throw e
-                        val local = localSession()
+                        // Prefer an on-device model that takes PCM: the host already holds the words
+                        // spoken while the mint was pending, which the system recognizer cannot take.
+                        val local = when {
+                            bufferedLocal -> localSession()
+                            nativeFiles != null -> LocalParakeetSession(nativeFiles)
+                            else -> localSession()
+                        }
                         executionLocation = ExecutionLocation.DEVICE
                         fallbackReason = "endpoint_unavailable"
                         return finish(local, onDevice = true)
@@ -200,14 +223,27 @@ class DictationController(
                         // KeepAliveSession for the idle watchdog; RetryingDictationSession
                         // rescues a dead stream via one batch POST. The system tier is
                         // unwrapped — no transport, no watchdog.
+                        // A dropped stream replays its buffered audio on the device first, then hosted batch.
+                        val localRescue = replayableLocal
+                            ?.takeIf { candidates?.contains(ExecutionLocation.DEVICE) == true }
+                            ?.let { local ->
+                                suspend {
+                                    executionLocation = ExecutionLocation.DEVICE
+                                    fallbackReason = "endpoint_unavailable"
+                                    BatchDictationSession.withPcmTranscriber(LocalSpeechLimits.MAX_PCM_BYTES) { pcm, segment ->
+                                        BatchTranscribeResponse(text = local(pcm, segment))
+                                    }
+                                }
+                            }
                         KeepAliveSession(
                             RetryingDictationSession(
                                 delegate = DictationWsClient(okHttp).connect(mint, context?.let { StoredConnectionSelection(it) }, selected.takeIf { context != null }),
                                 batchSessionFactory = { endpointBatch() },
+                                localSessionFactory = localRescue,
                             ),
                         )
                     } else {
-                        runCatching { api.deleteDictationStreamSession(mint.sessionId) }
+                        runCatching { checkNotNull(api).deleteDictationStreamSession(mint.sessionId) }
                         VoiceLog.i(VoiceLog.DICTATION, "server has no streaming; using batch")
                         endpointBatch()
                     }
@@ -256,12 +292,25 @@ class DictationController(
     }
 }
 
-/**
- * Only an unreachable or failing server lets dictation fall back to the offline model: a network error or
- * a 5xx. Sign-in (401/403) and plan denials stay with the caller, which knows how to recover or explain.
- */
-private fun offlineFallbackAllowed(e: Exception): Boolean = when (e) {
-    is SpeechKitApiException -> e.denial == null && e.httpStatus >= 500
-    is java.io.IOException -> true
-    else -> false
+/** Runs one segment of [pcm] through a local session that takes audio (not the system recognizer). */
+private suspend fun transcribeOnce(
+    session: StreamingSttSession,
+    pcm: ByteArray,
+    options: DictationSegmentOptions,
+): String = try {
+    session.startSegment(options)
+    session.sendAudio(pcm)
+    session.finishSegment()
+    var text: String? = null
+    var failure: TranscriptEvent.Failure? = null
+    session.events.takeWhile { it !is TranscriptEvent.SegmentDone }.collect { event ->
+        if (event is TranscriptEvent.Final) text = event.text
+        if (event is TranscriptEvent.Failure) failure = event
+    }
+    text ?: throw io.kombify.speechkit.domain.ExecutionFailure(
+        io.kombify.speechkit.domain.ExecutionFailureKind.UNAVAILABLE,
+        failure?.code ?: "local_transcription_failed",
+    )
+} finally {
+    runCatching { session.close() }
 }

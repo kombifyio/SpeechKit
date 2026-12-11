@@ -91,10 +91,12 @@ func (a *Adapter) readPump(ctx context.Context, done chan<- struct{}) {
 					a.sendProviderError(ctx, "tool_response_failed", err, false)
 				}
 			case MsgCancel:
+				a.logClientControl("cancel")
 				a.handleCancel(ctx)
 			case MsgPing:
 				a.sendJSON(ctx, PongFrame{Type: MsgPong})
 			case MsgStop:
+				a.logClientControl("stop")
 				a.dialog.clientClosed.Store(true)
 				a.sendJSON(ctx, SessionEndFrame{
 					Type:             MsgSessionEnd,
@@ -129,6 +131,23 @@ func (a *Adapter) readPump(ctx context.Context, done chan<- struct{}) {
 			}
 		}
 	}
+}
+
+// logClientControl records a client cancel or stop with the reply state it
+// met, so a session that ends without an answer shows whether the device cut
+// or left a reply that was already playing. reply_audio_ms is how long ago
+// the first reply audio went out (-1 before any).
+func (a *Adapter) logClientControl(frame string) {
+	sessionID := ""
+	if a.Session != nil {
+		sessionID = a.Session.ID
+	}
+	replyAudioMs := int64(-1)
+	if first := a.dialog.firstAudioAtMs.Load(); first > 0 {
+		replyAudioMs = time.Now().UnixMilli() - first
+	}
+	slog.Info("voiceagent: client "+frame, "session_id", sessionID, "reply_active", a.replyActive.get(),
+		"reply_audio_ms", replyAudioMs, "turns", a.dialog.turns.Load(), "user_turns", a.dialog.userTurns.Load())
 }
 
 // handleCancel implements the client `cancel` frame (see MsgCancel):

@@ -1,6 +1,6 @@
 //go:build linux
 
-// Package main is the canonical SpeechKit Linux container
+// Package main is the canonical kombify SpeechKit Linux container
 // server. It exposes all three modes (Dictation, Assist, Voice Agent)
 // over HTTP / WebSocket.
 //

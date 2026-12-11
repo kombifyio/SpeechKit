@@ -140,7 +140,6 @@
       "wake": { "phrase": "hey_jarvis", "score": 0.62, "preroll_ms": 1500 }
     },
     "state_verifying": { "type": "state", "state": "verifying" },
-    "wake_verified": { "type": "wake_verified", "phrase": "hey_jarvis" },
-    "wake_rejected": { "type": "wake_rejected", "phrase": "hey_jarvis", "reason": "no_match" }
+    "wake_verified": { "type": "wake_verified", "phrase": "hey_jarvis" }
   }
 }

@@ -9,6 +9,7 @@ import helium314.keyboard.latin.SpeechKitVoiceBridge
 import io.kombify.speechkit.app.build.ShippedDefaults
 import io.kombify.speechkit.app.companion.CoinstallTurnClient
 import io.kombify.speechkit.app.companion.CompanionProvisioner
+import io.kombify.speechkit.app.companion.reprovisionCompanionBearer
 import io.kombify.speechkit.app.keyboard.InlineVoicePanel
 import io.kombify.speechkit.app.keyboard.SpeechKitStripLayout
 import io.kombify.speechkit.app.voice.NeuralVoiceEngine
@@ -74,7 +75,9 @@ class SpeechKitApplication : App() {
         )
         io.kombify.speechkit.app.di.configureDefaultConnectionSelection()
         io.kombify.speechkit.net.StoredConnectionSelection(this).snapshot(ShippedDefaults.shippedProfile())
-        installCloudSessionLifecycle()
+        val entry = EntryPointAccessors
+            .fromApplication(this, KeyboardEntryPoint::class.java)
+        installCloudSessionLifecycle(entry.companionProvisioner())
         // The signed-in account's vocabulary: last synced pack first, so an
         // offline start keeps it, then a fresh one.
         AccountVocabulary.restore(this)
@@ -84,8 +87,6 @@ class SpeechKitApplication : App() {
         // process lifetime: the panel itself is built per activation and takes
         // the InputMethodService it is given, so it holds no service across
         // keyboard restarts.
-        val entry = EntryPointAccessors
-            .fromApplication(this, KeyboardEntryPoint::class.java)
         kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.IO).launch {
             runCatching {
                 io.kombify.speechkit.app.di.autoConnectCompanionIfUnselected(this@SpeechKitApplication, entry.companionProvisioner())
@@ -103,11 +104,13 @@ class SpeechKitApplication : App() {
     /**
      * One token lifecycle for every process entry point (Settings, keyboard,
      * assistant): requests ask it for the bearer, so the stored cloud
-     * session is renewed shortly before it expires and signed out when its
-     * refresh token is refused. Builds without a sign-in client id have no
-     * session to renew and leave bearers untouched.
+     * session is renewed shortly before it expires. A session this device
+     * signed in to is refreshed with its refresh token and signed out when
+     * that token is refused (builds without a sign-in client id have none).
+     * A bearer Companion provisioned is renewed by asking Companion again,
+     * which works without opening Companion.
      */
-    private fun installCloudSessionLifecycle() {
+    private fun installCloudSessionLifecycle(companion: CompanionProvisioner) {
         val clientId = ShippedDefaults.cloudAuthClientId
         val auth = if (clientId.isEmpty()) {
             null
@@ -119,6 +122,15 @@ class SpeechKitApplication : App() {
                 store = StoredCloudSession(this),
                 refresher = { refreshToken ->
                     auth?.refreshSession(refreshToken) ?: CloudRefresh.Unavailable
+                },
+                reprovisioner = { session, reason ->
+                    reprovisionCompanionBearer(
+                        this,
+                        companion,
+                        session,
+                        ShippedDefaults.tokenClaimNamespace,
+                        reason,
+                    )
                 },
             ),
         )

@@ -343,6 +343,12 @@ func (a *Adapter) Run(parent context.Context) {
 		// tools, instructions, recognition profile or media transport.
 		start = StartFrame{Type: MsgStart, Provider: "anonymous-guide", Locale: a.Session.AnonymousLocale, MediaTransport: MediaTransportWebSocket}
 	}
+	if a.Session != nil && a.Session.Owner.VoiceInDoubt {
+		// Installed clients can still request agent-specific capabilities.
+		// Only language and media preferences carry into the standalone voice session.
+		start = StartFrame{Type: MsgStart, Locale: start.Locale, Timezone: start.Timezone, Voice: start.Voice,
+			MediaTransport: start.MediaTransport, Wake: start.Wake}
+	}
 	personaFromPref := a.applyVoicePrefDefaults(&start)
 	// Select the realtime backend for this session. Tests pre-set a.Provider;
 	// production picks from the factory map by the client-requested provider
@@ -501,7 +507,7 @@ func (a *Adapter) Run(parent context.Context) {
 		if cfg.DirectEndpoint != nil {
 			cfg.SystemPrompt, cfg.RefinementPrompt = "", ""
 		}
-		if a.Vocabulary != nil {
+		if a.Vocabulary != nil && !a.Session.Owner.VoiceInDoubt {
 			vocab := a.Vocabulary(ctx, a.Session.Owner.UserID, a.Session.Owner.OrgID, a.Session.VoicePrefs, cfg.Locale)
 			cfg.Keyterms = vocab.Keyterms
 			cfg.VocabularyPrompt = vocab.Prompt
@@ -584,17 +590,6 @@ func (a *Adapter) Run(parent context.Context) {
 			return
 		}
 	}
-	// Second-stage wake word check: after active admission and before tools or
-	// provider connection. A rejected candidate releases its slot on close.
-	var wakeAudio []byte
-	if start.Wake != nil && a.WakeVerifier != nil && transport != MediaTransportLiveKit {
-		audio, ok, reason := a.verifyWake(ctx, start)
-		if !ok {
-			endReason = reason
-			return
-		}
-		wakeAudio = audio
-	}
 	// Merge the front door's server-executed control tools into the
 	// provider config before Connect.
 	if cfg.DirectEndpoint == nil {
@@ -617,6 +612,19 @@ func (a *Adapter) Run(parent context.Context) {
 			}
 			a.modeSlot.Bind(agent)
 		}
+	}
+	// Second-stage wake word check (verifyWake). The person is still speaking
+	// the request while it reads the candidate's audio, so budget activation
+	// and the provider connect run alongside it, never after it: the media leg
+	// is ready by the time the request is. It is the only reader of the device
+	// socket until the read pump starts, which happens after it is joined.
+	var wakeDone chan wakeCheckResult
+	if start.Wake != nil && a.WakeVerifier != nil && transport != MediaTransportLiveKit {
+		wakeDone = make(chan wakeCheckResult, 1)
+		go func() {
+			audio, ok, reason := a.verifyWake(ctx, start)
+			wakeDone <- wakeCheckResult{audio: audio, ok: ok, reason: reason}
+		}()
 	}
 	if a.Session != nil && a.Session.VoiceBudget.Deferred {
 		if code, message := a.activateVoiceBudget(ctx, budget); code != "" {
@@ -688,6 +696,15 @@ func (a *Adapter) Run(parent context.Context) {
 		return
 	}
 
+	var wakeAudio []byte
+	if wakeDone != nil {
+		wake := <-wakeDone
+		if !wake.ok {
+			endReason = wake.reason
+			return
+		}
+		wakeAudio = wake.audio
+	}
 	// The verified wake audio (request after the phrase) goes to the provider
 	// first; frames the device sent meanwhile follow through readPump.
 	for off := 0; off < len(wakeAudio); off += 3200 {

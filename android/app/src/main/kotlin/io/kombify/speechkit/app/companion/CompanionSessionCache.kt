@@ -21,7 +21,8 @@ internal class CompanionSessionCache(
     fun needsRefresh(): Boolean {
         if (value == null) return true
         val expiry = expiresAtEpochMs
-        if (expiry > 0L) return nowMs() >= expiry
+        // Ask again shortly before expiry: Companion renews its bearer below two minutes.
+        if (expiry > 0L) return nowMs() >= expiry - RENEW_AHEAD_MS
         return nowMs() - atMs >= ttlMs
     }
 
@@ -37,3 +38,5 @@ internal class CompanionSessionCache(
         expiresAtEpochMs = 0L
     }
 }
+
+private const val RENEW_AHEAD_MS = 90_000L

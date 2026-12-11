@@ -29,13 +29,13 @@ import java.util.concurrent.atomic.AtomicReference
  */
 class CompanionProvisioner internal constructor(
     private val installed: () -> Boolean,
-    private val binder: () -> CompanionProvision,
+    private val binder: (rejectedBearer: String?) -> CompanionProvision,
     private val cache: CompanionSessionCache = CompanionSessionCache(),
     private val executor: Executor = companionProvisionExecutor,
 ) {
     constructor(context: Context) : this(
         installed = { companionInstalled(context) },
-        binder = { bindCompanion(context) },
+        binder = { rejectedBearer -> bindCompanion(context, rejectedBearer) },
     )
 
     private val refreshing = AtomicBoolean(false)
@@ -59,7 +59,7 @@ class CompanionProvisioner internal constructor(
      */
     fun provisionNow(): CompanionProvision {
         if (!installed()) return CompanionProvision.Unavailable
-        val outcome = binder()
+        val outcome = binder(null)
         when (outcome) {
             is CompanionProvision.Session -> cache.offer(outcome.profile, outcome.expiresAtEpochMs)
             CompanionProvision.Empty -> cache.clear()
@@ -68,33 +68,22 @@ class CompanionProvisioner internal constructor(
         return outcome
     }
 
-    /** Fetch a renewal credential without changing the shared Companion cache. */
-    suspend fun provisionForVoiceRenewal(): CompanionProvision =
-        runInterruptible(Dispatchers.IO) { if (installed()) binder() else CompanionProvision.Unavailable }
-
     /**
-     * A 401 on the provisioned Cloud session. Re-invokes Companion
-     * `provision()` and never keeps the dead bearer: Empty, Rejected, and
-     * Unavailable all clear. A failure that was not this Cloud session
-     * (self-host, tester origin) is left alone.
+     * Fetch a renewal credential without changing the shared Companion cache.
+     *
+     * [rejectedBearer] is a bearer the Gateway answered 401 for: Companion is asked to renew it rather
+     * than answer with the session it still holds, and answers [CompanionProvision.Unavailable] when it
+     * cannot renew right now. A Companion older than the request ignores it and hands the held bearer
+     * back, which is reported as Unavailable as well, so a refused bearer is never reused.
      */
-    fun recoverFromUnauthorized(failed: ConnectionProfile): CompanionProvision {
-        val server = failed as? ConnectionProfile.Server ?: return CompanionProvision.Unavailable
-        val cached = cache.current()
-        if (cached == null || cached.bearerToken != server.bearerToken) {
-            return CompanionProvision.Unavailable
+    suspend fun provisionForVoiceRenewal(rejectedBearer: String? = null): CompanionProvision =
+        runInterruptible(Dispatchers.IO) {
+            if (installed()) binder(rejectedBearer) else CompanionProvision.Unavailable
         }
-        cache.clear()
-        if (!installed()) return CompanionProvision.Unavailable
-        val outcome = binder()
-        when (outcome) {
-            is CompanionProvision.Session -> cache.offer(outcome.profile, outcome.expiresAtEpochMs)
-            CompanionProvision.Empty,
-            CompanionProvision.Rejected,
-            CompanionProvision.Unavailable,
-            -> Unit
-        }
-        return outcome
+
+    /** Keep the cached session in step with a bearer renewed for the same account. */
+    fun offer(session: CompanionProvision.Session) {
+        cache.offer(session.profile, session.expiresAtEpochMs)
     }
 
     /** Start a bind so the first dictation can already see a user session. */
@@ -106,7 +95,7 @@ class CompanionProvisioner internal constructor(
         if (!refreshing.compareAndSet(false, true)) return
         executor.execute {
             try {
-                when (val outcome = binder()) {
+                when (val outcome = binder(null)) {
                     is CompanionProvision.Session -> cache.offer(outcome.profile, outcome.expiresAtEpochMs)
                     CompanionProvision.Empty -> cache.clear()
                     CompanionProvision.Rejected, CompanionProvision.Unavailable -> Unit
@@ -134,10 +123,16 @@ private fun companionInstalled(context: Context): Boolean =
 
 // ANDROID_ID is the contract v1 ProvisionRequest.deviceId: Companion keys
 // idempotent provisioning on it (docs/architecture/android-coinstall-contract.md).
+// [rejectedBearer] rides in the additive ProvisionRequest.rejectedBearerDigest as
+// a digest: Companion renews that bearer instead of answering with the session it
+// still holds (docs/architecture/android-coinstall-contract.md, "Bearer lifetime").
 @SuppressLint("HardwareIds")
-private fun bindCompanion(context: Context): CompanionProvision {
+private fun bindCompanion(context: Context, rejectedBearer: String? = null): CompanionProvision {
     val ready = CountDownLatch(1)
     val outcome = AtomicReference<CompanionProvision>(CompanionProvision.Unavailable)
+    // Only a bearer the caller names as refused can come back refused: an ordinary
+    // provision legitimately answers with the session already held.
+    val renewalAsked = !rejectedBearer.isNullOrEmpty()
     val conn = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName?, service: IBinder?) {
             companionBinderExecutor.execute {
@@ -153,18 +148,25 @@ private fun bindCompanion(context: Context): CompanionProvision {
                                 context.contentResolver,
                                 Settings.Secure.ANDROID_ID,
                             ).orEmpty()
+                            rejectedBearerDigest = CoinstallContract.bearerDigest(rejectedBearer)
                         },
                     )
                     val url = provisioned?.serverUrl?.trim().orEmpty()
                     val token = provisioned?.bearerToken?.trim().orEmpty()
+                    val handedBackTheRefusedBearer = renewalAsked && token == rejectedBearer
                     outcome.set(
-                        if (url.isNotEmpty() && token.isNotEmpty()) {
-                            CompanionProvision.Session(
-                                ConnectionProfile.Server(url, token),
-                                expiresAtEpochMs = provisioned.expiresAtEpochMs,
-                            )
-                        } else {
-                            CompanionProvision.Empty
+                        when {
+                            url.isNotEmpty() && token.isNotEmpty() && !handedBackTheRefusedBearer ->
+                                CompanionProvision.Session(
+                                    ConnectionProfile.Server(url, token),
+                                    expiresAtEpochMs = provisioned.expiresAtEpochMs,
+                                )
+                            // A renewal that cannot run now (older Companion, offline, identity
+                            // provider fault) is retried later or answered on the device, never
+                            // by sending the refused bearer again.
+                            renewalAsked || provisioned?.renewalOutcome == CoinstallContract.RENEWAL_UNAVAILABLE ->
+                                CompanionProvision.Unavailable
+                            else -> CompanionProvision.Empty
                         },
                     )
                 } catch (_: SecurityException) {

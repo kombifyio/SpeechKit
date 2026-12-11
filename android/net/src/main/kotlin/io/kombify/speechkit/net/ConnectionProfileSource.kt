@@ -207,6 +207,7 @@ object StoredServerProfile {
             refreshToken = prefs.getString(KEY_CLOUD_REFRESH, null)?.trim()?.ifEmpty { null },
             expiresAtEpochMs = prefs.getLong(KEY_CLOUD_EXPIRES_AT, 0L),
             generation = if (hasOwnCloudSession(context)) cloudGeneration(prefs) else null,
+            origin = prefs.getString(KEY_CLOUD_URL, null)?.trim()?.trimEnd('/'),
         )
     }
 

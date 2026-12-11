@@ -29,6 +29,10 @@ import java.io.ByteArrayOutputStream
  * - The rescue Final is re-mapped onto the failing stream's segment id so
  *   consumer correlation (composing region per segment) keeps working.
  *
+ * With [localSessionFactory] the buffered audio goes to the on-device model
+ * first, so a lost connection never waits on a second network request; the
+ * hosted batch is tried only when no local model took it.
+ *
  * On a successful rescue the original Failure is swallowed and replaced by
  * `Final` + `SegmentDone`; the delegate's trailing `Closed` still flows so
  * consumers release the dead session. If the batch retry fails too, the
@@ -37,6 +41,7 @@ import java.io.ByteArrayOutputStream
 class RetryingDictationSession(
     private val delegate: StreamingSttSession,
     private val batchSessionFactory: suspend () -> StreamingSttSession,
+    private val localSessionFactory: (suspend () -> StreamingSttSession)? = null,
     private val retryableCodes: Set<String> = DEFAULT_RETRYABLE_CODES,
     private val maxBufferBytes: Int = DEFAULT_MAX_BUFFER_BYTES,
 ) : StreamingSttSession {
@@ -150,7 +155,7 @@ class RetryingDictationSession(
             code in retryableCodes &&
             synchronized(buffer) { buffer.size() } > 0
 
-    /** Runs the buffered audio through one batch session. Null = no rescue. */
+    /** Runs the buffered audio through the local, then the batch session. Null = no rescue. */
     private suspend fun runBatchRescue(): TranscriptEvent.Final? {
         retriedThisSegment = true
         val pcm = synchronized(buffer) {
@@ -160,8 +165,14 @@ class RetryingDictationSession(
         }
         if (pcm.isEmpty()) return null
 
-        return try { runCatching {
-            val batch = batchSessionFactory()
+        return try {
+            listOfNotNull(localSessionFactory, batchSessionFactory).firstNotNullOfOrNull { factory -> rescueWith(factory, pcm) }
+        } finally { pcm.fill(0) }
+    }
+
+    private suspend fun rescueWith(factory: suspend () -> StreamingSttSession, pcm: ByteArray): TranscriptEvent.Final? =
+        runCatching {
+            val batch = factory()
             try {
                 batch.startSegment(options)
                 batch.sendAudio(pcm)
@@ -180,8 +191,6 @@ class RetryingDictationSession(
                 runCatching { batch.close() }
             }
         }.onFailure { if (it is CancellationException) throw it }.getOrNull()
-        } finally { pcm.fill(0) }
-    }
 
     companion object {
         /**

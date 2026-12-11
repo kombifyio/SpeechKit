@@ -407,7 +407,7 @@ func (a *StreamAdapter) startSegment(ctx context.Context, id uint64, start Strea
 	segCtx, segCancel := context.WithCancel(ctx)
 	streamOpts := start.Options()
 	var replacements []speechcustomize.Replacement
-	if a.Customization != nil {
+	if a.Customization != nil && (a.Session == nil || !a.Session.Owner.VoiceInDoubt) {
 		if a.Session != nil {
 			// Upgrade authentication is the verified ticket owner, not client headers.
 			scope := speechstorage.ScopeFromContext(segCtx)

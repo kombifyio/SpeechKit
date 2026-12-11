@@ -263,7 +263,8 @@ func (h *StreamHandler) createSession(w http.ResponseWriter, r *http.Request) {
 		Plan:   id.Plan,
 		Role:   id.Role,
 		// Only a verified v3 edge envelope sets it; admission counts per device.
-		DeviceID: id.DeviceID,
+		DeviceID:     id.DeviceID,
+		VoiceInDoubt: id.VoiceInDoubt,
 	}, "", budget, nil)
 	if err == nil {
 		// Capture the edge-resolved voice preferences at mint time: the WS

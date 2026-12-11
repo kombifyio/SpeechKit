@@ -17,7 +17,9 @@ type Identity struct {
 	// envelope (auth_edge_envelope.go) or a paired LAN device token.
 	// Session admission counts per (UserID, DeviceID) (D-2026-10-26-14).
 	DeviceID string `json:"device_id,omitempty"`
-	Source   string `json:"source"` // "none" | "bearer" | "edge_hmac" | "basic" | "admin_session" | "device_token"
+	// VoiceInDoubt is set exclusively by the request-bound Gateway v4 envelope.
+	VoiceInDoubt bool   `json:"-"`
+	Source       string `json:"source"` // "none" | "bearer" | "edge_hmac" | "basic" | "admin_session" | "device_token"
 }
 
 type identityCtxKey struct{}

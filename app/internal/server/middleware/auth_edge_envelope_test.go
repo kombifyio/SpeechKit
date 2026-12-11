@@ -368,3 +368,56 @@ func TestEdgeEnvelopeV3PayloadVector(t *testing.T) {
 		t.Fatalf("v3 vector signature %s", got)
 	}
 }
+
+func TestVoiceContinuityEnvelopeIsScopedAndIgnoresAuthorityOverlays(t *testing.T) {
+	key := EdgeKey{ID: "primary", Secret: envelopeTestSecret}
+	now := time.Now()
+	for _, tc := range []struct {
+		method, path, user, role string
+		want                     int
+	}{
+		{http.MethodPost, "/api/v1/voiceagent/sessions", "auth0|subject", "", http.StatusOK},
+		{http.MethodPost, "/api/v1/dictation/stream/sessions", "anonymous:voice:device-key", "anonymous", http.StatusOK},
+		{http.MethodGet, "/api/v1/words", "auth0|subject", "", http.StatusOK},
+		{http.MethodGet, "/api/v1/words?scope=user&scope_key=other", "auth0|subject", "", http.StatusUnauthorized},
+		{http.MethodDelete, "/api/v1/voiceagent/sessions/record", "auth0|subject", "", http.StatusUnauthorized},
+		{http.MethodPost, "/api/v1/words", "auth0|subject", "", http.StatusUnauthorized},
+		{http.MethodPost, "/api/v1/voiceagent/sessions", "auth0|subject", "admin", http.StatusUnauthorized},
+	} {
+		t.Run(tc.method+" "+tc.path+" "+tc.role, func(t *testing.T) {
+			r := httptest.NewRequest(tc.method, tc.path, nil)
+			id := Identity{UserID: tc.user, OrgID: "default", Role: tc.role, DeviceID: "dev_continuity"}
+			if err := SignEdgeEnvelope(r, key, id, now); err != nil {
+				t.Fatal(err)
+			}
+			payload := strings.Join([]string{"speechkit.edge_auth.v4", key.ID, tc.method, requestSignedPath(r),
+				id.UserID, id.OrgID, id.Plan, id.Role, id.DeviceID, r.Header.Get(EdgeAuthTimestampHeader), r.Header.Get(EdgeAuthNonceHeader)}, "\n")
+			r.Header.Set(EdgeAuthSignatureHeader, "v4="+signEdgePayload(key.Secret, payload))
+			r.Header.Set(VoiceBudgetReservationHeader, "invalid-untrusted-overlay")
+			r.Header.Set(EdgeOboSubjectTokenHeader, "untrusted-overlay")
+			handler := envelopeAuth(t, http.HandlerFunc(func(w http.ResponseWriter, admitted *http.Request) {
+				got := IdentityFromContext(admitted.Context())
+				if !got.VoiceInDoubt || got.UserID != id.UserID || got.DeviceID != id.DeviceID ||
+					VoiceBudgetFromContext(admitted.Context()).ReservationID != "" || EdgeOboSubjectTokenFromContext(admitted.Context()) != "" {
+					t.Fatalf("unexpected continuity context: %+v", got)
+				}
+				w.WriteHeader(http.StatusOK)
+			}))
+			if status := serve(handler, r); status != tc.want {
+				t.Fatalf("got %d, want %d", status, tc.want)
+			}
+			if tc.want == http.StatusOK && serve(handler, r) != http.StatusUnauthorized {
+				t.Fatal("voice continuity envelope replayed")
+			}
+		})
+	}
+}
+
+func TestVoiceContinuityV4InteroperabilityVector(t *testing.T) {
+	payload := voiceContinuityPayload("primary", "POST", "/api/v1/voiceagent/sessions?locale=de",
+		"auth0|voice-vector", "default", "", "", "dev_vector", "1796889600", "voice-vector-nonce")
+	const expected = "zNMqIdrT8o-yGXO77JJsbN1A7qwgZZXe61ve1vqYM_0"
+	if actual := signEdgePayload("voice-continuity-vector-secret", payload); actual != expected {
+		t.Fatalf("v4 signature differs from the Gateway vector: %q", actual)
+	}
+}

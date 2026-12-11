@@ -120,7 +120,7 @@ func RateLimit(opts RateLimitOptions) Middleware {
 				return
 			}
 			identity := IdentityFromContext(r.Context())
-			if skipRateLimit(identity) {
+			if identity.VoiceInDoubt || skipRateLimit(identity) {
 				next.ServeHTTP(w, r)
 				return
 			}

@@ -297,3 +297,11 @@ internal data class TokenResponse(
 
 @JsonClass(generateAdapter = true)
 internal data class OAuthError(val error: String = "")
+
+/**
+ * True when this install chose the hosted Cloud route, the only route whose
+ * bearer [CloudTokenLifecycle] renews. Kept here, with the rest of the hosted
+ * Cloud code, so the exported lifecycle names no hosted backend.
+ */
+internal fun io.kombify.speechkit.domain.ConnectionMode.isHostedCloud(): Boolean =
+    this == io.kombify.speechkit.domain.ConnectionMode.KOMBIFY_CLOUD

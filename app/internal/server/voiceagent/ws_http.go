@@ -238,6 +238,11 @@ func (h *Handler) createSession(w http.ResponseWriter, r *http.Request) {
 	input.AISessionID = strings.TrimSpace(input.AISessionID)
 	input.Provider = normalizeProviderName(input.Provider)
 	input.TargetAgentID = strings.TrimSpace(input.TargetAgentID)
+	if id.VoiceInDoubt {
+		// Answer through the server's ordinary voice provider without
+		// reopening a private chat, bound model or external endpoint.
+		input = createSessionRequest{Locale: input.Locale}
+	}
 	if h.anonymous {
 		budget := middleware.VoiceBudgetFromContext(r.Context())
 		if !middleware.IsAnonymousEdge(id) || !input.CloudProcessingConsent || input.Provider != "anonymous-guide" || input.AISessionID != "" || input.TargetAgentID != "" || input.DirectEndpoint != nil ||
@@ -282,7 +287,7 @@ func (h *Handler) createSession(w http.ResponseWriter, r *http.Request) {
 		agentDelegation = delegation
 	}
 	budget := wssession.VoiceBudget(middleware.VoiceBudgetFromContext(r.Context()))
-	if h.requireVoiceBudget && (id.Source != "edge_hmac" || budget.ReservationID == "" || !h.acceptsCreditBudget(budget)) {
+	if h.requireVoiceBudget && !id.VoiceInDoubt && (id.Source != "edge_hmac" || budget.ReservationID == "" || !h.acceptsCreditBudget(budget)) {
 		httpx.WriteError(w, http.StatusForbidden, "voice_budget_required", "Reserve AI credits before starting a voice session.")
 		return
 	}
@@ -300,7 +305,8 @@ func (h *Handler) createSession(w http.ResponseWriter, r *http.Request) {
 		Plan:   id.Plan,
 		Role:   id.Role,
 		// Only a verified v3 edge envelope sets it; admission counts per device.
-		DeviceID: id.DeviceID,
+		DeviceID:     id.DeviceID,
+		VoiceInDoubt: id.VoiceInDoubt,
 	}, input.AISessionID, budget, func(s *wssession.ManagedSession) {
 		h.reportUnstartedSession(settlement, s)
 	})
@@ -616,7 +622,7 @@ func (h *Handler) liveKitToken(w http.ResponseWriter, r *http.Request, sessionID
 }
 
 func (h *Handler) issueSessionLiveKitToken(ctx context.Context, session *ManagedSession) (LiveKitJoinInfo, error) {
-	if h.requireVoiceBudget && session.VoiceBudget.ReservationID == "" {
+	if h.requireVoiceBudget && !session.Owner.VoiceInDoubt && session.VoiceBudget.ReservationID == "" {
 		return LiveKitJoinInfo{}, errors.New("voiceagent: Voice quota reservation is required")
 	}
 	if session.VoiceBudget.ReservationID != "" {

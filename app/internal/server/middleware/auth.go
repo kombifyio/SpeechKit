@@ -281,7 +281,7 @@ func (a authRuntime) verifyEdge(r *http.Request) (Identity, bool) {
 }
 
 func (a authRuntime) serveAuthenticated(ctx context.Context, next http.Handler, w http.ResponseWriter, r *http.Request, id Identity) {
-	if !anonymousRouteAllowed(r, id) {
+	if !id.VoiceInDoubt && !anonymousRouteAllowed(r, id) {
 		writeAuthError(w)
 		return
 	}
@@ -302,6 +302,12 @@ func (a authRuntime) serveAuthenticated(ctx context.Context, next http.Handler, 
 		return
 	}
 	ctx = context.WithValue(profileContext, identityCtxKey{}, id)
+	if id.VoiceInDoubt {
+		// These requests carry identity and permission to answer. They do
+		// not carry a reservation or usable private agent or model authority.
+		next.ServeHTTP(w, r.WithContext(ctx))
+		return
+	}
 	// Attach the edge-forwarded OBO subject token ONLY when this request's
 	// identity was proven via edge-HMAC. Any other source (bearer, admin,
 	// smoke, none, oidc) cannot inject a credential through this header.

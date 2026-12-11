@@ -11,6 +11,10 @@ import io.kombify.speechkit.stt.streaming.TranscriptEvent
 import io.kombify.speechkit.vad.LevelVadDetector
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.consumeAsFlow
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.onEach
@@ -47,7 +51,26 @@ class UtteranceTranscriber(
     private val onLevel: (Float) -> Unit = {},
 ) {
     suspend fun transcribe(): UtteranceResult = coroutineScope {
-        val session = sessionFactory()
+        // Capture is the primitive (golden rule 1): the microphone opens before
+        // the session exists; frames wait here until its segment has started.
+        val held = Channel<ByteArray>(Channel.UNLIMITED)
+        val capture = launch {
+            try {
+                audioCapture.frames().collect { held.send(it.copyOf()) }
+                held.close()
+            } catch (cancelled: CancellationException) {
+                held.close()
+                throw cancelled
+            } catch (failure: Throwable) {
+                held.close(failure)
+            }
+        }
+        val session = try {
+            sessionFactory()
+        } catch (failure: Throwable) {
+            capture.cancel()
+            throw failure
+        }
         try {
             val result = CompletableDeferred<UtteranceResult>()
             val events = launch {
@@ -86,18 +109,20 @@ class UtteranceTranscriber(
                     }
                 }
             }
+            // The system recognizer records the microphone itself: release ours first.
+            if (session.capturesOwnAudio) capture.cancelAndJoin()
             session.startSegment(DictationSegmentOptions())
             VoiceLog.i(
                 VoiceLog.ASSIST,
                 "segment started capturesOwnAudio=${session.capturesOwnAudio}",
             )
             if (!session.capturesOwnAudio) {
-                val capture = captureUntilEndpoint(session)
-                if (capture.timedOut && !capture.sawSpeech) {
+                val captured = captureUntilEndpoint(session, held.consumeAsFlow())
+                if (captured.timedOut && !captured.sawSpeech) {
                     events.cancel()
                     VoiceLog.w(
                         VoiceLog.ASSIST,
-                        "no speech in ${MAX_CAPTURE_MILLIS}ms bytes=${capture.bytes}",
+                        "no speech in ${MAX_CAPTURE_MILLIS}ms bytes=${captured.bytes}",
                     )
                     return@coroutineScope UtteranceResult("", UtteranceResult.Reason.NO_SPEECH)
                 }
@@ -120,11 +145,12 @@ class UtteranceTranscriber(
             VoiceLog.e(VoiceLog.ASSIST, "utterance failed", e)
             throw e
         } finally {
+            capture.cancel()
             runCatching { session.close() }
         }
     }
 
-    private suspend fun captureUntilEndpoint(session: StreamingSttSession): CaptureEnd {
+    private suspend fun captureUntilEndpoint(session: StreamingSttSession, frames: Flow<ByteArray>): CaptureEnd {
         val meter = MicLevelMeter()
         val vad = LevelVadDetector()
         var lastFrameAt = System.nanoTime()
@@ -136,7 +162,7 @@ class UtteranceTranscriber(
         var bytes = 0
 
         val timedOut = withTimeoutOrNull(MAX_CAPTURE_MILLIS) {
-            audioCapture.frames()
+            frames
                 .onEach { frame ->
                     bytes += frame.size
                     session.sendAudio(frame)

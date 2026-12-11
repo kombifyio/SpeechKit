@@ -38,7 +38,6 @@ import helium314.keyboard.latin.SpeechKitVoiceBridge
 import helium314.keyboard.settings.SettingsActivity
 import io.kombify.speechkit.app.companion.CoinstallTurnClient
 import io.kombify.speechkit.app.companion.CoinstallTurnResult
-import io.kombify.speechkit.app.companion.recoverCloudSession
 import io.kombify.speechkit.app.companion.CompanionProvisioner
 import io.kombify.speechkit.app.hybrid.HybridActivity
 import io.kombify.speechkit.app.hybrid.HybridRuntime
@@ -60,7 +59,6 @@ import io.kombify.speechkit.domain.forInvocation
 import io.kombify.speechkit.domain.ConnectionProfileSource
 import io.kombify.speechkit.net.DictationController
 import io.kombify.speechkit.net.OnDeviceEngine
-import io.kombify.speechkit.net.SpeechKitApiException
 import io.kombify.speechkit.net.VoiceAgentAudio
 import io.kombify.speechkit.net.voiceAgentDriver
 import io.kombify.speechkit.net.VoiceAgentSessionDriver
@@ -252,6 +250,8 @@ class InlineVoicePanel(
      */
     override fun onInputViewStarted(service: InputMethodService) {
         currentService = service
+        // Renew a Cloud bearer close to expiry now, so the voice key opens at once.
+        io.kombify.speechkit.net.CloudBearer.prepare(application)
         KeyboardTextActions.applyPending(service)
         io.kombify.speechkit.app.voice.VoiceAgentOverlayStore.applyPendingInsert(service)
         // HeliBoard's SuggestionStripView holds a ContextThemeWrapper rather than
@@ -1023,7 +1023,6 @@ class InlineVoicePanel(
                         localReady = { false },
                         target = io.kombify.speechkit.net.StoredVoiceAgentTarget(service).read(profile),
                         localHandoff = null,
-                        recoverUnauthorized = { failed -> voiceRenewalProfiles.recoverUnauthorized(failed) },
                     )
                 }
             },
@@ -1427,24 +1426,13 @@ class InlineVoicePanel(
         options: io.kombify.speechkit.stt.streaming.DictationSegmentOptions,
         policyOverride: io.kombify.speechkit.domain.ExecutionPolicy? = null,
     ): StreamingSttSession {
-        return try {
-            DictationController(
-                profile = profile,
-                context = application,
-                policyOverride = policyOverride,
-            ).openSession(options)
-        } catch (e: SpeechKitApiException) {
-            if (e.httpStatus != 401) throw e
-            // Companion first, then this device's own refresh token.
-            val next = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-                recoverCloudSession(application, companion, profile)
-            } ?: throw e
-            DictationController(
-                profile = next,
-                context = application,
-                policyOverride = policyOverride,
-            ).openSession(options)
-        }
+        // A rejected bearer is renewed once inside the API (own refresh token or
+        // Companion); any hosted failure after that dictates on the device.
+        return DictationController(
+            profile = profile,
+            context = application,
+            policyOverride = policyOverride,
+        ).openSession(options)
     }
 
     /** What the user asked for when the permission trampoline took over. */
