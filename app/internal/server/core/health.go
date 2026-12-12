@@ -168,8 +168,9 @@ func statusRank(s ComponentStatus) int {
 
 // registerHealth wires /healthz, /livez and /readyz handlers onto the app mux.
 //
-// /healthz and /livez are pure liveness probes: they return 200 as long as the
-// process is up. /livez exists as an alias for Google Frontend / Cloud Run
+// /healthz and /livez are liveness probes: they return 200 as long as the
+// process is up (the body additionally carries the live database check).
+// /livez exists as an alias for Google Frontend / Cloud Run
 // origins where /healthz is intercepted by the edge proxy.
 // /readyz reflects mode readiness: 200 when every blocking component reports
 // StatusOK. /readyz/strict requires every registered component to report OK.
@@ -186,12 +187,27 @@ func registerHealth(app *App) {
 			"release_channel": releaseChannelStable,
 		}
 		// The Postgres store reports its schema floor, its newest migration
-		// and the newest recorded one.
+		// and the newest recorded one. That ledger read happens on every call
+		// (SchemaStatus bounds it to 2s and reports applied_max null on
+		// failure), so the database check below is a live result, not the
+		// boot-time "store" component: pass only when the ledger answered
+		// and reached the schema floor. Stores without a schema ledger
+		// (SQLite, in-memory) report unconfigured; the production-data
+		// probe asserts pass, so production on Postgres fails closed here
+		// (platform-fbcysc). Liveness stays HTTP 200 either way.
+		database := "unconfigured"
 		if reporter, ok := app.Store.(interface {
 			SchemaStatus(context.Context) store.SchemaStatus
 		}); ok {
-			body["schema"] = reporter.SchemaStatus(r.Context())
+			schema := reporter.SchemaStatus(r.Context())
+			body["schema"] = schema
+			if schema.AppliedMax != nil && *schema.AppliedMax >= schema.Floor {
+				database = "pass"
+			} else {
+				database = "fail"
+			}
 		}
+		body["checks"] = map[string]any{"database": map[string]string{"status": database}}
 		_ = json.NewEncoder(w).Encode(body)
 	}
 	app.Mux.HandleFunc("/healthz", liveHandler)

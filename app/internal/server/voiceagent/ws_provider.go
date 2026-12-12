@@ -22,6 +22,15 @@ type ProviderFactory interface {
 	NewProvider() LiveProviderAdapter
 }
 
+// ProviderConfigAdapter is implemented by a provider factory whose provider
+// must see a session config of its own instead of the one another provider
+// resolved: after a failover the successor needs its own API key and a voice
+// its catalogue holds for the session locale, never the failed provider's.
+// A factory without it receives the session config unchanged.
+type ProviderConfigAdapter interface {
+	AdaptConfig(cfg LiveConfigFrame) LiveConfigFrame
+}
+
 // LiveProviderAdapter is the minimal slice of the kernel's LiveProvider
 // interface the Server-Target adapter needs. Keeping it narrow makes it
 // trivial for tests to stub without pulling in provider SDK types.

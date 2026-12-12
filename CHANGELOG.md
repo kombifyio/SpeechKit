@@ -175,6 +175,22 @@ Experimental integrations use a separate module. Voice agents now recognize
 their adapter names when resolving supported options. Command-line and MCP
 behavior is unchanged.
 
+## 0.83.1 (2026-12-12)
+
+### Features
+
+* **speechkit:** report database check on live health endpoint
+
+### Bug Fixes
+
+* **speechkit-android:** account for the speech held from the mic press
+* **speechkit:** fail open budget, limit and authority checks with 60-minute grace
+* **speechkit:** fail over Gemini connect and receive errors to Deepgram in-session
+
+### Release documentation
+
+* **release:** add published SpeechKit 0.83.0 highlights
+
 ## 0.83.0 (2026-12-11)
 
 ### Features

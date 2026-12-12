@@ -135,6 +135,13 @@ func NewPostgresStore(cfg StoreConfig) (*PostgresStore, error) {
 	if err != nil {
 		return nil, fmt.Errorf("open postgres: %w", err)
 	}
+	// Bounded pool on the shared production Postgres: the connection
+	// budget (workspace infra/clickhouse/pg-connection-budget.json,
+	// platform-ni3mmj) allows speechkit_app 40 connections, i.e. this
+	// cap of 20 for the serving process plus one overlapping replacement
+	// during a deploy. database/sql otherwise defaults to unbounded.
+	db.SetMaxOpenConns(20)
+	db.SetMaxIdleConns(2)
 	if err := db.PingContext(context.Background()); err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("connect postgres: %w", err)

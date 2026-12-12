@@ -54,7 +54,9 @@ func (h *Handler) upgradeWS(w http.ResponseWriter, r *http.Request, sessionID st
 	if err := h.manager.Attach(sessionID); err != nil {
 		switch {
 		case errors.Is(err, ErrSessionExpired):
-			httpx.WriteError(w, http.StatusGone, "voice_budget_unavailable", "Reserve new Voice quota before starting voice media.")
+			// Only the one-time ticket window expires a socket here. A lapsed
+			// reservation never refuses the media (D-2026-12-09-02).
+			httpx.WriteError(w, http.StatusGone, "ticket_expired", "The one-time upgrade ticket has expired. Start a new voice session.")
 		case errors.Is(err, ErrSessionAlreadyActive):
 			httpx.WriteError(w, http.StatusConflict, "already_active", err.Error())
 		default:
@@ -93,18 +95,19 @@ func (h *Handler) upgradeWS(w http.ResponseWriter, r *http.Request, sessionID st
 	}
 
 	adapter := &Adapter{
-		Session:         session,
-		Conn:            conn,
-		Providers:       h.providers,
-		DefaultProvider: h.defaultProvider,
-		Persona:         h.persona,
-		native:          h.native,
-		MediaBridge:     h.mediaBridge,
-		WakeVerifier:    h.wakeVerifier,
-		Vocabulary:      h.vocabulary,
-		IdleTimeout:     h.idleTimeout,
-		MaxDuration:     h.maxSessionDuration,
-		Heartbeat:       h.heartbeat,
+		Session:          session,
+		Conn:             conn,
+		Providers:        h.providers,
+		DefaultProvider:  h.defaultProvider,
+		FailoverProvider: h.failoverProvider,
+		Persona:          h.persona,
+		native:           h.native,
+		MediaBridge:      h.mediaBridge,
+		WakeVerifier:     h.wakeVerifier,
+		Vocabulary:       h.vocabulary,
+		IdleTimeout:      h.idleTimeout,
+		MaxDuration:      h.maxSessionDuration,
+		Heartbeat:        h.heartbeat,
 		OnStart: func() error {
 			return h.manager.StartConversation(sessionID)
 		},

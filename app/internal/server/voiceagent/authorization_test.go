@@ -129,7 +129,7 @@ func startReliabilityAdapter(t *testing.T, provider LiveProviderAdapter, session
 }
 
 func TestRegisteredSessionEndsAtEarliestAuthorizationExpiry(t *testing.T) {
-	for _, first := range []string{"lease", "jwt", "issuer opaque", "issuer cannot extend", "lease before start", "generic budget", "registered budget", "budget before start"} {
+	for _, first := range []string{"lease", "jwt", "issuer opaque", "issuer cannot extend", "lease before start"} {
 		t.Run(first, func(t *testing.T) {
 			expiry := time.Now().Add(2 * time.Second).Unix()
 			leaseExpiry, jwtExpiry, issuerExpiry := expiry+600, expiry+600, int64(0)
@@ -153,21 +153,10 @@ func TestRegisteredSessionEndsAtEarliestAuthorizationExpiry(t *testing.T) {
 			session.VoiceAgentBinding.TargetAgentID = "test-agent"
 			session.VoiceAgentBinding.Lease = boundTestToken(leaseExpiry)
 			session.VoiceAgentBinding.CredentialExpiresAt = issuerExpiry
-			budget := strings.Contains(first, "budget")
-			if budget {
-				session.VoiceBudget.ReservationID = "budget-reservation"
-				session.VoiceBudget.ExpiresAt = expiry
-				if first != "registered budget" {
-					session.VoiceAgentBinding.TargetAgentID = ""
-				}
-			}
 			provider := newFakeProvider()
 			conn, done := startReliabilityAdapter(t, provider, session, 0)
-			beforeStart := first == "lease before start" || first == "budget before start"
+			beforeStart := first == "lease before start"
 			failureCode, endReason := "auth_expired", "authorization_expired"
-			if budget {
-				failureCode, endReason = "credits_exhausted", "credits_exhausted"
-			}
 			if !beforeStart {
 				sendStart(t, conn, StartFrame{})
 				var ready StateFrame
@@ -217,7 +206,7 @@ func TestRegisteredSessionEndsAtEarliestAuthorizationExpiry(t *testing.T) {
 				t.Fatal("expired session retained provider")
 			}
 			_, err = registeredAgentHeaders(LiveConfigFrame{CapabilityLease: boundTestToken(leaseExpiry), OboSubjectToken: token, CredentialExpiresAt: issuerExpiry}, "secret")(context.Background(), a2a.RequestContext{})
-			if !budget && err == nil {
+			if err == nil {
 				t.Fatal("expired binding admitted a later agent turn")
 			}
 		})
@@ -331,5 +320,296 @@ func TestVoiceContinuityMintsWithNoBudgetOrPrivateBinding(t *testing.T) {
 	if !session.Owner.VoiceInDoubt || session.AISessionID != "" || session.AgentAuthority != nil || session.ModeAuthority != nil ||
 		session.VoiceBudget.ReservationID != "" || manager.VerifyTicket(reply.SessionID, reply.Ticket) != nil {
 		t.Fatal("continuity did not mint an isolated, ticketed session")
+	}
+}
+
+// ── in-session provider failover (D-2026-12-09-02) ──────────────────────────
+
+// adaptedProviderFactory is a provider factory that also hands the session's
+// config to its provider in the provider's own terms, the way the deployment's
+// Deepgram wiring does (voiceagent.ProviderConfigAdapter).
+type adaptedProviderFactory struct {
+	provider LiveProviderAdapter
+	adapt    func(LiveConfigFrame) LiveConfigFrame
+}
+
+func (f adaptedProviderFactory) NewProvider() LiveProviderAdapter { return f.provider }
+
+func (f adaptedProviderFactory) AdaptConfig(cfg LiveConfigFrame) LiveConfigFrame {
+	if f.adapt == nil {
+		return cfg
+	}
+	return f.adapt(cfg)
+}
+
+// startFailoverAdapter runs a production-shaped adapter over a real socket: the
+// session's provider comes from the factory map (never pre-injected), so a
+// provider failure takes the failover path a deployment takes.
+func startFailoverAdapter(t *testing.T, providers map[string]ProviderFactory, resolver *fakeResolver, bridge MediaBridgeFactory) (*websocket.Conn, <-chan struct{}) {
+	t.Helper()
+	done := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true})
+		if err != nil {
+			return
+		}
+		adapter := &Adapter{
+			Session:          &ManagedSession{ID: "failover-session", Owner: Identity{UserID: "u1"}},
+			Conn:             conn,
+			Providers:        providers,
+			DefaultProvider:  "gemini",
+			FailoverProvider: "deepgram",
+			Persona:          resolver,
+			MediaBridge:      bridge,
+			MaxDuration:      time.Hour,
+			OnClose:          func() { close(done) },
+		}
+		adapter.Run(r.Context())
+	}))
+	t.Cleanup(server.Close)
+	conn, _, err := websocket.Dial(context.Background(), "ws"+strings.TrimPrefix(server.URL, "http"), nil)
+	if err != nil {
+		t.Fatalf("client dial: %v", err)
+	}
+	t.Cleanup(func() { _ = conn.CloseNow() })
+	return conn, done
+}
+
+func TestProviderConnectFailureContinuesOnFailoverProvider(t *testing.T) {
+	primary := newFakeProvider()
+	primary.name = "gemini"
+	primary.connectErr = errors.New("gemini: 1007 no matching speaker voice")
+	fallback := newFakeProvider()
+	fallback.name = "deepgram-agent"
+	voice := "Kore"
+	conn, done := startFailoverAdapter(t, map[string]ProviderFactory{
+		"gemini": staticProviderFactory{provider: primary},
+		"deepgram": adaptedProviderFactory{provider: fallback, adapt: func(cfg LiveConfigFrame) LiveConfigFrame {
+			// The takeover provider speaks its own config: its key and, for a
+			// voice id its speak leg does not know, the locale's own voice.
+			cfg.APIKey = "deepgram-key"
+			cfg.Voice = ""
+			return cfg
+		}},
+	}, &fakeResolver{frame: LiveConfigFrame{Voice: voice, Locale: "de"}}, nil)
+
+	sendStart(t, conn, StartFrame{Type: MsgStart, Provider: "gemini"})
+	var ready StateFrame
+	readJSONFrame(t, conn, &ready)
+	if ready.EventType != EventSessionReady || ready.State != "listening" {
+		t.Fatalf("session did not become ready after the provider failure: %+v", ready)
+	}
+	if ready.Provider != "deepgram" {
+		t.Fatalf("session_ready provider = %q, want the failover provider", ready.Provider)
+	}
+
+	primary.mu.Lock()
+	primaryVoice := ""
+	if primary.connectCfg != nil {
+		primaryVoice = primary.connectCfg.Voice
+	}
+	primary.mu.Unlock()
+	if primaryVoice != voice {
+		t.Fatalf("failed provider got voice %q, want the session's own %q", primaryVoice, voice)
+	}
+	fallback.mu.Lock()
+	fallbackCfg := fallback.connectCfg
+	fallback.mu.Unlock()
+	if fallbackCfg == nil {
+		t.Fatal("failover provider was never connected")
+	}
+	if fallbackCfg.APIKey != "deepgram-key" || fallbackCfg.Voice != "" || fallbackCfg.Locale != "de" {
+		t.Fatalf("failover config = key %q voice %q locale %q, want its own key, an accepted voice and the session locale",
+			fallbackCfg.APIKey, fallbackCfg.Voice, fallbackCfg.Locale)
+	}
+
+	// The conversation answers over the failover provider.
+	fallback.push(&LiveMessage{Audio: make([]byte, 480)})
+	if n := readBinaryFrame(t, conn); n != 480 {
+		t.Fatalf("downlink audio = %d bytes, want 480", n)
+	}
+
+	stop, _ := json.Marshal(map[string]string{"type": MsgStop})
+	if err := conn.Write(context.Background(), websocket.MessageText, stop); err != nil {
+		t.Fatalf("stop session: %v", err)
+	}
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("failover session did not end on the client's stop")
+	}
+}
+
+func TestProviderReceiveFailureReplaysTheTurnOnFailoverProvider(t *testing.T) {
+	primary := newFakeProvider()
+	primary.name = "gemini"
+	fallback := newFakeProvider()
+	fallback.name = "deepgram-agent"
+	conn, _ := startFailoverAdapter(t, map[string]ProviderFactory{
+		"gemini":   staticProviderFactory{provider: primary},
+		"deepgram": adaptedProviderFactory{provider: fallback},
+	}, &fakeResolver{}, nil)
+
+	sendStart(t, conn, StartFrame{Type: MsgStart, Provider: "gemini"})
+	var ready StateFrame
+	readJSONFrame(t, conn, &ready)
+
+	// The caller speaks one turn and finishes it.
+	first, second := make([]byte, 3200), make([]byte, 1600)
+	for _, chunk := range [][]byte{first, second} {
+		if err := conn.Write(context.Background(), websocket.MessageBinary, chunk); err != nil {
+			t.Fatalf("write audio: %v", err)
+		}
+	}
+	audioEnd, _ := json.Marshal(map[string]string{"type": MsgAudioEnd})
+	if err := conn.Write(context.Background(), websocket.MessageText, audioEnd); err != nil {
+		t.Fatalf("write audio end: %v", err)
+	}
+	waitFor(t, "the provider to receive the turn", func() bool {
+		primary.mu.Lock()
+		defer primary.mu.Unlock()
+		return len(primary.sentAudio) == 2 && primary.streamEndCalls == 1
+	})
+
+	// The provider dies before it answers.
+	primary.failNextReceive(errors.New("gemini: received close 1011"))
+
+	var switched StateFrame
+	readJSONFrame(t, conn, &switched)
+	if switched.Type != MsgState || switched.Provider != "deepgram" || switched.EventType != "" {
+		t.Fatalf("provider switch frame = %+v, want a plain state frame naming the failover provider", switched)
+	}
+
+	fallback.mu.Lock()
+	replayed := append([][]byte(nil), fallback.sentAudio...)
+	replayedEnd := fallback.streamEndCalls
+	fallback.mu.Unlock()
+	if len(replayed) != 2 || string(replayed[0]) != string(first) || string(replayed[1]) != string(second) {
+		t.Fatalf("replayed chunks = %d, want the turn's own two chunks", len(replayed))
+	}
+	if replayedEnd != 1 {
+		t.Fatalf("replayed stream ends = %d, want the finished turn", replayedEnd)
+	}
+
+	// And the turn is answered, so the person hears the answer they asked for.
+	fallback.push(&LiveMessage{Audio: make([]byte, 480)})
+	if n := readBinaryFrame(t, conn); n != 480 {
+		t.Fatalf("downlink audio = %d bytes, want 480", n)
+	}
+}
+
+func TestProviderFailoverDoesNotAnswerAnAnsweredTurnTwice(t *testing.T) {
+	primary := newFakeProvider()
+	primary.name = "gemini"
+	fallback := newFakeProvider()
+	fallback.name = "deepgram-agent"
+	conn, _ := startFailoverAdapter(t, map[string]ProviderFactory{
+		"gemini":   staticProviderFactory{provider: primary},
+		"deepgram": adaptedProviderFactory{provider: fallback},
+	}, &fakeResolver{}, nil)
+
+	sendStart(t, conn, StartFrame{Type: MsgStart, Provider: "gemini"})
+	var ready StateFrame
+	readJSONFrame(t, conn, &ready)
+
+	if err := conn.Write(context.Background(), websocket.MessageBinary, make([]byte, 3200)); err != nil {
+		t.Fatalf("write audio: %v", err)
+	}
+	audioEnd, _ := json.Marshal(map[string]string{"type": MsgAudioEnd})
+	if err := conn.Write(context.Background(), websocket.MessageText, audioEnd); err != nil {
+		t.Fatalf("write audio end: %v", err)
+	}
+	waitFor(t, "the provider to receive the turn", func() bool {
+		primary.mu.Lock()
+		defer primary.mu.Unlock()
+		return len(primary.sentAudio) == 1 && primary.streamEndCalls == 1
+	})
+	// The provider answers the turn before it fails.
+	primary.push(&LiveMessage{Audio: make([]byte, 480)})
+	if n := readBinaryFrame(t, conn); n != 480 {
+		t.Fatalf("downlink audio = %d bytes, want 480", n)
+	}
+
+	primary.failNextReceive(errors.New("gemini: received close 1011"))
+	var switched StateFrame
+	readJSONFrame(t, conn, &switched)
+	if switched.Provider != "deepgram" {
+		t.Fatalf("provider switch frame = %+v, want the failover provider", switched)
+	}
+
+	fallback.mu.Lock()
+	replayed := len(fallback.sentAudio)
+	fallback.mu.Unlock()
+	if replayed != 0 {
+		t.Fatalf("failover replayed %d chunks of an answered turn, want none", replayed)
+	}
+}
+
+func TestProviderFailoverEndsLiveKitMediaTheSuccessorCannotCarry(t *testing.T) {
+	primary := newFakeProvider()
+	primary.name = "gemini"
+	primary.liveKitSupport = true
+	fallback := newFakeProvider() // carries no LiveKit transport
+	fallback.name = "deepgram-agent"
+	bridgeFactory := &fakeMediaBridgeFactory{}
+	conn, _ := startFailoverAdapter(t, map[string]ProviderFactory{
+		"gemini":   staticProviderFactory{provider: primary},
+		"deepgram": adaptedProviderFactory{provider: fallback},
+	}, &fakeResolver{}, bridgeFactory)
+
+	sendStart(t, conn, StartFrame{Type: MsgStart, Provider: "gemini", MediaTransport: MediaTransportLiveKit})
+	var ready StateFrame
+	readJSONFrame(t, conn, &ready)
+	if ready.MediaTransport != MediaTransportLiveKit {
+		t.Fatalf("session_ready transport = %q, want livekit", ready.MediaTransport)
+	}
+
+	primary.failNextReceive(errors.New("gemini: received close 1011"))
+	var switched StateFrame
+	readJSONFrame(t, conn, &switched)
+	if switched.Provider != "deepgram" || switched.MediaTransport != MediaTransportWebSocket {
+		t.Fatalf("switch frame = %+v, want the failover provider on the websocket transport", switched)
+	}
+	waitFor(t, "the LiveKit media bridge to be closed", func() bool {
+		bridgeFactory.mu.Lock()
+		defer bridgeFactory.mu.Unlock()
+		return bridgeFactory.bridge != nil && bridgeFactory.bridge.closed
+	})
+}
+
+func TestProviderFailoverIsAttemptedOncePerSession(t *testing.T) {
+	primary := newFakeProvider()
+	primary.name = "gemini"
+	fallback := newFakeProvider()
+	fallback.name = "deepgram-agent"
+	conn, done := startFailoverAdapter(t, map[string]ProviderFactory{
+		"gemini":   staticProviderFactory{provider: primary},
+		"deepgram": adaptedProviderFactory{provider: fallback},
+	}, &fakeResolver{}, nil)
+
+	sendStart(t, conn, StartFrame{Type: MsgStart, Provider: "gemini"})
+	var ready StateFrame
+	readJSONFrame(t, conn, &ready)
+	primary.failNextReceive(errors.New("gemini: received close 1011"))
+	var switched StateFrame
+	readJSONFrame(t, conn, &switched)
+
+	// A successor that fails too ends the session through the adapter's own
+	// terminal path, with its failure notice, instead of looping.
+	fallback.failNextReceive(errors.New("deepgram: socket closed"))
+	var failure ErrorFrame
+	readJSONFrame(t, conn, &failure)
+	if !failure.Fatal || failure.Code != "provider_receive_failed" {
+		t.Fatalf("second failure = %+v, want a fatal provider_receive_failed", failure)
+	}
+	var end SessionEndFrame
+	readJSONFrame(t, conn, &end)
+	if end.Type != MsgSessionEnd {
+		t.Fatalf("second failure did not end the session: %+v", end)
+	}
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("session was not released after the second provider failure")
 	}
 }

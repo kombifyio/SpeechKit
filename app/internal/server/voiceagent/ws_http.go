@@ -299,17 +299,27 @@ func (h *Handler) createSession(w http.ResponseWriter, r *http.Request) {
 	// The settlement outlives the request that created the session, so it
 	// runs on a context detached from that cancellation.
 	settlement := context.WithoutCancel(r.Context())
-	session, ticket, err := h.manager.CreateWithVoiceBudget(Identity{
-		UserID: id.UserID,
-		OrgID:  id.OrgID,
-		Plan:   id.Plan,
-		Role:   id.Role,
-		// Only a verified v3 edge envelope sets it; admission counts per device.
-		DeviceID:     id.DeviceID,
-		VoiceInDoubt: id.VoiceInDoubt,
-	}, input.AISessionID, budget, func(s *wssession.ManagedSession) {
-		h.reportUnstartedSession(settlement, s)
-	})
+	create := func(budget wssession.VoiceBudget) (*wssession.ManagedSession, string, error) {
+		return h.manager.CreateWithVoiceBudget(Identity{
+			UserID: id.UserID,
+			OrgID:  id.OrgID,
+			Plan:   id.Plan,
+			Role:   id.Role,
+			// Only a verified v3 edge envelope sets it; admission counts per device.
+			DeviceID:     id.DeviceID,
+			VoiceInDoubt: id.VoiceInDoubt,
+		}, input.AISessionID, budget, func(s *wssession.ManagedSession) {
+			h.reportUnstartedSession(settlement, s)
+		})
+	}
+	session, ticket, err := create(budget)
+	if wssession.SoftQuotaFailOpen(err) {
+		// A budget or device cap that cannot be verified never refuses a voice
+		// session (D-2026-12-09-02): it is admitted on the 60-minute grace
+		// window, and the minutes it produces settle afterwards as overage.
+		budget = wssession.GraceBudget(time.Now())
+		session, ticket, err = create(budget)
+	}
 	if err == nil {
 		session.AnonymousGuide, session.AnonymousLocale = h.anonymous, input.Locale
 		if h.anonymous {
@@ -367,12 +377,8 @@ func (h *Handler) createSession(w http.ResponseWriter, r *http.Request) {
 	}
 	if err != nil {
 		switch {
-		case errors.Is(err, wssession.ErrVoiceBudgetUnavailable):
-			httpx.WriteError(w, http.StatusForbidden, "voice_budget_unavailable", "Reserve new Voice quota before starting a voice session.")
 		case errors.Is(err, wssession.ErrAccountDeviceLimitExceeded):
 			httpx.WriteError(w, http.StatusConflict, "account_device_limit_exceeded", "This account already holds voice sessions on its maximum number of devices. End a session on another device, then start again.")
-		case errors.Is(err, ErrIdentityLimitExceeded):
-			httpx.WriteError(w, http.StatusConflict, "per_device_limit_exceeded", sessionBusyMessage(""))
 		case errors.Is(err, wssession.ErrDraining):
 			w.Header().Set("Retry-After", "1")
 			httpx.WriteError(w, http.StatusServiceUnavailable, "server_restarting", "The voice service is restarting. Try again in a moment.")
@@ -509,6 +515,18 @@ func (h *Handler) renewSession(w http.ResponseWriter, r *http.Request, sessionID
 		return
 	}
 	err := h.manager.RenewVoiceBudget(sessionID, Identity{UserID: id.UserID, OrgID: id.OrgID}, budget)
+	if errors.Is(err, wssession.ErrVoiceBudgetUnavailable) {
+		// The reservation this renewal presented cannot be verified or adopted.
+		// Voice is never refused for it (D-2026-12-09-02): the hold is settled
+		// at zero so Cloud releases it, and the live session continues on the
+		// 60-minute grace window, so the renewal answers with that deadline
+		// instead of a refusal.
+		h.reportVoiceUsage(settlement, "", VoiceUsage{SessionID: "renewal-" + budget.ReservationID, ReservationID: budget.ReservationID,
+			ReceiptToken: budget.ReceiptToken,
+			OwnerUserID:  id.UserID, OwnerOrgID: id.OrgID})
+		budget = h.manager.GrantGraceBudget(sessionID, Identity{UserID: id.UserID, OrgID: id.OrgID})
+		err = nil
+	}
 	if err == nil {
 		// The session adopted the renewed reservation and settles it itself; a swap that fails now (the session's
 		// authorization lapsed while the budget switched) answers 503, so the edge keeps the hold, never zero.
@@ -532,14 +550,10 @@ func (h *Handler) renewSession(w http.ResponseWriter, r *http.Request, sessionID
 			SessionExpiresAt: sessionDeadline(h.manager.AgentAuthorityOf(sessionID), budget.ExpiresAt)})
 		return
 	}
-	if !errors.Is(err, wssession.ErrVoiceBudgetUnavailable) {
-		h.reportVoiceUsage(settlement, "", VoiceUsage{SessionID: "renewal-" + budget.ReservationID, ReservationID: budget.ReservationID,
-			ReceiptToken: budget.ReceiptToken,
-			OwnerUserID:  id.UserID, OwnerOrgID: id.OrgID})
-	}
+	h.reportVoiceUsage(settlement, "", VoiceUsage{SessionID: "renewal-" + budget.ReservationID, ReservationID: budget.ReservationID,
+		ReceiptToken: budget.ReceiptToken,
+		OwnerUserID:  id.UserID, OwnerOrgID: id.OrgID})
 	switch {
-	case errors.Is(err, wssession.ErrVoiceBudgetUnavailable):
-		httpx.WriteError(w, http.StatusForbidden, "voice_budget_unavailable", "Reserve new Voice quota before renewing a voice session.")
 	case errors.Is(err, wssession.ErrSessionNotFound):
 		httpx.WriteError(w, http.StatusNotFound, "session_not_found", "No live voice session matches this renewal.")
 	case errors.Is(err, wssession.ErrSessionOwnerMismatch):
@@ -622,9 +636,8 @@ func (h *Handler) liveKitToken(w http.ResponseWriter, r *http.Request, sessionID
 }
 
 func (h *Handler) issueSessionLiveKitToken(ctx context.Context, session *ManagedSession) (LiveKitJoinInfo, error) {
-	if h.requireVoiceBudget && !session.Owner.VoiceInDoubt && session.VoiceBudget.ReservationID == "" {
-		return LiveKitJoinInfo{}, errors.New("voiceagent: Voice quota reservation is required")
-	}
+	// A missing reservation no longer withholds media: the session runs on the
+	// 60-minute grace window and reconciles afterwards (D-2026-12-09-02).
 	if session.VoiceBudget.ReservationID != "" {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithDeadline(ctx, time.Unix(session.VoiceBudget.ExpiresAt, 0))

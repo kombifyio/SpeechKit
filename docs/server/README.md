@@ -310,6 +310,23 @@ selected provider as degraded, and the WebSocket emits a
 `OPENAI_API_KEY`, `DEEPGRAM_API_KEY`, `ASSEMBLYAI_API_KEY`, or (opt-in)
 `GOOGLE_AI_API_KEY` for Gemini Live or `XAI_API_KEY` for Grok Voice, is absent.
 
+### In-session provider failover (D-2026-12-09-02)
+
+A person who speaks is never refused, so a Gemini Live session that fails at
+connect, or mid-turn on receive (a rejected voice id, a `1007` close, a dropped
+socket), does not end: the session continues on Deepgram in the same session.
+The server keeps the socket and the caller's audio, replays the turn in flight
+to Deepgram (skipping a turn the failed provider already answered), and answers
+over Deepgram. The client stays connected and receives a plain `state` frame
+naming the provider and media transport that now serve it rather than an error;
+only a failure of the failover provider too ends the session as before.
+
+Deepgram receives a config it speaks: this deployment's own Deepgram key and,
+for a voice id from another provider (Gemini's `Kore`), the voice of the session
+locale from Deepgram's own catalogue. A LiveKit media session whose successor
+cannot carry that transport ends its LiveKit media and continues over the
+WebSocket audio path, so no audio is written into the failed provider's leg.
+
 ## Voice Agent workflows
 
 Voice Agent behavior is authored through the shared behavior catalog:

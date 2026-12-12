@@ -113,7 +113,7 @@ const failureNoticeMaxPlay = 6 * time.Second
 // once per session: without a notice voice (Handler NoticeTTS), on a LiveKit
 // transport or when synthesis fails, nothing is spoken.
 func (a *Adapter) speakFailureNotice(ctx context.Context) {
-	if a.NoticeTTS == nil || a.mediaBridge != nil || !a.dialog.startAccepted.Load() || !a.noticeSpoken.CompareAndSwap(false, true) {
+	if a.NoticeTTS == nil || a.activeMediaBridge() != nil || !a.dialog.startAccepted.Load() || !a.noticeSpoken.CompareAndSwap(false, true) {
 		return
 	}
 	ctx = context.WithoutCancel(ctx)

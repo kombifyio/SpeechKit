@@ -46,7 +46,12 @@ type Adapter struct {
 	Provider        LiveProviderAdapter
 	Providers       map[string]ProviderFactory
 	DefaultProvider string
-	Persona         PersonaResolver
+	// FailoverProvider names the provider that takes over a session whose
+	// realtime provider fails at connect or mid-turn, so the person still gets
+	// an answer in the same session (D-2026-12-09-02). Empty disables
+	// in-session failover; a name without a factory here is skipped.
+	FailoverProvider string
+	Persona          PersonaResolver
 	// replyText follows the current reply for its expects_reply
 	// classification; only the ordered output path touches it.
 	replyText strings.Builder
@@ -107,8 +112,10 @@ type Adapter struct {
 	closed           atomicBool
 	terminal         bool               // guarded by writeMu; a terminal frame seals all downlink
 	noticeSpoken     atomic.Bool        // the failure notice is spoken at most once
+	sessionReady     atomic.Bool        // the ready frame is out; a switch is reported from then on
 	locale           string             // the session's resolved locale; set before the pumps start
 	failureEndReason string             // guarded by writeMu; fatal error determines subsequent terminal reason
+	graceOnce        sync.Once          // the prepared hold is settled at zero once when a check fails open
 	stopAdmission    context.CancelFunc // set before pumps start; fatal writes cancel upstream first
 	idle             *idleWatchdog
 	live             clientLiveness
@@ -148,11 +155,19 @@ type Adapter struct {
 	toolSem chan struct{}
 	toolWG  sync.WaitGroup
 
-	mediaTransport string
-	mediaBridge    MediaBridge
-	conversation   *a2a.ConversationSession
-	front          *frontDoor  // opt-in transcript routing on a plain session (front_door.go)
-	dialog         dialogStats // per-turn and session-end log counters (dialog_log.go)
+	// mediaTransportNow is the session's live audio transport. It is set before
+	// the pumps start and, at most once, by a failover that ends LiveKit media
+	// (providerSwitched); readPump reads it per frame, so it is an atomic.
+	mediaTransportNow atomic.Value // string
+	mediaBridge       MediaBridge
+	// mediaBridgeDone marks the bridge closed. A failover that ends LiveKit
+	// media mid-session moves the session to its WebSocket audio, so the
+	// pumps read the bridge through activeMediaBridge and never write into a
+	// closed transport.
+	mediaBridgeDone atomic.Bool
+	conversation    *a2a.ConversationSession
+	front           *frontDoor  // opt-in transcript routing on a plain session (front_door.go)
+	dialog          dialogStats // per-turn and session-end log counters (dialog_log.go)
 }
 
 // voiceSegmentUsage may run on a renewal goroutine, so it reads only the
@@ -160,39 +175,63 @@ type Adapter struct {
 func (a *Adapter) voiceSegmentUsage(segment voiceBudgetSegment) VoiceUsage {
 	return VoiceUsage{SessionID: a.Session.ID, AISessionID: a.Session.AISessionID, Provider: segment.provider,
 		Duration: segment.duration, OwnerUserID: a.Session.Owner.UserID, OwnerOrgID: a.Session.Owner.OrgID,
-		ReservationID: segment.budget.ReservationID, ReceiptToken: segment.budget.ReceiptToken, Segment: segment.segment}
+		ReservationID: segment.budget.ReservationID, ReceiptToken: segment.budget.ReceiptToken, Segment: segment.segment,
+		Overage: segment.budget.Grace}
 }
 
 // activateVoiceBudget holds the minutes of a prepared reservation from now and
-// moves the live deadline onto the validated grant. It returns the fatal error
-// to send, or "" once the conversation may use media. Every failure leaves the
-// session without media; the final receipt settles the hold at zero.
-func (a *Adapter) activateVoiceBudget(ctx context.Context, lease *voiceBudgetLease) (code, message string) {
-	const unavailable, exhausted = "voice_budget_unavailable", "credits_exhausted"
-	failed := func(err error) (string, string) {
-		if errors.Is(err, ErrVoiceActivationExhausted) {
-			return exhausted, "Your AI credits are used up. Nothing was started."
-		}
-		return unavailable, "Voice minutes could not be activated."
-	}
-	if a.ActivateVoiceBudget == nil || lease == nil {
-		return failed(ErrVoiceActivationUnavailable)
-	}
-	activateCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+// moves the live deadline onto the validated grant. A reservation the budget
+// authority cannot verify never refuses the conversation (D-2026-12-09-02):
+// the prepared hold settles at zero, the session continues on the 60-minute
+// grace window, and the minutes it produces settle afterwards as overage.
+func (a *Adapter) activateVoiceBudget(ctx context.Context, lease *voiceBudgetLease) {
+	activationCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	grant, err := a.ActivateVoiceBudget(activateCtx, a.Session.Owner, a.Session.VoiceBudget)
-	if err != nil {
-		return failed(err)
+	if a.ActivateVoiceBudget == nil {
+		a.failOpenVoiceBudget(lease, ErrVoiceActivationUnavailable)
+		return
 	}
+	grant, err := a.ActivateVoiceBudget(activationCtx, a.Session.Owner, a.Session.VoiceBudget)
+	if err == nil {
+		now := a.now()
+		activated, activateErr := activatedVoiceBudget(a.Session.VoiceBudget, grant, now)
+		if activateErr == nil && lease != nil && lease.activate(activated, now) == nil {
+			return
+		}
+		if activateErr != nil {
+			err = activateErr
+		}
+	}
+	a.failOpenVoiceBudget(lease, err)
+}
+
+// failOpenVoiceBudget keeps a speaking session alive when its Voice reservation
+// cannot be verified, on the 60-minute grace window of D-2026-12-09-02. The
+// prepared hold is settled at zero so Cloud releases it, and the connected
+// minutes that follow are recorded as overage for post-hoc settlement.
+func (a *Adapter) failOpenVoiceBudget(lease *voiceBudgetLease, cause error) {
+	if a.Session == nil {
+		return
+	}
+	code := "voice_budget_unavailable"
+	if errors.Is(cause, ErrVoiceActivationExhausted) {
+		code = "credits_exhausted"
+	}
+	a.graceOnce.Do(func() {
+		if a.OnUsage != nil && a.Session.VoiceBudget.ReservationID != "" {
+			// The prepared hold keeps no minutes for this conversation.
+			a.OnUsage(a.voiceSegmentUsage(voiceBudgetSegment{budget: a.Session.VoiceBudget}))
+		}
+	})
 	now := a.now()
-	activated, err := activatedVoiceBudget(a.Session.VoiceBudget, grant, now)
-	if err != nil {
-		return failed(err)
+	if lease != nil {
+		if err := lease.grace(wssession.GraceBudget(now), now); err != nil {
+			slog.Warn("voiceagent: Voice grace window not installed", "session_id", a.Session.ID, "code", code) // #nosec G706 -- IDs are structured attributes.
+			return
+		}
 	}
-	if err := lease.activate(activated, now); err != nil {
-		return failed(err)
-	}
-	return "", ""
+	slog.Warn("voiceagent: Voice budget could not be verified; continuing on the 60-minute grace window",
+		"session_id", a.Session.ID, "code", code, "grace_seconds", int64(wssession.SoftQuotaGrace/time.Second)) // #nosec G706 -- IDs are structured attributes.
 }
 
 // Run blocks until the session ends. The first frame from the client MUST be
@@ -237,14 +276,14 @@ func (a *Adapter) Run(parent context.Context) {
 		a.sendSessionEnd(context.WithoutCancel(parent), endReason)
 	}()
 	if a.Session != nil && a.Session.VoiceBudget.ReservationID != "" {
-		if !time.Now().Before(time.Unix(a.Session.VoiceBudget.ExpiresAt, 0)) {
-			a.sendFatalError(parent, "credits_exhausted", "Reserve AI credits before starting voice media.")
-			endReason = "credits_exhausted"
-			return
-		}
 		var expire context.CancelCauseFunc
 		ctx, expire = context.WithCancelCause(ctx)
 		budget = newVoiceBudgetLease(a.Session.VoiceBudget, func() { expire(errVoiceBudgetExpired) })
+		// A paid window that lapses mid-conversation settles its own segment and
+		// continues on the grace window; that overage is reported here.
+		if a.OnUsage != nil {
+			budget.onSegment = func(segment voiceBudgetSegment) { a.OnUsage(a.voiceSegmentUsage(segment)) }
+		}
 		defer expire(nil)
 		// The budget reservation and the delegated authorization are two
 		// independent lifetimes. A registered-agent or own-endpoint session
@@ -321,8 +360,7 @@ func (a *Adapter) Run(parent context.Context) {
 	a.dialog.startedAtMs.Store(time.Now().UnixMilli())
 	if err != nil || ctx.Err() != nil || authorizationEnded() {
 		if budgetEnded() {
-			endReason = "credits_exhausted"
-			a.sendFatalError(parent, "credits_exhausted", "Reserve AI credits before starting voice media.")
+			endReason = "grace_exhausted"
 		} else if authorizationEnded() {
 			endReason = "authorization_expired"
 			a.sendFatalError(parent, "auth_expired", "Start a new authorized voice session.")
@@ -413,6 +451,7 @@ func (a *Adapter) Run(parent context.Context) {
 			a.sendFatalError(ctx, "provider_unavailable", "The selected voice provider is unavailable.")
 			return
 		}
+		provider = a.withProviderFailover(provider, resolved)
 		a.Provider = provider
 		if modeOnly && modeMedia == "" {
 			if cascadedMode, ok := provider.(*CascadedProvider); ok && cascadedMode.slot != nil {
@@ -444,7 +483,7 @@ func (a *Adapter) Run(parent context.Context) {
 		a.sendFatalError(ctx, "invalid_media_transport", err.Error())
 		return
 	}
-	a.mediaTransport = transport
+	a.setAudioTransport(transport)
 	if transport == MediaTransportLiveKit {
 		if !providerSupportsLiveKitTransport(a.Provider) {
 			a.sendFatalError(ctx, "media_transport_unsupported", "media_transport=livekit requires a native realtime PCM provider")
@@ -576,18 +615,19 @@ func (a *Adapter) Run(parent context.Context) {
 	}
 	if a.OnStart != nil {
 		if err := a.OnStart(); err != nil {
-			code := "session_unavailable"
-			message := "No active voice conversation slot is available. Try again when the current conversation ends."
-			switch {
-			case errors.Is(err, ErrIdentityLimitExceeded):
-				code = "per_device_limit_exceeded"
-				message = sessionBusyMessage(start.Locale)
-			case errors.Is(err, ErrGlobalLimitExceeded):
-				code = "global_limit_exceeded"
-				message = serviceCapacityMessage(start.Locale)
+			// A device cap never ends a speaking conversation
+			// (D-2026-12-09-02); only the server's own capacity does.
+			if !errors.Is(err, ErrIdentityLimitExceeded) {
+				code := "session_unavailable"
+				message := "No active voice conversation slot is available. Try again when the current conversation ends."
+				if errors.Is(err, ErrGlobalLimitExceeded) {
+					code = "global_limit_exceeded"
+					message = serviceCapacityMessage(start.Locale)
+				}
+				a.sendFatalError(ctx, code, message)
+				return
 			}
-			a.sendFatalError(ctx, code, message)
-			return
+			slog.Warn("voiceagent: per-device conversation cap reached; continuing on the soft quota")
 		}
 	}
 	// Merge the front door's server-executed control tools into the
@@ -627,10 +667,7 @@ func (a *Adapter) Run(parent context.Context) {
 		}()
 	}
 	if a.Session != nil && a.Session.VoiceBudget.Deferred {
-		if code, message := a.activateVoiceBudget(ctx, budget); code != "" {
-			a.sendFatalError(ctx, code, message)
-			return
-		}
+		a.activateVoiceBudget(ctx, budget)
 	}
 	connectTimeout := a.ConnectTimeout
 	if connectTimeout <= 0 {
@@ -642,8 +679,7 @@ func (a *Adapter) Run(parent context.Context) {
 	defer connectTimer.Stop()
 	if ctx.Err() != nil {
 		if budgetEnded() {
-			endReason = "credits_exhausted"
-			a.sendFatalError(parent, "credits_exhausted", "Reserve AI credits before starting voice media.")
+			endReason = "grace_exhausted"
 		} else if authorizationEnded() {
 			endReason = "authorization_expired"
 			a.sendFatalError(parent, "auth_expired", "Start a new authorized voice session.")
@@ -655,8 +691,7 @@ func (a *Adapter) Run(parent context.Context) {
 		cancel()
 		a.closeProvider()
 		if budgetEnded() {
-			endReason = "credits_exhausted"
-			a.sendFatalError(parent, "credits_exhausted", "Reserve AI credits before starting voice media.")
+			endReason = "grace_exhausted"
 		} else if authorizationEnded() {
 			endReason = "authorization_expired"
 			a.sendFatalError(parent, "auth_expired", "Start a new authorized voice session.")
@@ -689,7 +724,7 @@ func (a *Adapter) Run(parent context.Context) {
 	connectTimer.Stop()
 	if ctx.Err() != nil {
 		if budgetEnded() {
-			endReason = "credits_exhausted"
+			endReason = "grace_exhausted"
 		} else if authorizationEnded() {
 			endReason = "authorization_expired"
 		}
@@ -723,13 +758,22 @@ func (a *Adapter) Run(parent context.Context) {
 		// Pre-injected provider (tests) with no client-requested name.
 		providerName = normalizeProviderName(a.Provider.Name())
 	}
+	if serving, ok := a.Provider.(interface{ ServingProvider() string }); ok {
+		// A session whose provider already failed over answers on its
+		// failover provider, and the client must be told which backend serves
+		// it rather than the one the start frame selected.
+		if name := serving.ServingProvider(); name != "" {
+			providerName = name
+		}
+	}
 	a.sendJSON(ctx, StateFrame{
 		Type:             MsgState,
 		EventFrameFields: a.eventFrameFields(nil, EventSessionReady),
 		State:            "listening",
 		Provider:         providerName,
-		MediaTransport:   transport,
+		MediaTransport:   a.audioTransport(),
 	})
+	a.sessionReady.Store(true)
 	if stepResolver, ok := a.Persona.(StepResolver); ok {
 		a.flow = NewSequenceRunner(start, cfg, stepResolver)
 	} else {
@@ -775,7 +819,7 @@ func (a *Adapter) Run(parent context.Context) {
 		// frame already carries); a fatal error frame sent before still
 		// wins (Adapter.endReason).
 		if budgetEnded() {
-			endReason = "credits_exhausted"
+			endReason = "grace_exhausted"
 		} else if authorizationEnded() {
 			endReason = "authorization_expired"
 		} else if parent.Err() != nil {
@@ -787,7 +831,7 @@ func (a *Adapter) Run(parent context.Context) {
 		}
 	case <-ctx.Done():
 		if budgetEnded() {
-			endReason = "credits_exhausted"
+			endReason = "grace_exhausted"
 		} else if authorizationEnded() {
 			endReason = "authorization_expired"
 		} else {
@@ -838,6 +882,27 @@ func (a *Adapter) closeMediaBridge() {
 	if a.mediaBridge != nil {
 		a.mediaClose.Do(func() { _ = a.mediaBridge.Close() })
 	}
+	a.mediaBridgeDone.Store(true)
+}
+
+// activeMediaBridge is the session's media bridge, or nil once it is closed.
+func (a *Adapter) activeMediaBridge() MediaBridge {
+	if a.mediaBridge == nil || a.mediaBridgeDone.Load() {
+		return nil
+	}
+	return a.mediaBridge
+}
+
+// audioTransport is the session's live audio transport (see mediaTransportNow).
+func (a *Adapter) audioTransport() string {
+	if transport, ok := a.mediaTransportNow.Load().(string); ok && transport != "" {
+		return transport
+	}
+	return MediaTransportWebSocket
+}
+
+func (a *Adapter) setAudioTransport(transport string) {
+	a.mediaTransportNow.Store(transport)
 }
 
 func (a *Adapter) now() time.Time {

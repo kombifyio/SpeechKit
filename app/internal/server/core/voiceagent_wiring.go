@@ -145,6 +145,7 @@ func buildVoiceAgentHandler(ctx context.Context, cfg *config.Config, app *App) (
 		Manager:            manager,
 		Providers:          factories,
 		DefaultProvider:    defaultProvider,
+		FailoverProvider:   ProviderDeepgram,
 		Persona:            resolver,
 		PublicURL:          cfg.Server.PublicURL,
 		AllowedOrigins:     cfg.Server.CORSAllowedOrigins,

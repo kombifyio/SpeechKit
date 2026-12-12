@@ -294,7 +294,7 @@ class VoicePanelController(
                 }
                 .getOrElse { error ->
                     if (error is CancellationException) throw error
-                    stopHeldCapture(capture)
+                    stopHeldCapture(capture, held)
                     VoiceLog.w(VoiceLog.DICTATION, "voice panel session open failed", error)
                     // A plan denial is not a hiccup: retrying cannot change it.
                     // The panel offers the plans page instead.
@@ -323,6 +323,7 @@ class VoicePanelController(
             if (open.capturesOwnAudio && captureJob === capture) {
                 capture?.cancelAndJoin()
                 captureJob = null
+                VoiceLog.i(VoiceLog.AUDIO, "voice panel released ${held.release()} to the system recognizer")
             }
             // Sequence startSegment -> held frames -> live frames: the session
             // never gets PCM before its start frame (same rule as the dev
@@ -333,7 +334,7 @@ class VoicePanelController(
                 throw error
             } catch (error: Exception) {
                 VoiceLog.w(VoiceLog.DICTATION, "voice panel segment start failed", error)
-                stopHeldCapture(capture)
+                stopHeldCapture(capture, held)
                 if (session === open) releaseSession()
                 val planCode = planDenialCode(error)
                 val errorClass = (error as? SpeechKitApiException)?.errorClass?.shown()
@@ -353,7 +354,7 @@ class VoicePanelController(
             // startSegment returns. Keep that host error instead of replacing
             // it with Listening.
             if (state.value !is VoicePanelState.Connecting) {
-                stopHeldCapture(capture)
+                stopHeldCapture(capture, held)
                 return@launch
             }
             lastDraftText = ""
@@ -391,6 +392,17 @@ class VoicePanelController(
         val frames = ArrayList<ByteArray>()
         var bytes = 0
         var sink: StreamingSttSession? = null
+
+        /** What is held right now: the one number that says the opening words travelled. */
+        fun summary(): String = "${frames.size} frames/${bytes} bytes"
+
+        /** Ends the hold without a sink; returns what was dropped. */
+        suspend fun release(): String = lock.withLock {
+            val dropped = summary()
+            frames.clear()
+            bytes = 0
+            dropped
+        }
     }
 
     private fun startHeldCapture(): HeldCapture {
@@ -433,20 +445,24 @@ class VoicePanelController(
 
     /** Sends the held frames to [open] after its segment started, then every live frame. */
     private suspend fun attachHeldCapture(held: HeldCapture, open: StreamingSttSession) {
-        held.lock.withLock {
+        val replayed = held.lock.withLock {
+            val summary = held.summary()
             held.frames.forEach { open.sendAudio(it) }
             held.frames.clear()
             held.bytes = 0
             held.sink = open
+            summary
         }
+        VoiceLog.i(VoiceLog.AUDIO, "voice panel replayed $replayed spoken before the session opened")
     }
 
     /** Ends a capture whose session never started; a newer press keeps its own. */
-    private fun stopHeldCapture(capture: Job?) {
+    private suspend fun stopHeldCapture(capture: Job?, held: HeldCapture) {
         if (capture == null || captureJob !== capture) return
         capture.cancel()
         captureJob = null
         _inputLevel.value = 0f
+        VoiceLog.i(VoiceLog.AUDIO, "voice panel dropped ${held.release()}: the segment never started")
     }
 
     private fun startSilenceWatchdog() {

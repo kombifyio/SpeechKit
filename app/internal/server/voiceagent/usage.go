@@ -33,6 +33,11 @@ type VoiceUsage struct {
 	// Segment numbers the reservations a renewed session settled in order;
 	// each Cloud reservation settles exactly once under its own event.
 	Segment int
+	// Overage marks connected time that ran on the fail-open grace window of a
+	// budget, quota or authority check that could not be verified
+	// (D-2026-12-09-02). It carries no reservation, so it is recorded for
+	// post-hoc settlement instead of settling a hold.
+	Overage bool
 	// Retained from the authenticated session owner, never from the expired
 	// bridge credential or a client-controlled usage payload.
 	OwnerUserID string
@@ -236,8 +241,18 @@ func (r *HTTPUsageReporter) report(ctx context.Context, usage VoiceUsage, author
 	if r == nil || strings.TrimSpace(r.Endpoint) == "" {
 		return errors.New("voiceagent usage endpoint is not configured")
 	}
-	if usage.Duration < 0 || (usage.Duration == 0 && usage.ReservationID == "") || strings.TrimSpace(usage.SessionID) == "" {
+	if usage.Duration < 0 || (usage.Duration == 0 && usage.ReservationID == "" && !usage.Overage) || strings.TrimSpace(usage.SessionID) == "" {
 		return errors.New("voiceagent usage is invalid")
+	}
+	metadata := map[string]string{
+		"session_id":    usage.SessionID,
+		"ai_session_id": usage.AISessionID,
+		"provider":      usage.Provider,
+	}
+	if usage.Overage {
+		// The minutes a fail-open grace window produced carry no reservation:
+		// they are recorded so Cloud can settle them after the fact.
+		metadata["overage"] = "true"
 	}
 	event := map[string]any{
 		"tool": "SPEECHKIT",
@@ -245,11 +260,7 @@ func (r *HTTPUsageReporter) report(ctx context.Context, usage VoiceUsage, author
 			"event_id": voiceUsageEventID(usage),
 			"metric":   "audio_minutes",
 			"value":    usage.Duration.Minutes(),
-			"metadata": map[string]string{
-				"session_id":    usage.SessionID,
-				"ai_session_id": usage.AISessionID,
-				"provider":      usage.Provider,
-			},
+			"metadata": metadata,
 		}},
 	}
 	if usage.ReservationID != "" {
@@ -258,7 +269,7 @@ func (r *HTTPUsageReporter) report(ctx context.Context, usage VoiceUsage, author
 			event["reservation_receipt"] = usage.ReceiptToken
 		}
 	}
-	if r.CreditSettlement {
+	if r.CreditSettlement && !usage.Overage {
 		if usage.ReservationID == "" || !strings.HasPrefix(usage.ReceiptToken, "vc1.") {
 			return errors.New("voiceagent credit settlement requires a reservation receipt")
 		}

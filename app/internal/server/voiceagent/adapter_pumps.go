@@ -44,7 +44,7 @@ func (a *Adapter) readPump(ctx context.Context, done chan<- struct{}) {
 		a.idle.Reset()
 		switch typ {
 		case websocket.MessageBinary:
-			if a.mediaTransport == MediaTransportLiveKit {
+			if a.audioTransport() == MediaTransportLiveKit {
 				a.sendError(ctx, "audio_transport_mismatch", "binary audio frames are disabled when media_transport=livekit")
 				continue
 			}
@@ -265,7 +265,7 @@ func (a *Adapter) writePump(ctx context.Context, done chan<- struct{}, results <
 			if !pending.head.IsZero() {
 				wait = time.Until(pending.head) - outputPCMLead
 			}
-			if len(item.msg.Audio) <= item.offset || wait <= 0 || a.mediaBridge != nil {
+			if len(item.msg.Audio) <= item.offset || wait <= 0 || a.activeMediaBridge() != nil {
 				if !a.relayQueuedOutput(ctx, &pending) {
 					return
 				}

@@ -145,6 +145,11 @@ type VoiceBudget struct {
 	// adapter activates the reservation at conversation start and runs on the
 	// activated, shorter grant only.
 	Deferred bool
+	// Grace marks the fail-open window of a budget, quota or
+	// authority check that could not be verified (D-2026-12-09-02). It carries
+	// no reservation receipt, admits past the per-device caps, and settles the
+	// connected time it produces as overage instead of against a hold.
+	Grace bool
 }
 
 // Options configures a SessionManager.
@@ -346,6 +351,14 @@ type ManagedSession struct {
 // durable holds, which are never released by this process-local replay guard.
 func (m *SessionManager) claimVoiceBudgetLocked(budget VoiceBudget) error {
 	now := m.opts.Clock().Unix()
+	if budget.Grace {
+		// A fail-open window holds no reservation, so it claims nothing and can
+		// never replay one (D-2026-12-09-02).
+		if budget.ReservationID != "" || budget.ExpiresAt <= now {
+			return ErrVoiceBudgetUnavailable
+		}
+		return nil
+	}
 	if budget.ReservationID == "" || budget.ExpiresAt <= now {
 		return ErrVoiceBudgetUnavailable
 	}
@@ -405,6 +418,32 @@ func (m *SessionManager) RenewVoiceBudget(id string, owner Identity, budget Voic
 		return ErrVoiceBudgetNotRenewable
 	}
 	return renew(budget)
+}
+
+// GrantGraceBudget hands the live session owned by exactly this subject and org
+// the fail-open window of D-2026-12-09-02, so a renewal whose reservation
+// cannot be verified still extends the conversation it was renewing. It is
+// best effort: the session keeps its current deadline when the renewer refuses
+// the swap, and the deadline it does reach rolls into the same grace window on
+// its own.
+func (m *SessionManager) GrantGraceBudget(id string, owner Identity) VoiceBudget {
+	m.mu.Lock()
+	s, ok := m.sessions[id]
+	if !ok || s.State == StateClosed {
+		m.mu.Unlock()
+		return GraceBudget(m.opts.Clock())
+	}
+	if s.Owner.UserID != owner.UserID || s.Owner.OrgID != owner.OrgID {
+		m.mu.Unlock()
+		return GraceBudget(m.opts.Clock())
+	}
+	renew := s.voiceBudgetRenewer
+	m.mu.Unlock()
+	grace := GraceBudget(m.opts.Clock())
+	if renew != nil {
+		_ = renew(grace)
+	}
+	return grace
 }
 
 // State captures the session's manager-level lifecycle. The Framework kernel
@@ -514,7 +553,7 @@ func (m *SessionManager) createWithVoiceBudget(owner Identity, aiSessionID strin
 		failedCreate()
 		return nil, "", ErrDraining
 	}
-	if err := m.admitPreparedLocked(owner); err != nil {
+	if err := m.admitPreparedLocked(owner, budget.Grace); err != nil {
 		failedCreate()
 		return nil, "", err
 	}
@@ -621,9 +660,11 @@ func (m *SessionManager) startConversationLocked(id string) error {
 	}
 	if m.opts.MaxPreparedPerIdentitySessions > 0 {
 		// The device cap counts only this device's own conversations and is
-		// reported first; the abuse ceiling counts those of every caller.
+		// reported first; the abuse ceiling counts those of every caller. A
+		// grace session already admitted a speaking socket, so the device cap
+		// never ends it (D-2026-12-09-02); the abuse ceiling still applies.
 		_, active := m.conversationCountsLocked(s.Owner.admissionKey())
-		if active >= m.sessionCapLocked(s.Owner) {
+		if !s.VoiceBudget.Grace && active >= m.sessionCapLocked(s.Owner) {
 			return ErrIdentityLimitExceeded
 		}
 		if m.runningLocked() >= m.opts.MaxGlobalSessions {
@@ -706,7 +747,11 @@ func (m *SessionManager) Attach(id string) error {
 	if s.HasWSClient {
 		return ErrSessionAlreadyActive
 	}
-	if s.VoiceBudget.ReservationID != "" && (s.VoiceBudget.ExpiresAt <= m.opts.Clock().Unix() || !m.opts.Clock().Before(s.CreatedAt.Add(m.opts.TicketTTL))) {
+	// Only the one-time ticket window bounds the upgrade. A reservation that
+	// lapsed between mint and dial never refuses the socket: the adapter
+	// continues the conversation on the 60-minute grace window instead
+	// (D-2026-12-09-02).
+	if s.VoiceBudget.ReservationID != "" && !m.opts.Clock().Before(s.CreatedAt.Add(m.opts.TicketTTL)) {
 		receipt = m.removeLocked(s)
 		return ErrSessionExpired
 	}
@@ -1001,7 +1046,12 @@ func (m *SessionManager) voiceContinuityCountsLocked(subject string) (prepared, 
 	return prepared, active
 }
 
-func (m *SessionManager) admitPreparedLocked(owner Identity) error {
+// admitPreparedLocked applies the admission caps to a new session. A grace
+// admission skips the per-device and per-account device caps, because those
+// are the person's own soft quota and the golden rules never refuse a speaking
+// user for them (D-2026-12-09-02); the global abuse ceiling and a draining
+// server still apply.
+func (m *SessionManager) admitPreparedLocked(owner Identity, grace bool) error {
 	if owner.VoiceInDoubt && owner.Role == "anonymous" {
 		prepared, _ := m.voiceContinuityCountsLocked(owner.UserID)
 		if prepared >= maxVoiceContinuityPreparedPerNetwork {
@@ -1019,18 +1069,18 @@ func (m *SessionManager) admitPreparedLocked(owner Identity) error {
 		return ErrGlobalLimitExceeded
 	}
 	key := owner.admissionKey()
-	atLimit := m.byDevice[key] >= m.sessionCapLocked(owner)
+	atLimit := !grace && m.byDevice[key] >= m.sessionCapLocked(owner)
 	// The restricted public-guide identity is not an account. Its verified
 	// anonymous role retains the existing total-session cap, even though the
 	// public and account routes share this manager.
 	if m.opts.MaxPreparedPerIdentitySessions > 0 && owner.Role != "anonymous" {
 		prepared, _ := m.conversationCountsLocked(key)
-		atLimit = prepared >= m.opts.MaxPreparedPerIdentitySessions
+		atLimit = !grace && prepared >= m.opts.MaxPreparedPerIdentitySessions
 	}
 	if atLimit {
 		return ErrIdentityLimitExceeded
 	}
-	if m.byDevice[key] == 0 && owner.Role != "anonymous" && m.devicesLocked(owner.UserID) >= m.opts.MaxDevicesPerAccount {
+	if !grace && m.byDevice[key] == 0 && owner.Role != "anonymous" && m.devicesLocked(owner.UserID) >= m.opts.MaxDevicesPerAccount {
 		return ErrAccountDeviceLimitExceeded
 	}
 
@@ -1057,6 +1107,18 @@ func (m *SessionManager) admissionReady() error {
 // ReserveExternal shares ordinary prepared/device/account caps and reservation
 // replay protection. The caller installs the durable deadline with SetExternalExpiry.
 func (m *SessionManager) ReserveExternal(id string, owner Identity, budget VoiceBudget, stop func()) error {
+	return m.reserveExternal(id, owner, budget, stop, budget.Grace)
+}
+
+// ReserveExternalGrace shares ReserveExternal's claim and owner checks but
+// admits past the owner's own per-device and per-account device caps. Those are
+// soft quota and never refuse a speaking user (D-2026-12-09-02); the
+// reservation itself is unchanged, so it still settles exactly once.
+func (m *SessionManager) ReserveExternalGrace(id string, owner Identity, budget VoiceBudget, stop func()) error {
+	return m.reserveExternal(id, owner, budget, stop, true)
+}
+
+func (m *SessionManager) reserveExternal(id string, owner Identity, budget VoiceBudget, stop func(), grace bool) error {
 	// External (remote) media has no conversation-start activation.
 	if budget.Deferred {
 		return ErrVoiceBudgetUnavailable
@@ -1066,7 +1128,7 @@ func (m *SessionManager) ReserveExternal(id string, owner Identity, budget Voice
 	if _, exists := m.sessions[id]; exists {
 		return ErrSessionAlreadyActive
 	}
-	if err := m.admitPreparedLocked(owner); err != nil {
+	if err := m.admitPreparedLocked(owner, grace); err != nil {
 		return err
 	}
 	if err := m.claimVoiceBudgetLocked(budget); err != nil {

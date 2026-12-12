@@ -583,6 +583,30 @@ func (f *deepgramProviderFactory) NewProvider() vsserver.LiveProviderAdapter {
 	return &deepgramLiveBridge{inner: inner}
 }
 
+// AdaptConfig gives a Deepgram session the config Deepgram must receive when it
+// takes over from the provider that failed (voiceagent.ProviderConfigAdapter,
+// D-2026-12-09-02): the Deepgram key of this deployment, the voice the session
+// asks for only when Deepgram's speak leg knows it, and no model id of the
+// failed provider.
+func (f *deepgramProviderFactory) AdaptConfig(cfg vsserver.LiveConfigFrame) vsserver.LiveConfigFrame {
+	cfg.APIKey = resolveRealtimeAPIKey(f.cfg, ProviderDeepgram)
+	cfg.Model = ""
+	cfg.Voice = deepgramSpeakVoice(cfg.Voice)
+	return cfg
+}
+
+// deepgramSpeakVoice keeps the voice the session names when Deepgram's speak leg
+// has it, and clears any other provider's voice id (Gemini's Kore, GPT-Live's
+// marin) so Deepgram resolves the locale's own Aura-2 voice instead of being
+// asked for a voice it does not know.
+func deepgramSpeakVoice(voice string) string {
+	name := strings.ToLower(strings.TrimSpace(voice))
+	if strings.HasPrefix(name, "aura-") || strings.HasPrefix(name, "flux-") {
+		return voice
+	}
+	return ""
+}
+
 // deepgramLiveBridge adapts the public deepgram.Provider to the narrow
 // interface the WebSocket handler consumes. Same translation pattern as
 // geminiLiveBridge / openaiLiveBridge.

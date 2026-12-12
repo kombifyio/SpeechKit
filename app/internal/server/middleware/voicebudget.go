@@ -34,6 +34,12 @@ type VoiceBudget struct {
 	// the conversation may start, and no minutes are held until Cloud activates
 	// the reservation (voiceagent budget activation).
 	Deferred bool
+	// Grace mirrors wssession.VoiceBudget.Grace and is never read from a
+	// request: the edge can only reserve, so a verified budget is never a
+	// fail-open one. The field exists so the verified struct stays convertible
+	// to the session budget the server issues its grace window with
+	// (D-2026-12-09-02).
+	Grace bool
 }
 
 type voiceBudgetCtxKey struct{}

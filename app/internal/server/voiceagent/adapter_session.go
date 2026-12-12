@@ -190,8 +190,9 @@ func (a *Adapter) waitForStart(ctx context.Context) (StartFrame, error) {
 		defer close(finished)
 		reason := "error"
 		if errors.Is(context.Cause(readCtx), errVoiceBudgetExpired) {
-			reason = "credits_exhausted"
-			a.sendFatalError(context.WithoutCancel(ctx), "credits_exhausted", "Reserve AI credits before starting voice media.")
+			// Only the 60-minute grace window of an unverifiable budget ends a
+			// session; a spent reservation never refuses it (D-2026-12-09-02).
+			reason = "grace_exhausted"
 		} else if errors.Is(context.Cause(readCtx), errAuthorizationExpired) {
 			reason = "authorization_expired"
 			a.sendFatalError(context.WithoutCancel(ctx), "auth_expired", "Start a new authorized voice session.")

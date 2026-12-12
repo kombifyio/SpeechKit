@@ -9,6 +9,7 @@ import io.kombify.speechkit.stt.streaming.DictationSegmentOptions
 import io.kombify.speechkit.stt.streaming.StreamingSttSession
 import io.kombify.speechkit.stt.streaming.TranscriptEvent
 import io.kombify.speechkit.vad.LevelVadDetector
+import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.cancelAndJoin
@@ -54,9 +55,17 @@ class UtteranceTranscriber(
         // Capture is the primitive (golden rule 1): the microphone opens before
         // the session exists; frames wait here until its segment has started.
         val held = Channel<ByteArray>(Channel.UNLIMITED)
+        // What arrived while the session was still being minted: the number that
+        // says the opening words were kept, never the audio itself.
+        val heldFrames = AtomicLong()
+        val heldBytes = AtomicLong()
         val capture = launch {
             try {
-                audioCapture.frames().collect { held.send(it.copyOf()) }
+                audioCapture.frames().collect { frame ->
+                    heldFrames.incrementAndGet()
+                    heldBytes.addAndGet(frame.size.toLong())
+                    held.send(frame.copyOf())
+                }
                 held.close()
             } catch (cancelled: CancellationException) {
                 held.close()
@@ -68,7 +77,9 @@ class UtteranceTranscriber(
         val session = try {
             sessionFactory()
         } catch (failure: Throwable) {
-            capture.cancel()
+            // The mic is released before the failure leaves: a press that could
+            // not open a session must not keep an AudioRecord open.
+            capture.cancelAndJoin()
             throw failure
         }
         try {
@@ -110,11 +121,18 @@ class UtteranceTranscriber(
                 }
             }
             // The system recognizer records the microphone itself: release ours first.
-            if (session.capturesOwnAudio) capture.cancelAndJoin()
+            if (session.capturesOwnAudio) {
+                capture.cancelAndJoin()
+                VoiceLog.i(
+                    VoiceLog.ASSIST,
+                    "released ${heldFrames.get()} frames/${heldBytes.get()} bytes to the system recognizer",
+                )
+            }
             session.startSegment(DictationSegmentOptions())
             VoiceLog.i(
                 VoiceLog.ASSIST,
-                "segment started capturesOwnAudio=${session.capturesOwnAudio}",
+                "segment started capturesOwnAudio=${session.capturesOwnAudio} " +
+                    "held=${heldFrames.get()} frames/${heldBytes.get()} bytes",
             )
             if (!session.capturesOwnAudio) {
                 val captured = captureUntilEndpoint(session, held.consumeAsFlow())

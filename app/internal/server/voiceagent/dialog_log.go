@@ -233,22 +233,6 @@ func (a *Adapter) logSessionEnd(reason string) {
 	)
 }
 
-// sessionBusyMessage is the sentence a device may show or speak when its own
-// running-conversation cap is reached. Other devices of the account never
-// count (D-2026-10-26-14). Short and complete without a status code; locale
-// is a BCP-47 tag or empty.
-func sessionBusyMessage(locale string) string {
-	tag := strings.ToLower(strings.TrimSpace(locale))
-	switch {
-	case strings.HasPrefix(tag, "de"):
-		return "Auf diesem Gerät laufen schon zu viele Gespräche. Beende eines oder versuche es gleich noch einmal."
-	case strings.HasPrefix(tag, "es"):
-		return "Este dispositivo ya tiene demasiadas conversaciones en curso. Termina una o inténtalo de nuevo en un momento."
-	default:
-		return "This device already has too many voice conversations running. End one or try again in a moment."
-	}
-}
-
 // globalLimitRetryAfter is the Retry-After (seconds) of a refusal at the
 // global abuse ceiling (platform/standards/API-FIRST-STANDARD.md §18.4).
 const globalLimitRetryAfter = "30"

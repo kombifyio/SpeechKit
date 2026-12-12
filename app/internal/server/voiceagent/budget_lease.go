@@ -13,6 +13,11 @@ import (
 // replaces the Cloud reservation and moves the deadline forward; the time
 // spent on the previous reservation is settled as its own segment, because a
 // Cloud reservation settles exactly once and never beyond its grant.
+//
+// Quota is a soft limit (D-2026-12-09-02): a paid window that runs out never
+// ends the conversation. It settles its own segment and continues on the
+// SoftQuotaGrace overage window, and only that grace window ending ends the
+// session.
 type voiceBudgetLease struct {
 	mu          sync.Mutex
 	budget      wssession.VoiceBudget
@@ -24,6 +29,9 @@ type voiceBudgetLease struct {
 	expired     bool
 	stopped     bool
 	onExpire    func()
+	// onSegment receives each segment settled while the session runs: a paid
+	// window that lapsed into the grace window. Nil drops them.
+	onSegment func(voiceBudgetSegment)
 }
 
 // voiceBudgetSegment is the settled share of one reservation.
@@ -46,19 +54,39 @@ func (l *voiceBudgetLease) fire() {
 		l.mu.Unlock()
 		return
 	}
-	l.expired = true
+	if l.budget.Grace {
+		// The grace window is the last one: once it is spent, interruption is
+		// allowed and the session ends.
+		l.expired = true
+		l.mu.Unlock()
+		l.onExpire()
+		return
+	}
+	now := time.Now()
+	previous := l.segmentLocked(now)
+	grace := wssession.GraceBudget(now)
+	l.budget, l.segment, l.since = grace, l.segment+1, now
+	l.timer = time.AfterFunc(time.Until(time.Unix(grace.ExpiresAt, 0)), l.fire)
+	settle := l.onSegment
 	l.mu.Unlock()
-	l.onExpire()
+	if settle != nil {
+		settle(previous)
+	}
 }
 
-// ended reports whether the current reservation can no longer admit media.
+// ended reports whether the session's last permitted window — the grace window
+// of a check that could not be verified — is used up. A paid reservation
+// running out is never an end: fire continues the session on the grace window.
 func (l *voiceBudgetLease) ended() bool {
 	if l == nil {
 		return false
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	return l.expired || !time.Now().Before(time.Unix(l.budget.ExpiresAt, 0))
+	if l.expired {
+		return true
+	}
+	return l.budget.Grace && !time.Now().Before(time.Unix(l.budget.ExpiresAt, 0))
 }
 
 func (l *voiceBudgetLease) markConnected(at time.Time, provider string) {
@@ -94,6 +122,21 @@ func (l *voiceBudgetLease) activate(next wssession.VoiceBudget, now time.Time) e
 		return wssession.ErrVoiceBudgetUnavailable
 	}
 	l.budget = next
+	l.timer = time.AfterFunc(time.Until(time.Unix(next.ExpiresAt, 0)), l.fire)
+	return nil
+}
+
+// grace replaces a prepared hold with the fail-open window of a reservation
+// whose activation the authority could not verify. The hold keeps no minutes
+// for this conversation, so the grace segment is a new segment with no
+// reservation behind it, and its minutes settle as overage.
+func (l *voiceBudgetLease) grace(next wssession.VoiceBudget, now time.Time) error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.stopped || l.expired || !next.Grace || !now.Before(time.Unix(next.ExpiresAt, 0)) || !l.timer.Stop() {
+		return wssession.ErrVoiceBudgetUnavailable
+	}
+	l.budget, l.segment, l.since = next, l.segment+1, now
 	l.timer = time.AfterFunc(time.Until(time.Unix(next.ExpiresAt, 0)), l.fire)
 	return nil
 }

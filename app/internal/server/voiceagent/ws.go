@@ -38,8 +38,14 @@ type HandlerOptions struct {
 	// "deepgram", "assemblyai", "cascaded") that the client selects between
 	// per session via StartFrame.Provider. DefaultProvider names the entry
 	// used when a session omits an explicit provider.
-	Providers           map[string]ProviderFactory
-	DefaultProvider     string
+	Providers       map[string]ProviderFactory
+	DefaultProvider string
+	// FailoverProvider names the provider that takes over a session whose
+	// realtime provider fails at connect or mid-turn (Adapter.FailoverProvider,
+	// D-2026-12-09-02). Empty disables in-session failover; a name this handler
+	// has no factory for is skipped at runtime rather than refused, so a
+	// deployment without that provider still serves sessions.
+	FailoverProvider    string
 	Persona             PersonaResolver
 	PublicURL           string
 	AllowedOrigins      []string
@@ -90,6 +96,7 @@ type Handler struct {
 	manager            *SessionManager
 	providers          map[string]ProviderFactory
 	defaultProvider    string
+	failoverProvider   string
 	persona            PersonaResolver
 	publicURL          string
 	allowedOrigins     []string
@@ -170,6 +177,7 @@ func New(opts HandlerOptions) (*Handler, error) {
 		manager:            opts.Manager,
 		providers:          providers,
 		defaultProvider:    defaultProvider,
+		failoverProvider:   strings.ToLower(strings.TrimSpace(opts.FailoverProvider)),
 		persona:            opts.Persona,
 		publicURL:          strings.TrimSpace(opts.PublicURL),
 		allowedOrigins:     normalizeAllowedOrigins(opts.AllowedOrigins),

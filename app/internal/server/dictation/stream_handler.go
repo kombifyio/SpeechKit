@@ -218,10 +218,16 @@ func (h *StreamHandler) renewSession(w http.ResponseWriter, r *http.Request, ses
 		httpx.WriteError(w, http.StatusForbidden, "voice_budget_required", "Reserve Voice quota through the edge before renewing a recording.")
 		return
 	}
-	if err := h.manager.RenewVoiceBudget(sessionID, wssession.Identity{UserID: id.UserID, OrgID: id.OrgID}, budget); err != nil {
+	err := h.manager.RenewVoiceBudget(sessionID, wssession.Identity{UserID: id.UserID, OrgID: id.OrgID}, budget)
+	if errors.Is(err, wssession.ErrVoiceBudgetUnavailable) {
+		// A reservation that cannot be verified never refuses the recording
+		// (D-2026-12-09-02): it continues on the 60-minute grace window, and
+		// the minutes it produces settle afterwards as overage.
+		budget = h.manager.GrantGraceBudget(sessionID, wssession.Identity{UserID: id.UserID, OrgID: id.OrgID})
+		err = nil
+	}
+	if err != nil {
 		switch {
-		case errors.Is(err, wssession.ErrVoiceBudgetUnavailable):
-			httpx.WriteError(w, http.StatusConflict, "voice_budget_unavailable", "This Voice reservation cannot renew a recording. Reserve new quota, then continue.")
 		case errors.Is(err, wssession.ErrVoiceBudgetNotRenewable):
 			httpx.WriteError(w, http.StatusConflict, "voice_budget_not_renewable", "This recording cannot be extended; start a new one.")
 		case errors.Is(err, wssession.ErrSessionOwnerMismatch):
@@ -257,7 +263,7 @@ func (h *StreamHandler) createSession(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteError(w, http.StatusForbidden, "voice_budget_activation_unsupported", "A recording needs an immediate Voice reservation.")
 		return
 	}
-	session, ticket, err := h.manager.CreateWithVoiceBudget(wssession.Identity{
+	owner := wssession.Identity{
 		UserID: id.UserID,
 		OrgID:  id.OrgID,
 		Plan:   id.Plan,
@@ -265,7 +271,15 @@ func (h *StreamHandler) createSession(w http.ResponseWriter, r *http.Request) {
 		// Only a verified v3 edge envelope sets it; admission counts per device.
 		DeviceID:     id.DeviceID,
 		VoiceInDoubt: id.VoiceInDoubt,
-	}, "", budget, nil)
+	}
+	session, ticket, err := h.manager.CreateWithVoiceBudget(owner, "", budget, nil)
+	if wssession.SoftQuotaFailOpen(err) {
+		// A budget that cannot be verified, or a device cap already reached,
+		// never refuses a recording (D-2026-12-09-02): it starts on the
+		// 60-minute grace window and its minutes settle afterwards as overage.
+		budget = wssession.GraceBudget(time.Now())
+		session, ticket, err = h.manager.CreateWithVoiceBudget(owner, "", budget, nil)
+	}
 	if err == nil {
 		// Capture the edge-resolved voice preferences at mint time: the WS
 		// upgrade authenticates via ticket and never sees the edge headers.
@@ -280,13 +294,6 @@ func (h *StreamHandler) createSession(w http.ResponseWriter, r *http.Request) {
 	}
 	if err != nil {
 		switch {
-		case errors.Is(err, wssession.ErrVoiceBudgetUnavailable):
-			// The reservation was already spent, or its window has passed.
-			httpx.WriteError(w, http.StatusConflict, "voice_budget_unavailable", "This Voice reservation cannot start a recording. Reserve new quota, then start again.")
-		case errors.Is(err, wssession.ErrAccountDeviceLimitExceeded):
-			httpx.WriteError(w, http.StatusConflict, "account_device_limit_exceeded", "This account already holds streaming sessions on its maximum number of devices. End one, then start again.")
-		case errors.Is(err, wssession.ErrIdentityLimitExceeded):
-			httpx.WriteError(w, http.StatusConflict, "per_device_limit_exceeded", "This device already holds its maximum number of streaming sessions. End one, then start again.")
 		case errors.Is(err, wssession.ErrGlobalLimitExceeded):
 			w.Header().Set("Retry-After", "30")
 			httpx.WriteError(w, http.StatusServiceUnavailable, "global_limit_exceeded", "The streaming service is at its overall capacity. Try again in a moment.")

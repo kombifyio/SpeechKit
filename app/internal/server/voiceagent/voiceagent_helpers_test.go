@@ -29,6 +29,7 @@ type fakeProvider struct {
 	connectErr     error
 	connectCfg     *LiveConfigFrame
 	receiveQueue   chan *LiveMessage
+	receiveErrs    chan error
 	sentAudio      [][]byte
 	sentText       []string
 	updatedConfigs []LiveConfigFrame
@@ -37,11 +38,19 @@ type fakeProvider struct {
 	cancelCalls    int
 	liveKitSupport bool
 	ownTools       bool
-	closed         bool
+	// name is the provider identity Name reports; empty keeps "fake".
+	name   string
+	closed bool
 }
 
 func newFakeProvider() *fakeProvider {
-	return &fakeProvider{receiveQueue: make(chan *LiveMessage, 16)}
+	return &fakeProvider{receiveQueue: make(chan *LiveMessage, 16), receiveErrs: make(chan error, 8)}
+}
+
+// failNextReceive makes the next Receive fail the way a realtime provider's
+// socket does when the vendor closes it mid-session.
+func (p *fakeProvider) failNextReceive(err error) {
+	p.receiveErrs <- err
 }
 
 func (p *fakeProvider) Connect(_ context.Context, cfg LiveConfigFrame) error {
@@ -52,6 +61,13 @@ func (p *fakeProvider) Connect(_ context.Context, cfg LiveConfigFrame) error {
 }
 func (p *fakeProvider) Receive(ctx context.Context) (*LiveMessage, error) {
 	select {
+	case err := <-p.receiveErrs:
+		return nil, err
+	default:
+	}
+	select {
+	case err := <-p.receiveErrs:
+		return nil, err
 	case msg, ok := <-p.receiveQueue:
 		if !ok {
 			return nil, errors.New("provider receive channel closed")
@@ -108,7 +124,14 @@ func (p *fakeProvider) Close() error {
 	close(p.receiveQueue)
 	return nil
 }
-func (p *fakeProvider) Name() string { return "fake" }
+func (p *fakeProvider) Name() string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.name != "" {
+		return p.name
+	}
+	return "fake"
+}
 
 func (p *fakeProvider) HandlesOwnTools() bool { return p.ownTools }
 func (p *fakeProvider) SupportsLiveKitTransport() bool {
@@ -363,6 +386,22 @@ func sendStart(t *testing.T, conn *websocket.Conn, frame StartFrame) {
 	if err := conn.Write(ctx, websocket.MessageText, data); err != nil {
 		t.Fatalf("write start: %v", err)
 	}
+}
+
+// readBinaryFrame blocks on a single binary (downlink audio) frame and reports
+// its length. Times out after 2 seconds.
+func readBinaryFrame(t *testing.T, conn *websocket.Conn) int {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	typ, data, err := conn.Read(ctx)
+	if err != nil {
+		t.Fatalf("read audio frame: %v", err)
+	}
+	if typ != websocket.MessageBinary {
+		t.Fatalf("expected binary audio frame, got %v", typ)
+	}
+	return len(data)
 }
 
 // readJSONFrame blocks on a single text frame and decodes it as the given
