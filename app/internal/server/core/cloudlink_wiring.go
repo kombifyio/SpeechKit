@@ -6,8 +6,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
+	"runtime"
+	"strings"
 
 	"github.com/kombifyio/SpeechKit/app/internal/config"
 	"github.com/kombifyio/SpeechKit/app/internal/server/cloudlink"
@@ -45,6 +48,41 @@ func wireCloudLink(ctx context.Context, cfg *config.Config, app *App) {
 	}
 	app.CloudLink = cloudlink.NewManager(settings, resolveErr, app.Version, func() cloudlink.Report {
 		return cloudlink.ReportFromConfig(ctx, app.Cfg, app.Version, enabledModeNames(app))
+	})
+	// Governed remediation: diagnostics and resync
+	// report only sanitised, secret-free facts; restart and reboot stay
+	// fail-closed (nil hooks) because speechkit-server does not restart its
+	// own systemd unit or reboot the host OS in-process.
+	app.CloudLink.SetRemediationHooks(cloudlink.RemediationHooks{
+		CollectDiagnostics: func(hookCtx context.Context) (string, error) {
+			r := cloudlink.ReportFromConfig(hookCtx, app.Cfg, app.Version, enabledModeNames(app))
+			lan := "no"
+			if strings.TrimSpace(r.LANURL) != "" {
+				lan = "yes"
+			}
+			va := "no"
+			if app.ModeEnabled(ModeVoiceAgent) {
+				va = "yes"
+			}
+			modes := strings.Join(enabledModeNames(app), ",")
+			version := strings.TrimSpace(app.Version)
+			if version == "" {
+				version = "dev"
+			}
+			return fmt.Sprintf("version=%s arch=%s modes=%s voiceagent_wired=%s lan_url_configured=%s", version, runtime.GOARCH, modes, va, lan), nil
+		},
+		ResyncSettings: func(hookCtx context.Context) (string, error) {
+			r := cloudlink.ReportFromConfig(hookCtx, app.Cfg, app.Version, enabledModeNames(app))
+			lan := "no"
+			if strings.TrimSpace(r.LANURL) != "" {
+				lan = "yes"
+			}
+			modes := strings.Join(enabledModeNames(app), ",")
+			if modes == "" {
+				modes = "none"
+			}
+			return fmt.Sprintf("reported state refreshed modes=%s lan_url_configured=%s", modes, lan), nil
+		},
 	})
 	app.Mux.HandleFunc(cloudLinkPath, func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet && r.Method != http.MethodHead {

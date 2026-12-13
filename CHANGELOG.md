@@ -175,6 +175,16 @@ Experimental integrations use a separate module. Voice agents now recognize
 their adapter names when resolving supported options. Command-line and MCP
 behavior is unchanged.
 
+## 0.83.2 (2026-12-13)
+
+### Features
+
+* **speechkit:** consume governed Edge Device remediation channel in cloudlink
+
+### Bug Fixes
+
+* **speechkit:** compile desktop and Voice UI messages from the locked plugin
+
 ## 0.83.1 (2026-12-12)
 
 ### Features

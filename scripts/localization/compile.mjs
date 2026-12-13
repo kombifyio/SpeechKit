@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 // Native catalogs remain the source. Paraglide compiles a reproducible web projection.
+import * as fs from "node:fs";
 import { mkdir, readFile, readdir, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { dirname, join, resolve } from "node:path";
@@ -95,7 +96,20 @@ const compilerDirectory = process.argv.includes("--compiler-from-desktop")
   : directory;
 const require = createRequire(join(compilerDirectory, "package.json"));
 const { compile } = await import(pathToFileURL(require.resolve("@inlang/paraglide-js")).href);
+// The desktop check builds the Voice UI sources without a client workspace
+// install. Resolve just the project's local plugin from the selected compiler
+// root. Catalogs, settings and generated files stay in the source project.
+const plugin = require.resolve("@inlang/plugin-message-format");
+const projectPlugin = join(directory, "node_modules/@inlang/plugin-message-format/dist/index.js");
 await compile({
+  fs: {
+    ...fs,
+    promises: {
+      ...fs.promises,
+      readFile: (path, options) =>
+        readFile(typeof path === "string" && resolve(path) === projectPlugin ? plugin : path, options),
+    },
+  },
   project: join(directory, "project.inlang"),
   outdir: join(directory, "src/paraglide"),
   outputStructure: "locale-modules",

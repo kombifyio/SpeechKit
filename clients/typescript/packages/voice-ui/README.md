@@ -211,7 +211,9 @@ Apache-2.0.
 
 `locales/*.json` is the canonical six-locale catalog source, including the
 native interchange export. `pnpm run localization:compile` compiles its inlang
-project with Paraglide JS 2 and generates the message-ID types. The build
+project with Paraglide JS 3 and generates the message-ID types. Both this
+package and the desktop app pin the same local message-format plugin.
+When updating it, update both lockfiles together. The build
 checks that every compiled message preserves the source text. The public
 `voiceUiMessages(locale, overrides)` API, catalog exports and per-element
 locale isolation stay available; hosts need no Paraglide runtime dependency.

@@ -785,6 +785,29 @@ refresh token where the issuer names a revocation endpoint, and deletes the
 credential file even when a remote step fails. A refresh token the provider
 no longer accepts marks the link `relink_required`.
 
+### Governed remediation & diagnostics
+
+A check-in response may carry one `pending_remediation`
+(`remediation_id`, `action`, `requested_at`, `expires_at`): the owner's
+governed channel to a server that cannot be reached otherwise (pull only —
+the Gateway never calls the server). The action vocabulary is closed to
+`collect_diagnostics`, `resync_settings`, `restart_assistant_service` and
+`reboot_safe`; anything else, and any expired or malformed `expires_at`, fails
+closed without executing and never runs a shell command. `collect_diagnostics`
+reports sanitised runtime facts (version, architecture, enabled modes,
+whether a LAN URL is configured — never secrets, tokens or addresses) and
+`resync_settings` refreshes the reported state; `restart_assistant_service`
+and `reboot_safe` fail closed in `speechkit-server`, which neither restarts
+its own unit nor reboots the host OS in-process. The terminal outcome is
+acknowledged on the next check-in as `remediation_result` (`remediation_id`,
+`succeeded`/`failed`, a bounded `result_code` and a single-line
+`result_summary` of at most 512 UTF-16 code units, sanitised of control
+characters); the acknowledgement is retained across transient failures (5xx,
+network errors, 408/429) until the Gateway accepts it, dropped on non-retryable
+4xx so check-ins never wedge, deduplicated per `remediation_id` (bounded and
+in-flight guarded, scoped to the current link, cleared on unlink), and exposed
+locally as `last_remediation` in the cloud-link status.
+
 ## Relation to the Framework kernel
 
 Every substantive operation delegates to the shared Framework packages:

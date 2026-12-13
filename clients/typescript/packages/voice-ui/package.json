@@ -1,6 +1,6 @@
 {
   "name": "@kombifyio/speechkit-voice-ui",
-  "version": "0.83.1",
+  "version": "0.83.2",
   "description": "Framework-neutral SpeechKit voice UI kit: custom elements (split button, voice-agent overlay, visualizer, consent), design tokens, and the speechkit.voice_ui.v1 behavior spec.",
   "license": "Apache-2.0",
   "type": "module",
@@ -88,6 +88,7 @@
   },
   "devDependencies": {
     "@inlang/paraglide-js": "3.2.1",
+    "@inlang/plugin-message-format": "4.5.4",
     "@kombifyio/speechkit-voiceagent-client": "workspace:*",
     "@types/node": "^26.6.5",
     "esbuild": "^0.28.2",

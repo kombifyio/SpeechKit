@@ -61,6 +61,7 @@ type Status struct {
 	LastCheckInAt    *time.Time           `json:"last_check_in_at,omitempty"`
 	LastError        string               `json:"last_error,omitempty"`
 	PollAfterSeconds int                  `json:"poll_after_seconds,omitempty"`
+	LastRemediation  *RemediationOutcome  `json:"last_remediation,omitempty"`
 }
 
 // Manager owns one server's link: the device grant, the credential, the
@@ -92,6 +93,18 @@ type Manager struct {
 	pollAfter   time.Duration
 	wake        chan struct{}
 	lifetime    context.Context
+
+	// Remediation state, guarded by mu and scoped to pendingAckLink /
+	// remediationLink (linkIdentity of the stored credential).
+	remediationHooks    RemediationHooks
+	pendingAck          *RemediationAck
+	pendingAckLink      string
+	lastRemediation     *RemediationOutcome
+	remediationLink     string
+	remediationEpoch    uint64
+	remediationInFlight map[string]struct{}
+	remediationCache    map[string]remediationCacheEntry
+	remediationOrder    []string
 }
 
 // NewManager builds the link for resolved settings; resolveErr is what
@@ -100,16 +113,25 @@ type Manager struct {
 func NewManager(settings Settings, resolveErr error, version string, report func() Report) *Manager {
 	client := netsec.NewClient(netsec.ClientOptions{Timeout: httpTimeout})
 	return &Manager{
-		enabled:    !errors.Is(resolveErr, ErrDisabled),
-		settings:   settings,
-		resolveErr: resolveErr,
-		report:     report,
-		version:    strings.TrimSpace(version),
-		oauth:      &oauthClient{settings: settings, http: client},
-		http:       client,
-		pollAfter:  defaultPollAfter,
-		wake:       make(chan struct{}, 1),
+		enabled:          !errors.Is(resolveErr, ErrDisabled),
+		settings:         settings,
+		resolveErr:       resolveErr,
+		report:           report,
+		version:          strings.TrimSpace(version),
+		oauth:            &oauthClient{settings: settings, http: client},
+		http:             client,
+		pollAfter:        defaultPollAfter,
+		wake:             make(chan struct{}, 1),
+		remediationCache: make(map[string]remediationCacheEntry),
 	}
+}
+
+// SetRemediationHooks wires the host handlers for governed remediation
+// actions. Nil hooks keep the safe defaults in remediation.go.
+func (m *Manager) SetRemediationHooks(hooks RemediationHooks) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.remediationHooks = hooks
 }
 
 // Status reads the link state. It never calls out.
@@ -154,6 +176,10 @@ func (m *Manager) Status() Status {
 		st.LastCheckInAt = &at
 	}
 	st.LastError = m.lastError
+	if m.lastRemediation != nil {
+		last := *m.lastRemediation
+		st.LastRemediation = &last
+	}
 	if st.State == StateLinked {
 		st.PollAfterSeconds = int(m.pollAfter / time.Second)
 	}
@@ -274,38 +300,69 @@ func (m *Manager) StartInBackground(ctx context.Context) (*DeviceAuthorization, 
 	return da, nil
 }
 
-// CheckIn sends one check-in and returns the registry's next poll hint.
+// CheckIn sends one check-in and returns the registry's next poll hint. A
+// queued pendingAck for the current link rides along; on 200 it clears, on
+// any failure it is retained for the next check-in. A pending_remediation in
+// the response is executed fail-closed after opMu is released (bounded 10s),
+// then re-queued and signalled so Run acknowledges it immediately.
 func (m *Manager) CheckIn(ctx context.Context) (time.Duration, error) {
 	if m.resolveErr != nil {
 		return 0, m.resolveErr
 	}
 	m.opMu.Lock()
-	defer m.opMu.Unlock()
 	cred, err := loadCredential(m.settings.StateDir)
 	if err != nil {
+		m.opMu.Unlock()
 		return 0, err
 	}
 	if cred == nil {
+		m.opMu.Unlock()
 		return 0, errNotLinked
 	}
 	if reason := m.credentialMismatch(cred); reason != "" {
+		m.opMu.Unlock()
 		return 0, errors.New(reason)
 	}
-	body, err := json.Marshal(m.checkInBody())
+	link := linkIdentity(cred)
+	m.mu.Lock()
+	var ackToSend *RemediationAck
+	if m.pendingAck != nil && m.pendingAckLink == link {
+		cp := *m.pendingAck
+		ackToSend = &cp
+	}
+	m.mu.Unlock()
+	body, err := json.Marshal(m.checkInBody(ackToSend))
 	if err != nil {
+		m.opMu.Unlock()
 		return 0, err
 	}
 	resp, err := m.authorized(ctx, cred, http.MethodPut, m.deviceURL(cred.DeviceID), body)
 	if err != nil {
+		m.opMu.Unlock()
 		return 0, err
 	}
-	defer func() { _ = resp.Body.Close() }()
 	payload, _ := io.ReadAll(io.LimitReader(resp.Body, maxCheckInResponse))
+	_ = resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
+		// Drop non-retryable 4xx acks (e.g. 400/422) so a rejected remediation_result
+		// can never wedge subsequent check-ins; retain across 5xx, 401, 408 and 429.
+		if ackToSend != nil && resp.StatusCode >= 400 && resp.StatusCode < 500 &&
+			resp.StatusCode != http.StatusUnauthorized &&
+			resp.StatusCode != http.StatusRequestTimeout &&
+			resp.StatusCode != http.StatusTooManyRequests {
+			m.mu.Lock()
+			if m.pendingAck != nil && m.pendingAckLink == link && m.pendingAck.RemediationID == ackToSend.RemediationID {
+				m.pendingAck = nil
+				m.pendingAckLink = ""
+			}
+			m.mu.Unlock()
+		}
+		m.opMu.Unlock()
 		return 0, registryError(resp.StatusCode, payload)
 	}
 	var answer struct {
-		PollAfterSeconds int `json:"poll_after_seconds"`
+		PollAfterSeconds   int                 `json:"poll_after_seconds"`
+		PendingRemediation *PendingRemediation `json:"pending_remediation"`
 	}
 	_ = json.Unmarshal(payload, &answer)
 	poll := defaultPollAfter
@@ -314,10 +371,25 @@ func (m *Manager) CheckIn(ctx context.Context) (time.Duration, error) {
 	}
 	poll = min(max(poll, minPollAfter), maxPollAfter)
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	m.pollAfter = poll
 	m.lastCheckIn = time.Now().UTC().Truncate(time.Second)
 	m.lastError = ""
+	if ackToSend != nil && m.pendingAck != nil && m.pendingAckLink == link && m.pendingAck.RemediationID == ackToSend.RemediationID {
+		m.pendingAck = nil
+		m.pendingAckLink = ""
+	}
+	m.mu.Unlock()
+	pending := answer.PendingRemediation
+	// Release opMu before running the handler so Unlink is not deadlocked.
+	m.opMu.Unlock()
+	if pending != nil {
+		handlerCtx, cancel := context.WithTimeout(ctx, remediationHandlerTimeout)
+		queued := m.executeRemediation(handlerCtx, pending, link)
+		cancel()
+		if queued {
+			m.signal()
+		}
+	}
 	return poll, nil
 }
 
@@ -342,6 +414,7 @@ func (m *Manager) Unlink(ctx context.Context) (UnlinkResult, error) {
 		m.cancelFlow = nil
 	}
 	m.pending = nil
+	m.clearRemediationStateLocked()
 	m.mu.Unlock()
 	m.opMu.Lock()
 	defer m.opMu.Unlock()
@@ -387,6 +460,7 @@ func (m *Manager) Unlink(ctx context.Context) (UnlinkResult, error) {
 	m.access, m.accessUntil, m.accessLink = "", time.Time{}, ""
 	m.mu.Lock()
 	m.lastCheckIn, m.lastError = time.Time{}, ""
+	m.clearRemediationStateLocked()
 	m.mu.Unlock()
 	if len(warnings) > 0 {
 		res.Warning = strings.Join(warnings, "; ") + "; remove the server from the account's device list if it is still shown"
@@ -444,8 +518,10 @@ func (m *Manager) deviceURL(id string) string {
 	return m.settings.GatewayURL + "/v1/connect/edge-devices/" + id
 }
 
-// checkInBody is the kombify.edge_device.checkin.v1 document.
-func (m *Manager) checkInBody() map[string]any {
+// checkInBody is the kombify.edge_device.checkin.v1 document. When ack is
+// non-nil it rides as remediation_result (the only extra key the Gateway
+// admits beside the check-in fields).
+func (m *Manager) checkInBody(ack *RemediationAck) map[string]any {
 	r := Report{}
 	if m.report != nil {
 		r = m.report()
@@ -477,6 +553,9 @@ func (m *Manager) checkInBody() map[string]any {
 	}
 	if ip := strings.TrimSpace(r.LocalIP); ip != "" {
 		body["local_ip"] = ip
+	}
+	if ack != nil {
+		body["remediation_result"] = ack
 	}
 	return body
 }
