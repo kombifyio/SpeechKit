@@ -175,6 +175,16 @@ Experimental integrations use a separate module. Voice agents now recognize
 their adapter names when resolving supported options. Command-line and MCP
 behavior is unchanged.
 
+## 0.83.3 (2026-12-14)
+
+### Features
+
+* **journey-e:** wire real Android voice, SpeechKit consent, and Supply Dock sources
+
+### Bug Fixes
+
+* **delivery:** sync fresh dispatch connections and cause diagnostics
+
 ## 0.83.2 (2026-12-13)
 
 ### Features
