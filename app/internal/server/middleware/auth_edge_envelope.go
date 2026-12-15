@@ -15,6 +15,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	edgeauth "github.com/kombifyio/SpeechKit/internal/edgeauthv1"
 )
 
 // Signed edge envelope. A trusted edge (reverse proxy or edge worker) that has
@@ -104,7 +106,7 @@ func hasEdgeEnvelope(r *http.Request) bool {
 	return strings.TrimSpace(r.Header.Get(EdgeAuthSignatureHeader)) != ""
 }
 
-func verifyEdgeEnvelope(r *http.Request, keys []EdgeKey, replay *edgeReplayGuard, now time.Time) (Identity, bool) {
+func verifyEdgeEnvelope(r *http.Request, keys []EdgeKey, replay edgeauth.ReplayGuard, now time.Time) (Identity, bool) {
 	signature := strings.TrimSpace(r.Header.Get(EdgeAuthSignatureHeader))
 	keyID := strings.TrimSpace(r.Header.Get(EdgeAuthKeyIDHeader))
 	ts := strings.TrimSpace(r.Header.Get(EdgeAuthTimestampHeader))
@@ -152,8 +154,7 @@ func verifyEdgeEnvelope(r *http.Request, keys []EdgeKey, replay *edgeReplayGuard
 	if signedPath != requestSignedPath(r) {
 		return Identity{}, false
 	}
-	secs, err := strconv.ParseInt(ts, 10, 64)
-	if err != nil || !edgeTimestampFresh(ts, now) {
+	if !edgeTimestampFresh(ts, now) {
 		return Identity{}, false
 	}
 	payload := edgeEnvelopePayload(keyID, r.Method, signedPath, userID, orgID, plan, role, deviceID, ts, nonce)
@@ -165,7 +166,7 @@ func verifyEdgeEnvelope(r *http.Request, keys []EdgeKey, replay *edgeReplayGuard
 	}
 	// Claim the nonce only after the signature verified, so unauthenticated
 	// traffic cannot fill the guard.
-	if !replay.claim(keyID+"\x00"+nonce, time.Unix(secs, 0).Add(edgeHMACMaxSkew), now) {
+	if replay.Seen(r.Context(), keyID, nonce) {
 		return Identity{}, false
 	}
 	return Identity{UserID: userID, OrgID: orgID, Plan: plan, Role: role, DeviceID: deviceID, Source: "edge_hmac", VoiceInDoubt: continuity}, true

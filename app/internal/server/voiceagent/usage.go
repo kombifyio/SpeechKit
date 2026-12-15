@@ -42,6 +42,17 @@ type VoiceUsage struct {
 	// bridge credential or a client-controlled usage payload.
 	OwnerUserID string
 	OwnerOrgID  string
+	// TurnIDs and TaskIDs are the opaque per-turn delivery IDs observed in
+	// this session up to this segment (platform-9ph400.1.5). They ride in
+	// ledger metadata only, joining the minutes row to the turn records;
+	// they never change the reported value, so nothing counts twice.
+	TurnIDs []string
+	TaskIDs []string
+	// TurnTasks pairs each newly reported turn with its newly reported
+	// tasks; LateTurnTasks pairs a late task with its already-reported
+	// turn (the turn itself is not re-reported).
+	TurnTasks     []TurnTaskBinding
+	LateTurnTasks []TurnTaskBinding
 }
 
 // voiceUsageEventID keeps the first reservation's historical event and gives
@@ -67,6 +78,17 @@ func (h *Handler) reportUnstartedSession(ctx context.Context, session *ManagedSe
 		OwnerUserID:  session.Owner.UserID, OwnerOrgID: session.Owner.OrgID,
 	})
 }
+
+// Credit-settlement telemetry bounds (platform-9ph400.1.5): the Gateway
+// admits at most 32 turn bindings in total across turn_tasks and
+// late_turn_tasks, and reads at most 8192 bytes. SpeechKit therefore caps
+// the combined bindings at 32 and trims trailing telemetry until the
+// payload is strictly under 7600 bytes — well below the Gateway limit —
+// so telemetry can never break the financial settlement it rides on.
+const (
+	maxCreditSettlementBindings = 32
+	maxCreditSettlementBytes    = 7600
+)
 
 // usageRetryDelays spaces the retries of a final receipt over about ten
 // minutes, inside the hold's receipt grace in Cloud. The event id is stable,
@@ -254,6 +276,21 @@ func (r *HTTPUsageReporter) report(ctx context.Context, usage VoiceUsage, author
 		// they are recorded so Cloud can settle them after the fact.
 		metadata["overage"] = "true"
 	}
+	// Bounded join keys to the per-turn delivery telemetry (metadata only;
+	// the event id and value above stay the single counted row).
+	if len(usage.TurnIDs) > 0 {
+		bounded, overflow := BoundedIDs(usage.TurnIDs, 128)
+		metadata["turn_ids"] = strings.Join(bounded, ",")
+		metadata["turn_count"] = strconv.Itoa(len(bounded) + overflow)
+		if overflow > 0 {
+			metadata["turns_truncated"] = strconv.Itoa(overflow)
+		}
+	}
+	if len(usage.TaskIDs) > 0 {
+		bounded, overflow := BoundedIDs(usage.TaskIDs, 128)
+		metadata["task_ids"] = strings.Join(bounded, ",")
+		metadata["task_count"] = strconv.Itoa(len(bounded) + overflow)
+	}
 	event := map[string]any{
 		"tool": "SPEECHKIT",
 		"events": []map[string]any{{
@@ -269,15 +306,134 @@ func (r *HTTPUsageReporter) report(ctx context.Context, usage VoiceUsage, author
 			event["reservation_receipt"] = usage.ReceiptToken
 		}
 	}
+	// Credit-settlement telemetry is bounded twice over (below), and the
+	// variables live at function scope so the size trim after the branch
+	// can drop trailing telemetry without ever touching the counted
+	// settlement fields.
+	var (
+		creditSettlement bool
+		creditTurnIDs    []string
+		creditTaskIDs    []string
+		creditTurnPairs  []map[string]any
+		creditLatePairs  []map[string]any
+	)
+	applyCreditTelemetry := func() {
+		// Omit the optional slices entirely when nothing valid remains:
+		// a nil slice would serialize as JSON null, which the Gateway
+		// must never have to reject to settle the minutes. The counts are
+		// the FULL deduped totals computed before any trimming, so a
+		// trimmed slice still reports its exact remainder through them.
+		if len(creditTurnIDs) > 0 {
+			event["turn_ids"] = creditTurnIDs
+		} else {
+			delete(event, "turn_ids")
+		}
+		if len(creditTaskIDs) > 0 {
+			event["task_ids"] = creditTaskIDs
+		} else {
+			delete(event, "task_ids")
+		}
+		if len(creditTurnPairs) > 0 {
+			event["turn_tasks"] = creditTurnPairs
+		} else {
+			delete(event, "turn_tasks")
+		}
+		if len(creditLatePairs) > 0 {
+			event["late_turn_tasks"] = creditLatePairs
+		} else {
+			delete(event, "late_turn_tasks")
+		}
+	}
 	if r.CreditSettlement && !usage.Overage {
 		if usage.ReservationID == "" || !strings.HasPrefix(usage.ReceiptToken, "vc1.") {
 			return errors.New("voiceagent credit settlement requires a reservation receipt")
 		}
+		creditSettlement = true
 		event = map[string]any{"reservation_id": usage.ReservationID, "reservation_receipt": usage.ReceiptToken, "actual_minutes": usage.Duration.Minutes()}
+		// The same bounded join keys ride the credit settlement so the
+		// Gateway can emit its turn-delivery usage event; minutes stay the
+		// only counted value. turn_count/task_count always carry the full
+		// deduped totals (the remainder mechanism), even when the ID lists
+		// or bindings below are trimmed to fit the Gateway's limits.
+		if len(usage.TurnIDs) > 0 {
+			bounded, overflow := BoundedIDs(usage.TurnIDs, 32)
+			creditTurnIDs = bounded
+			if total := len(bounded) + overflow; total > 0 {
+				event["turn_count"] = total
+			}
+		}
+		if len(usage.TaskIDs) > 0 {
+			bounded, overflow := BoundedIDs(usage.TaskIDs, 32)
+			creditTaskIDs = bounded
+			if total := len(bounded) + overflow; total > 0 {
+				event["task_count"] = total
+			}
+		}
+		bindings := func(list []TurnTaskBinding) []map[string]any {
+			out := make([]map[string]any, 0, len(list))
+			for _, b := range list {
+				tasks, _ := BoundedIDs(b.TaskIDs, 32)
+				if b.TurnID == "" || !opaqueVoiceID.MatchString(b.TurnID) {
+					continue
+				}
+				entry := map[string]any{"turn_id": b.TurnID}
+				if len(tasks) > 0 {
+					entry["task_ids"] = tasks
+				}
+				out = append(out, entry)
+			}
+			return out
+		}
+		creditTurnPairs = bindings(usage.TurnTasks)
+		creditLatePairs = bindings(usage.LateTurnTasks)
+		// ONE combined binding budget across turn_tasks + late_turn_tasks:
+		// at most 32 bindings ever ride the settlement. Overflow drops
+		// from the trailing end (late bindings are the most recent
+		// telemetry and the first to go); the turns/tasks themselves stay
+		// counted in full turn_count/task_count above.
+		for len(creditTurnPairs)+len(creditLatePairs) > maxCreditSettlementBindings {
+			if len(creditLatePairs) > 0 {
+				creditLatePairs = creditLatePairs[:len(creditLatePairs)-1]
+			} else {
+				creditTurnPairs = creditTurnPairs[:len(creditTurnPairs)-1]
+			}
+		}
+		applyCreditTelemetry()
 	}
 	payload, err := json.Marshal(event)
 	if err != nil {
 		return fmt.Errorf("encode voiceagent usage: %w", err)
+	}
+	// Hard size bound: the Gateway reads at most 8192 bytes, and a payload
+	// over that would fail the financial settlement itself. Trim trailing
+	// telemetry bindings (then trailing ID lists) until the payload fits
+	// strictly under maxCreditSettlementBytes. reservation_id,
+	// reservation_receipt, actual_minutes and the exact
+	// turn_count/task_count totals are never trimmed, and trimming never
+	// fails the settlement — worst case every binding and ID list is
+	// dropped and only the counted settlement rides.
+	for creditSettlement && len(payload) > maxCreditSettlementBytes {
+		trimmed := true
+		switch {
+		case len(creditLatePairs) > 0:
+			creditLatePairs = creditLatePairs[:len(creditLatePairs)-1]
+		case len(creditTurnPairs) > 0:
+			creditTurnPairs = creditTurnPairs[:len(creditTurnPairs)-1]
+		case len(creditTaskIDs) > 0:
+			creditTaskIDs = creditTaskIDs[:len(creditTaskIDs)-1]
+		case len(creditTurnIDs) > 0:
+			creditTurnIDs = creditTurnIDs[:len(creditTurnIDs)-1]
+		default:
+			trimmed = false
+		}
+		if !trimmed {
+			break
+		}
+		applyCreditTelemetry()
+		payload, err = json.Marshal(event)
+		if err != nil {
+			return fmt.Errorf("encode voiceagent usage: %w", err)
+		}
 	}
 	client := r.Client
 	if client == nil {

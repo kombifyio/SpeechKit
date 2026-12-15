@@ -236,6 +236,12 @@ func (h *Handler) createSession(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	input.AISessionID = strings.TrimSpace(input.AISessionID)
+	if input.AISessionID != "" && !opaqueVoiceID.MatchString(input.AISessionID) {
+		// The AI session hint is untrusted free text until proven opaque;
+		// it must never reach telemetry/PostHog raw (platform-9ph400.1.5).
+		httpx.WriteError(w, http.StatusBadRequest, "invalid_request", "ai_session_id must be an opaque identifier")
+		return
+	}
 	input.Provider = normalizeProviderName(input.Provider)
 	input.TargetAgentID = strings.TrimSpace(input.TargetAgentID)
 	if id.VoiceInDoubt {

@@ -80,11 +80,27 @@ type registeredNativeProvider struct {
 	// heardAt is the last transcript fragment, heardDone a transcript-done
 	// event since then, heardTaken a delegation that consumed the transcript
 	// before the vendor's turn ended.
-	heardAt     time.Time
-	heardDone   bool
-	heardTaken  bool
-	callsMu     sync.Mutex
-	activeCalls map[string]context.CancelFunc
+	heardAt    time.Time
+	heardDone  bool
+	heardTaken bool
+	// heardTurnID is the authoritative turn the captured heard transcript
+	// belongs to (bound when its final binds, see noteBoundHeardTurn).
+	// boundTurnID is the last final-bound turn this provider observed, and
+	// heardReplySeen marks that the vendor's reply to it started.
+	// heardStaleDones mirrors, provider-locally and in provider order, the
+	// turn IDs of superseded replies whose Done is still in flight: a
+	// delayed Done for one of them must never clear the successor turn's
+	// captured transcript (platform-9ph400.1.5, round 7). This queue is
+	// the provider's own record for the heard-clearing decision only; the
+	// Adapter's turn tracker owns delivery decisions separately, so the
+	// two never double-consume one another's state. All four fields ride
+	// heardMu.
+	heardTurnID     string
+	boundTurnID     string
+	heardReplySeen  bool
+	heardStaleDones []string
+	callsMu         sync.Mutex
+	activeCalls     map[string]context.CancelFunc
 	// bgMu guards the background-task state (native_delegated.go): running tasks, finished results waiting for
 	// an idle boundary, and who is talking, as delegateTurns observes it.
 	bgMu           sync.Mutex
@@ -106,6 +122,138 @@ type registeredNativeProvider struct {
 	// Set before invoking Create. An interrupted invocation stays uncertain;
 	// only an intent known not to have crossed this boundary may be discarded.
 	createDispatched bool
+	// onDelegatedTask, when set by the adapter, receives the real delegated
+	// task identity together with the authoritative turn ID bound to that
+	// exact delegation (observed in the delegation goroutine before the
+	// agent answers), so turn telemetry joins by that ID, never by an
+	// arbitrary remaining tool call and never by re-reading a mutable
+	// sequence in the output pump.
+	onDelegatedTask func(taskID, turnID string)
+	// delegPending holds finals observed by exactly one path (the receive
+	// loop's transcript-done, or a delegation on the quiet path) that the
+	// other path has not paired with yet, oldest first. Pairing is by
+	// provider item/event identity when one is known and otherwise by this
+	// strictly ordered observation sequence — never by transcript text
+	// alone: two distinct "yes" finals (different item IDs, or simply two
+	// successive observations) are two turns and must never collapse onto
+	// one cached ID. Lookup, observation and insertion happen inside ONE
+	// critical section under delegMu (see bindFinalTurn and
+	// bindDelegatedTurn), so concurrent observers can never allocate two
+	// identities for one utterance. An entry is consumed by the opposite
+	// path when it pairs; same-path reuse requires the exact event ID.
+	delegMu      sync.Mutex
+	delegPending []delegPendingFinal
+	// delegByItem / delegByCall retain every bound provider identity after
+	// pairing consumes its pending entry, so a retransmission of either the
+	// item ID or the call ID at any later point returns its bound turn ID
+	// instead of minting a spurious new identity.
+	delegByItem map[string]string
+	delegByCall map[string]string
+}
+
+// delegPendingFinal is one unpaired observed final. eventID is the provider
+// item/event identity when the observing path knew one (item_id on the
+// final path, the delegation call ID on the delegated path); it is empty
+// when the provider supplied none, and the entry then pairs only by
+// observation order (oldest matching text first, consumed exactly once).
+type delegPendingFinal struct {
+	turnID  string
+	eventID string
+	text    string // normalized transcript, for order pairing only
+	final   bool   // observed by the receive loop (true) or a delegation (false)
+}
+
+const maxDelegPending = 16
+
+func normalizeDelegatedFinal(text string) string {
+	return strings.Join(strings.Fields(text), " ")
+}
+
+// takeDelegPendingLocked removes and returns the oldest pending entry
+// matching pred. Caller holds delegMu.
+func (p *registeredNativeProvider) takeDelegPendingLocked(pred func(delegPendingFinal) bool) (delegPendingFinal, bool) {
+	for i, e := range p.delegPending {
+		if pred(e) {
+			p.delegPending = append(p.delegPending[:i], p.delegPending[i+1:]...)
+			return e, true
+		}
+	}
+	return delegPendingFinal{}, false
+}
+
+// recordDelegReplayLocked retains both provider identities of a bound turn
+// for retransmission replay. Caller holds delegMu.
+func (p *registeredNativeProvider) recordDelegReplayLocked(itemID, callID, turnID string) {
+	if turnID == "" {
+		return
+	}
+	if itemID != "" {
+		if p.delegByItem == nil {
+			p.delegByItem = make(map[string]string)
+		}
+		p.delegByItem[itemID] = turnID
+	}
+	if callID != "" {
+		if p.delegByCall == nil {
+			p.delegByCall = make(map[string]string)
+		}
+		p.delegByCall[callID] = turnID
+	}
+}
+
+// retirePendingFinalsLocked drops every still-unpaired receive-loop final.
+// A directly answered final must never pair with a later delegation, and a
+// new distinct final supersedes any older unmatched final. Delegation-side
+// entries stay: their pairing final may still arrive. Replay maps are
+// untouched, so retransmissions of retired items keep their bound turn ID.
+// Caller holds delegMu.
+func (p *registeredNativeProvider) retirePendingFinalsLocked() {
+	kept := p.delegPending[:0]
+	for _, e := range p.delegPending {
+		if !e.final {
+			kept = append(kept, e)
+		}
+	}
+	p.delegPending = kept
+}
+
+// retireAnsweredPendingFinal drops ONLY the pending final belonging to the
+// completed turn once a direct response has concluded it. A delayed Done for
+// an earlier turn must never wipe a newer turn's pending final (its bind may
+// already have happened on the read pump while this reply awaited delivery).
+func (p *registeredNativeProvider) retireAnsweredPendingFinal(completedTurnID string) {
+	if p == nil || completedTurnID == "" {
+		return
+	}
+	p.delegMu.Lock()
+	for i, e := range p.delegPending {
+		if e.final && e.turnID == completedTurnID {
+			p.delegPending = append(p.delegPending[:i], p.delegPending[i+1:]...)
+			break
+		}
+	}
+	p.delegMu.Unlock()
+}
+
+// peekDelegPendingLocked returns the oldest pending entry matching pred
+// without consuming it (exact-ID retransmission reuse must leave the entry
+// for the other path to pair with). Caller holds delegMu.
+func (p *registeredNativeProvider) peekDelegPendingLocked(pred func(delegPendingFinal) bool) (string, bool) {
+	for _, e := range p.delegPending {
+		if pred(e) {
+			return e.turnID, true
+		}
+	}
+	return "", false
+}
+
+// addDelegPendingLocked records a freshly observed final, dropping the
+// oldest unpaired entries beyond the bound. Caller holds delegMu.
+func (p *registeredNativeProvider) addDelegPendingLocked(e delegPendingFinal) {
+	p.delegPending = append(p.delegPending, e)
+	if len(p.delegPending) > maxDelegPending {
+		p.delegPending = append([]delegPendingFinal(nil), p.delegPending[len(p.delegPending)-maxDelegPending:]...)
+	}
 }
 
 // HandlesOwnTools is true for a registered agent, which runs its own governed tools. A session that
@@ -612,15 +760,72 @@ func (p *registeredNativeProvider) receive(ctx context.Context) (*LiveMessage, e
 		// Delegated vendors bind turns at their delegation event instead of
 		// at a transcript final (native_delegated.go).
 		if !p.delegateTurns(message) {
+			p.bindFinalTurn(message)
 			return message, nil
 		}
 		message, err = p.LiveProviderAdapter.Receive(ctx)
 	}
-	if message != nil && message.InputTranscriptDone && p.turns != nil {
-		eventID, _ := message.ProviderMetadata["item_id"].(string)
-		p.turns.Observe(message.InputTranscript, eventID)
-	}
+	p.bindFinalTurn(message)
 	return message, err
+}
+
+// bindFinalTurn binds the authoritative turn ID to this exact final event at
+// receive time; the output pump carries it instead of re-reading the mutable
+// sequence. The whole lookup + observation + insertion runs in ONE critical
+// section under delegMu, so a concurrent delegation observer either pairs
+// with this final's entry or creates its own first — never both minting
+// identities for one utterance. Pairing rules, in order: an exact provider
+// item ID match (a retransmitted final) reuses its ID; otherwise the oldest
+// still-unpaired delegation observation of the same normalized text pairs
+// with this final (consumed exactly once, by observation order); otherwise
+// this final is a new observation and mints the next sequence — a second
+// distinct "yes" therefore always gets its own turn ID, never the cached
+// ID of the first.
+func (p *registeredNativeProvider) bindFinalTurn(message *LiveMessage) {
+	if message == nil || !message.InputTranscriptDone || p.turns == nil || message.TurnID != "" {
+		return
+	}
+	eventID, _ := message.ProviderMetadata["item_id"].(string)
+	normalized := normalizeDelegatedFinal(message.InputTranscript)
+	p.delegMu.Lock()
+	defer p.delegMu.Unlock()
+	if eventID != "" {
+		if turnID, ok := p.delegByItem[eventID]; ok {
+			message.TurnID = turnID
+			p.noteBoundHeardTurn(turnID)
+			return
+		}
+		if turnID, ok := p.peekDelegPendingLocked(func(e delegPendingFinal) bool {
+			return e.final && e.eventID == eventID
+		}); ok {
+			message.TurnID = turnID
+			p.recordDelegReplayLocked(eventID, "", turnID)
+			p.noteBoundHeardTurn(turnID)
+			return
+		}
+	}
+	if entry, ok := p.takeDelegPendingLocked(func(e delegPendingFinal) bool {
+		return !e.final && e.text == normalized
+	}); ok {
+		message.TurnID = entry.turnID
+		// Pairing retains BOTH identities: the delegation's call ID (from
+		// the consumed entry) and this final's item ID.
+		p.recordDelegReplayLocked(eventID, entry.eventID, entry.turnID)
+		p.noteBoundHeardTurn(entry.turnID)
+		return
+	}
+	// A new distinct final supersedes any older unmatched final (e.g. one
+	// already answered directly), so a later delegation of this utterance
+	// can never bind to the completed earlier turn.
+	p.retirePendingFinalsLocked()
+	turnID := p.turns.ObserveAndCurrent(message.InputTranscript, eventID)
+	if turnID == "" {
+		return
+	}
+	message.TurnID = turnID
+	p.recordDelegReplayLocked(eventID, "", turnID)
+	p.noteBoundHeardTurn(turnID)
+	p.addDelegPendingLocked(delegPendingFinal{turnID: turnID, eventID: eventID, text: normalized, final: true})
 }
 
 // CancelResponse implements the existing tap-to-interrupt port. Vendor native

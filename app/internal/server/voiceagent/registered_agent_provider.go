@@ -5,6 +5,7 @@ package voiceagent
 import (
 	"context"
 	"crypto/hmac"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
@@ -19,6 +20,10 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/google/uuid"
+	"go.opentelemetry.io/otel/propagation"
+	"go.opentelemetry.io/otel/trace"
 
 	"github.com/kombifyio/SpeechKit/app/internal/server/wssession"
 	"github.com/kombifyio/SpeechKit/pkg/speechkit/netsec"
@@ -188,7 +193,7 @@ func gatewayPolicyWarmer(ctx context.Context, agentEndpoint string, agentClient 
 }
 
 func registeredAgentHeaders(cfg LiveConfigFrame, secret string) a2a.HeaderProvider {
-	return func(_ context.Context, turn a2a.RequestContext) (http.Header, error) {
+	return func(ctx context.Context, turn a2a.RequestContext) (http.Header, error) {
 		now := time.Now().Unix()
 		// Each turn reads the current delegation, so a renewed credential and lease reach the next turn.
 		current := cfg.agentDelegation()
@@ -204,7 +209,18 @@ func registeredAgentHeaders(cfg LiveConfigFrame, secret string) a2a.HeaderProvid
 			return nil, err
 		}
 		binding := sha256.Sum256([]byte("POST\n" + parsed.Path + "\n" + string(turn.RequestBody)))
-		runID := fmt.Sprintf("speechkit-%d", time.Now().UnixNano())
+		runID := uuid.NewString()
+		span := trace.SpanContextFromContext(ctx)
+		if !span.IsValid() {
+			// A local voice turn may have no inbound HTTP trace.
+			var traceID trace.TraceID
+			var spanID trace.SpanID
+			rand.Read(traceID[:])
+			rand.Read(spanID[:])
+			span = trace.NewSpanContext(trace.SpanContextConfig{TraceID: traceID, SpanID: spanID})
+			ctx = trace.ContextWithSpanContext(ctx, span)
+		}
+		traceID := span.TraceID().String()
 		capabilities, err := leaseCapabilities(current.Lease)
 		if err != nil {
 			return nil, err
@@ -212,7 +228,7 @@ func registeredAgentHeaders(cfg LiveConfigFrame, secret string) a2a.HeaderProvid
 		delegation := map[string]any{
 			"version": 1, "contract": "kombify.a2a-delegation.v1", "issued_at": now, "expires_at": min(now+300, expiresAt.Unix()),
 			"source_agent": "speechkit-server", "delegated_agent_id": cfg.AgentTargetID,
-			"trace_id": runID, "session_id": turn.SessionID, "run_id": runID,
+			"trace_id": traceID, "session_id": turn.SessionID, "run_id": runID,
 			"subject": cfg.OwnerUserID, "org_id": cfg.OwnerOrgID, "actor_type": "user",
 			"scopes": []string{"openid"}, "entitlements": capabilities, "tier": cfg.OwnerPlan,
 			"act_sub": nil, "act_claim_available": false,
@@ -234,11 +250,12 @@ func registeredAgentHeaders(cfg LiveConfigFrame, secret string) a2a.HeaderProvid
 			"X-Kombify-A2a-Delegation-Key-Id":    {"primary"},
 			"X-Kombify-A2a-Delegation-Timestamp": {timestamp},
 			"X-Kombify-A2a-Delegation-Signature": {"v1=" + base64.RawURLEncoding.EncodeToString(mac.Sum(nil))},
-			"X-Kombify-Trace-Id":                 {runID},
+			"X-Kombify-Trace-Id":                 {traceID},
 			"X-Kombify-Session-Id":               {turn.SessionID},
 			"X-Kombify-Run-Id":                   {runID},
 			"X-Kombify-Agent-Id":                 {"speechkit-server"},
 		}
+		propagation.TraceContext{}.Inject(ctx, propagation.HeaderCarrier(headers))
 		if current.InstanceAuth != "" {
 			headers.Set("X-Kombify-Instance-Auth", current.InstanceAuth)
 			headers.Set("X-Kombify-Instance-Ai-Token", current.Credential)

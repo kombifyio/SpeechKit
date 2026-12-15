@@ -20,15 +20,17 @@ import (
 
 // ── helpers ─────────────────────────────────────────────────────────────────
 
-func (a *Adapter) sendJSON(ctx context.Context, v any) {
+// sendJSON reports whether the frame was actually written; delivery
+// telemetry may only be recorded after a true return.
+func (a *Adapter) sendJSON(ctx context.Context, v any) bool {
 	a.writeMu.Lock()
 	defer a.writeMu.Unlock()
-	a.writeJSONLocked(ctx, v)
+	return a.writeJSONLocked(ctx, v)
 }
 
-func (a *Adapter) writeJSONLocked(ctx context.Context, v any) {
+func (a *Adapter) writeJSONLocked(ctx context.Context, v any) bool {
 	if a.closed.get() || a.terminal {
-		return
+		return false
 	}
 	if failure, ok := v.(ErrorFrame); ok && failure.Fatal {
 		a.failureEndReason = "error"
@@ -55,18 +57,20 @@ func (a *Adapter) writeJSONLocked(ctx context.Context, v any) {
 		}
 		a.terminal = true
 	} else if ctx.Err() != nil {
-		return
+		return false
 	}
 	data, err := json.Marshal(v)
 	if err != nil {
 		slog.Warn("voiceagent: marshal frame", "err", err)
-		return
+		return false
 	}
 	writeCtx, cancel := context.WithTimeout(ctx, transportWriteTimeout)
 	defer cancel()
 	if err := a.connWrite(writeCtx, websocket.MessageText, data); err != nil {
 		slog.Debug("voiceagent: write text failed", "err", err)
+		return false
 	}
+	return true
 }
 
 func (a *Adapter) sendProviderError(ctx context.Context, fallback string, err error, fatal bool) {

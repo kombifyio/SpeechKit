@@ -11,6 +11,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	edgeauth "github.com/kombifyio/SpeechKit/internal/edgeauthv1"
 )
 
 // app/internal/testutil is not on the public internal surface (check-public-surface.sh),
@@ -155,6 +157,20 @@ func TestRuntimeRoleServerStartsOnlyAsASafeRole(t *testing.T) {
 	defer func() { _ = db.Close() }()
 	if _, err := db.Exec(`SELECT count(*) FROM quick_notes`); err != nil {
 		t.Fatalf("the runtime role cannot read its rows: %v", err)
+	}
+	replica, err := sql.Open("pgx", dsnAs(t, admin, role))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer replica.Close()
+	for index, pool := range []*sql.DB{db, replica} {
+		guard, err := edgeauth.NewSQLReplayGuard(pool, "speechkit_edge_nonces", 10*time.Minute)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if guard.Seen(context.Background(), "primary", "shared-nonce") != (index == 1) {
+			t.Fatalf("unexpected nonce admission on replica %d", index)
+		}
 	}
 	for _, stmt := range []string{
 		`CREATE TABLE escape (id int)`,

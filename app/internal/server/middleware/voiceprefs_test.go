@@ -93,7 +93,7 @@ func serveOK(t *testing.T, handler http.Handler, req *http.Request) {
 
 func TestAuth_EdgeHMACAttachesSignedVoicePrefs(t *testing.T) {
 	t.Setenv("TEST_EDGE_SECRET", "edge-secret-xyz")
-	handler := Auth(AuthOptions{Mode: "edge_hmac", EdgeSecretEnv: "TEST_EDGE_SECRET"})(prefsProbeHandler(t, wantPrefs))
+	handler := Auth(AuthOptions{Mode: "edge_hmac", EdgeReplay: LocalEdgeReplay(), EdgeSecretEnv: "TEST_EDGE_SECRET"})(prefsProbeHandler(t, wantPrefs))
 
 	req := httptest.NewRequest(http.MethodPost, "/v1/voice-agent/sessions", nil)
 	signEdgeHeaders(t, req, "edge-secret-xyz")
@@ -104,7 +104,7 @@ func TestAuth_EdgeHMACAttachesSignedVoicePrefs(t *testing.T) {
 
 func TestAuth_EdgeHMACWithoutPrefHeadersYieldsZeroPrefs(t *testing.T) {
 	t.Setenv("TEST_EDGE_SECRET", "edge-secret-xyz")
-	handler := Auth(AuthOptions{Mode: "edge_hmac", EdgeSecretEnv: "TEST_EDGE_SECRET"})(prefsProbeHandler(t, VoicePrefs{}))
+	handler := Auth(AuthOptions{Mode: "edge_hmac", EdgeReplay: LocalEdgeReplay(), EdgeSecretEnv: "TEST_EDGE_SECRET"})(prefsProbeHandler(t, VoicePrefs{}))
 
 	req := httptest.NewRequest(http.MethodPost, "/v1/dictation/transcribe", nil)
 	signEdgeHeaders(t, req, "edge-secret-xyz")
@@ -115,7 +115,7 @@ func TestAuth_EdgeHMACWithoutPrefHeadersYieldsZeroPrefs(t *testing.T) {
 // verifies and attaches with the remaining fields empty.
 func TestAuth_EdgeHMACAttachesPartialPrefSet(t *testing.T) {
 	t.Setenv("TEST_EDGE_SECRET", "edge-secret-xyz")
-	handler := Auth(AuthOptions{Mode: "edge_hmac", EdgeSecretEnv: "TEST_EDGE_SECRET"})(prefsProbeHandler(t, VoicePrefs{Language: "de-DE"}))
+	handler := Auth(AuthOptions{Mode: "edge_hmac", EdgeReplay: LocalEdgeReplay(), EdgeSecretEnv: "TEST_EDGE_SECRET"})(prefsProbeHandler(t, VoicePrefs{Language: "de-DE"}))
 
 	req := httptest.NewRequest(http.MethodPost, "/v1/voice-agent/sessions", nil)
 	signEdgeHeaders(t, req, "edge-secret-xyz")
@@ -139,7 +139,7 @@ func TestAuth_EdgeHMACIgnoresRetiredV1PrefSet(t *testing.T) {
 	}
 	t.Run("v1 headers and v1 signature only", func(t *testing.T) {
 		t.Setenv("TEST_EDGE_SECRET", secret)
-		handler := Auth(AuthOptions{Mode: "edge_hmac", EdgeSecretEnv: "TEST_EDGE_SECRET"})(prefsProbeHandler(t, VoicePrefs{}))
+		handler := Auth(AuthOptions{Mode: "edge_hmac", EdgeReplay: LocalEdgeReplay(), EdgeSecretEnv: "TEST_EDGE_SECRET"})(prefsProbeHandler(t, VoicePrefs{}))
 		req := httptest.NewRequest(http.MethodPost, "/v1/dictation/transcribe", nil)
 		signEdgeHeaders(t, req, secret)
 		for name, value := range retired {
@@ -155,7 +155,7 @@ func TestAuth_EdgeHMACIgnoresRetiredV1PrefSet(t *testing.T) {
 	})
 	t.Run("v2 signature over non-empty retired lines", func(t *testing.T) {
 		t.Setenv("TEST_EDGE_SECRET", secret)
-		handler := Auth(AuthOptions{Mode: "edge_hmac", EdgeSecretEnv: "TEST_EDGE_SECRET"})(prefsProbeHandler(t, VoicePrefs{}))
+		handler := Auth(AuthOptions{Mode: "edge_hmac", EdgeReplay: LocalEdgeReplay(), EdgeSecretEnv: "TEST_EDGE_SECRET"})(prefsProbeHandler(t, VoicePrefs{}))
 		req := httptest.NewRequest(http.MethodPost, "/v1/dictation/transcribe", nil)
 		signEdgeHeaders(t, req, secret)
 		req.Header.Set(VoicePrefHeaderSTTModel, "stt.deepgram.nova-3")
@@ -219,7 +219,7 @@ func TestAuth_EdgeHMACIgnoresUnsignedOrInvalidPrefOverlay(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Setenv("TEST_EDGE_SECRET", "edge-secret-xyz")
-			handler := Auth(AuthOptions{Mode: "edge_hmac", EdgeSecretEnv: "TEST_EDGE_SECRET"})(prefsProbeHandler(t, VoicePrefs{}))
+			handler := Auth(AuthOptions{Mode: "edge_hmac", EdgeReplay: LocalEdgeReplay(), EdgeSecretEnv: "TEST_EDGE_SECRET"})(prefsProbeHandler(t, VoicePrefs{}))
 
 			req := httptest.NewRequest(http.MethodPost, "/v1/voice-agent/sessions", nil)
 			signEdgeHeaders(t, req, "edge-secret-xyz")
@@ -238,7 +238,7 @@ func TestAuth_NonEdgeSourcesIgnoreVoicePrefHeaders(t *testing.T) {
 	t.Setenv("TEST_EDGE_SECRET_2", "edge-secret-abc")
 
 	handler := Auth(AuthOptions{
-		Mode:           "bearer_or_edge",
+		Mode: "bearer_or_edge", EdgeReplay: LocalEdgeReplay(),
 		BearerTokenEnv: "TEST_BEARER_TOKEN",
 		EdgeSecretEnv:  "TEST_EDGE_SECRET_2",
 	})(
@@ -269,7 +269,7 @@ func TestAuth_BearerOrEdgeHonoursSignedPrefsOnEdgePath(t *testing.T) {
 	t.Setenv("TEST_EDGE_SECRET_2", "edge-secret-abc")
 
 	handler := Auth(AuthOptions{
-		Mode:           "bearer_or_edge",
+		Mode: "bearer_or_edge", EdgeReplay: LocalEdgeReplay(),
 		BearerTokenEnv: "TEST_BEARER_TOKEN",
 		EdgeSecretEnv:  "TEST_EDGE_SECRET_2",
 	})(

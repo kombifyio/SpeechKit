@@ -116,6 +116,9 @@ var postgresMigration040 string
 //go:embed migrations/postgres/041_voice_journal_subject_erasure.sql
 var postgresMigration041 string
 
+//go:embed migrations/postgres/042_edge_nonces.sql
+var postgresMigration042 string
+
 // PostgresStore implements Store using PostgreSQL for metadata and the local
 // filesystem for optional raw WAV persistence. All query logic lives in the
 // embedded *sqlStore; this type only owns connection setup and migrations.

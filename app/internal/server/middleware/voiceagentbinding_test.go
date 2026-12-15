@@ -157,7 +157,7 @@ func TestAuthOwnedInstanceVoiceBindingPreservesExactSignedHandle(t *testing.T) {
 				request.Header.Del(VoiceAgentInstanceAuthHeader)
 			}
 			served := false
-			handler := Auth(AuthOptions{Mode: "edge_hmac", EdgeSecretEnv: "TEST_EDGE_SECRET"})(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			handler := Auth(AuthOptions{Mode: "edge_hmac", EdgeReplay: LocalEdgeReplay(), EdgeSecretEnv: "TEST_EDGE_SECRET"})(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				served = true
 				binding := VoiceAgentBindingFromContext(r.Context())
 				if binding.InstanceAuth != handle || binding.Endpoint != endpoint || binding.TargetAgentID != target {
@@ -208,7 +208,7 @@ func TestAuthVoiceAgentCredentialExpiryIsAuthenticated(t *testing.T) {
 				request.Header.Set(VoiceAgentCredentialExpiresAtHeader, tc.presented)
 			}
 			served := false
-			handler := Auth(AuthOptions{Mode: "edge_hmac", EdgeSecretEnv: "TEST_EDGE_SECRET"})(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			handler := Auth(AuthOptions{Mode: "edge_hmac", EdgeReplay: LocalEdgeReplay(), EdgeSecretEnv: "TEST_EDGE_SECRET"})(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				served = true
 				binding := VoiceAgentBindingFromContext(r.Context())
 				if tc.presented != "" && strconv.FormatInt(binding.CredentialExpiresAt, 10) != tc.presented {
@@ -290,7 +290,7 @@ func TestAuthVoiceConsentSnapshotRequiresBoundSignature(t *testing.T) {
 				request.Header.Set("X-Edge-Voice-Consent-Voice-Agent-Recording-Updated-At", time.Now().Add(-time.Hour).UTC().Format(time.RFC3339Nano))
 			}
 			served := false
-			handler := Auth(AuthOptions{Mode: "edge_hmac", EdgeSecretEnv: "TEST_EDGE_SECRET"})(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			handler := Auth(AuthOptions{Mode: "edge_hmac", EdgeReplay: LocalEdgeReplay(), EdgeSecretEnv: "TEST_EDGE_SECRET"})(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				served = true
 				binding := VoiceAgentBindingFromContext(r.Context())
 				if !binding.ConsentVerified || !binding.CloudProcessing || !binding.VoiceAgentRecording || binding.VoiceAgentRecordingUpdatedAt != stamp {

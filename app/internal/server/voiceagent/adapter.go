@@ -172,11 +172,19 @@ type Adapter struct {
 
 // voiceSegmentUsage may run on a renewal goroutine, so it reads only the
 // immutable session record and the segment, never the adapter's provider.
+// The turn/task ID snapshot comes from the mutex-guarded turn tracker and is
+// a copy, so it is safe from any goroutine; the IDs join this ledger row to
+// the per-turn delivery records without changing the reported minutes.
 func (a *Adapter) voiceSegmentUsage(segment voiceBudgetSegment) VoiceUsage {
+	a.dialog.turnRecords.bind(a.Session.ID)
+	// Each settlement carries only its own segment's delta turn/task IDs:
+	// a renewal reports the turns since the last settled segment, and the
+	// final settlement only the turns after it — never cumulative totals.
+	turnIDs, taskIDs, pairings, late := a.dialog.turnRecords.deltaReport()
 	return VoiceUsage{SessionID: a.Session.ID, AISessionID: a.Session.AISessionID, Provider: segment.provider,
 		Duration: segment.duration, OwnerUserID: a.Session.Owner.UserID, OwnerOrgID: a.Session.Owner.OrgID,
 		ReservationID: segment.budget.ReservationID, ReceiptToken: segment.budget.ReceiptToken, Segment: segment.segment,
-		Overage: segment.budget.Grace}
+		Overage: segment.budget.Grace, TurnIDs: turnIDs, TaskIDs: taskIDs, TurnTasks: pairings, LateTurnTasks: late}
 }
 
 // activateVoiceBudget holds the minutes of a prepared reservation from now and
@@ -462,7 +470,14 @@ func (a *Adapter) Run(parent context.Context) {
 			}
 		}
 		if mediaProvider != "" {
-			a.Provider = &registeredNativeProvider{LiveProviderAdapter: provider, sessions: a.native, provider: mediaProvider}
+			a.Provider = &registeredNativeProvider{LiveProviderAdapter: provider, sessions: a.native, provider: mediaProvider,
+				onDelegatedTask: func(taskID, turnID string) {
+					if taskID != "" {
+						a.dialog.turnRecords.bind(a.logSessionID())
+						a.stampTurnContext()
+						a.dialog.turnRecords.bindTask(taskID, turnID)
+					}
+				}}
 		}
 		// Normalise so the persona resolver (which picks the API key + model
 		// per provider) and the sequence runner see the resolved backend.
@@ -594,6 +609,12 @@ func (a *Adapter) Run(parent context.Context) {
 			defer cancel()
 			receipt := store.VoiceTurnReceipt{SessionID: session, TurnID: turnID, Status: "completed"}
 			if err := a.native.turnReceipts.CompleteVoiceTurn(finishCtx, user, org, receipt); err == nil {
+				// Only a successfully completed receipt is verification
+				// evidence — and only after CompleteVoiceTurn succeeded,
+				// never before. Late evidence reconciles the matching
+				// completed telemetry record by authoritative turn ID.
+				a.dialog.turnRecords.bind(session)
+				a.dialog.turnRecords.noteVerified(turnID, "turn_receipt_completed")
 				a.sendJSON(finishCtx, EventFrame{Type: MsgEvent, EventFrameFields: EventFrameFields{EventType: "turn_receipt"}, Turn: &receipt})
 			}
 		}

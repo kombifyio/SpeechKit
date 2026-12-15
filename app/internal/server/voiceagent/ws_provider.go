@@ -261,6 +261,10 @@ type LiveMessage struct {
 	// it as an error frame with ErrorMessage, never as transcript text.
 	ErrorCode    string
 	ErrorMessage string
+	// TurnID is the authoritative native turn ID bound to this exact event
+	// at receive time (a2a.FinalTurnBinding), carried through the output
+	// queue so the pump never re-reads a mutable provider sequence.
+	TurnID string
 }
 
 type ToolCall struct {

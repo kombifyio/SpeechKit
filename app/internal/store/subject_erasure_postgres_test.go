@@ -224,8 +224,8 @@ func TestPostgresUpgradeFromOriginal032(t *testing.T) {
 	}
 }
 
-// Every table that names an account is fenced, every SpeechKit table takes the
-// write lock first, and subjectRootTables lists exactly the account tables.
+// Account tables are fenced. Subject data takes the write lock first, while
+// service-wide replay protection must stay available during erasure.
 func TestPostgresEveryAccountTableIsFencedAndLocked(t *testing.T) {
 	s, _, _ := postgresRuntimeStore(t)
 	rows, err := s.db.Query(`SELECT c.table_name, c.column_name FROM information_schema.columns c
@@ -287,6 +287,12 @@ func TestPostgresEveryAccountTableIsFencedAndLocked(t *testing.T) {
 	}
 	_ = tables.Close()
 	for _, table := range all {
+		if table == "speechkit_edge_nonces" {
+			if has(table, table+"_subject_write_lock") {
+				t.Error("subject erasure must not block service-wide edge nonce claims")
+			}
+			continue
+		}
 		if !has(table, table+"_subject_write_lock") {
 			t.Errorf("%s does not take the write lock", table)
 		}

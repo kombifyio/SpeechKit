@@ -548,6 +548,10 @@ func (a *Adapter) providerSwitched(ctx context.Context, from, to string) {
 	}
 	slog.Warn("voiceagent: provider failed; the session continues on its failover provider",
 		"session_id", sessionID, "from", normalizeProviderName(from), "to", normalizeProviderName(to))
+	// The handover is a real retry/fallback of the turn in flight: advance
+	// the telemetry attempt and stamp the successor onward, never backwards.
+	a.stampTurnContext()
+	a.dialog.turnRecords.noteFailover(normalizeProviderName(to))
 	transport := a.audioTransport()
 	if a.activeMediaBridge() != nil && !providerSupportsLiveKitTransport(a.Provider) {
 		a.closeMediaBridge()

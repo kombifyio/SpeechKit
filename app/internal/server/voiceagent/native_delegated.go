@@ -126,12 +126,81 @@ func (cfg LiveConfigFrame) wikiToolsAvailable() bool {
 	return cfg.WikiEndpoint != "" && cfg.DirectEndpoint == nil && cfg.AgentTargetID != "" && cfg.AgentEndpoint != ""
 }
 
+// noteBoundHeardTurn records a final's authoritative turn binding for the
+// heard-clearing decisions in delegateTurns. When the newly bound turn
+// supersedes a turn whose vendor reply had already started (and whose Done
+// has not arrived), that turn's Done is still in flight: it joins
+// heardStaleDones so the delayed Done is later recognised as stale and
+// never clears the successor's captured transcript. The captured heard
+// transcript at bind time belongs to the newly bound final (delegateTurns
+// captured it from this same message before bindFinalTurn ran), so
+// heardTurnID follows it — unless a delegation already took the transcript,
+// in which case there is nothing captured to associate. Lock order: this
+// takes heardMu while bindFinalTurn holds delegMu; no path takes delegMu
+// while holding heardMu, so the order cannot deadlock.
+func (p *registeredNativeProvider) noteBoundHeardTurn(turnID string) {
+	if turnID == "" {
+		return
+	}
+	p.heardMu.Lock()
+	defer p.heardMu.Unlock()
+	if p.boundTurnID != "" && p.boundTurnID != turnID && p.heardReplySeen {
+		p.heardStaleDones = append(p.heardStaleDones, p.boundTurnID)
+		p.heardReplySeen = false
+	}
+	p.boundTurnID = turnID
+	if strings.TrimSpace(p.heard) != "" {
+		p.heardTurnID = turnID
+	}
+}
+
+// consumeHeardStaleDoneLocked decides — once, provider-locally — whether a
+// Done belongs to a superseded turn rather than to the turn the captured
+// heard transcript belongs to, consuming the provider-local stale record
+// when it does. An explicit TurnID matches its queue entry exactly, or is
+// stale when it differs from heardTurnID (a delayed Done for an older turn
+// whose transcript the successor's capture already replaced). A bare Done
+// consumes the oldest queued stale Done: provider Dones arrive in turn
+// order, so that is still the first Done in flight even when the successor
+// has already started its own reply. Caller holds heardMu.
+func (p *registeredNativeProvider) consumeHeardStaleDoneLocked(message *LiveMessage) bool {
+	if message.TurnID != "" {
+		for i, pending := range p.heardStaleDones {
+			if pending == message.TurnID {
+				p.heardStaleDones = append(p.heardStaleDones[:i], p.heardStaleDones[i+1:]...)
+				return true
+			}
+		}
+		return p.heardTurnID != "" && message.TurnID != p.heardTurnID
+	}
+	if len(p.heardStaleDones) == 0 {
+		return false
+	}
+	p.heardStaleDones = p.heardStaleDones[1:]
+	return true
+}
+
 func (p *registeredNativeProvider) delegateTurns(message *LiveMessage) bool {
 	consumed := len(message.ToolCalls) > 0 || len(message.ToolCallCancellationIDs) > 0
 	p.heardMu.Lock()
 	if message.Interrupted {
 		// Barge-in starts a new caller turn: leftovers must not prefix it.
-		p.heard, p.heardDone, p.heardTaken = "", false, false
+		// A reply that had started for the interrupted turn still owes its
+		// provider Done: record that turn as stale-pending now, so the
+		// delayed Done cannot later clear the successor's transcript.
+		if p.heardReplySeen && p.boundTurnID != "" {
+			queued := false
+			for _, pending := range p.heardStaleDones {
+				if pending == p.boundTurnID {
+					queued = true
+				}
+			}
+			if !queued {
+				p.heardStaleDones = append(p.heardStaleDones, p.boundTurnID)
+			}
+		}
+		p.heard, p.heardDone, p.heardTaken, p.heardTurnID = "", false, false, ""
+		p.heardReplySeen = false
 	}
 	if message.InputTranscript != "" {
 		if full, ok := message.ProviderMetadata["transcript"].(string); ok {
@@ -147,11 +216,26 @@ func (p *registeredNativeProvider) delegateTurns(message *LiveMessage) bool {
 	if message.InputTranscriptDone {
 		p.heardDone = true
 	}
-	if (len(message.Audio) > 0 || message.OutputTranscript != "" || message.Done) && len(message.ToolCalls) == 0 {
-		// The vendor answered directly (or finished the turn) without delegating:
-		// clear heard fragments so p.heard never accumulates across turns or feeds
-		// a later synthetic tool call with stale caller speech.
-		p.heard, p.heardDone, p.heardTaken = "", false, false
+	if !message.Interrupted && len(message.ToolCalls) == 0 {
+		if len(message.Audio) > 0 || message.OutputTranscript != "" {
+			// The vendor answered directly without delegating: clear heard
+			// fragments so p.heard never accumulates across turns or feeds
+			// a later synthetic tool call with stale caller speech. The
+			// reply counts as started for this turn either way.
+			p.heardReplySeen = true
+			p.heard, p.heardDone, p.heardTaken, p.heardTurnID = "", false, false, ""
+		}
+		if message.Done {
+			// A Done that closes a superseded turn must not clear the
+			// successor's captured transcript: only a Done closing the
+			// very turn that produced the capture clears it. The Adapter
+			// tracker makes the same decision for delivery from its own
+			// queue; this provider-local record is consumed here only.
+			if !p.consumeHeardStaleDoneLocked(message) {
+				p.heard, p.heardDone, p.heardTaken, p.heardTurnID = "", false, false, ""
+				p.heardReplySeen = false
+			}
+		}
 	}
 	p.heardMu.Unlock()
 	if flush := p.noteSpeaking(message); flush != "" {
@@ -166,6 +250,10 @@ func (p *registeredNativeProvider) delegateTurns(message *LiveMessage) bool {
 	for _, call := range message.ToolCalls {
 		switch {
 		case call.Name == nativeCompanionTool || call.Name == nativeDelegateTool || call.Name == openailive.ClientDelegationTool:
+			// The task/turn binding happens in the delegation goroutine
+			// before it answers (see answerDelegation): it pairs the call
+			// ID with the authoritative turn ID observed for this exact
+			// delegation, never a sequence re-read later by the pump.
 			// The turn runs on the provider's signed session lifetime (p.ctx),
 			// not on the context of the read that observed the vendor's tool
 			// call: the call outlives that read. p.ctx is written once, when
@@ -236,6 +324,62 @@ func (p *registeredNativeProvider) cancelAllDelegations() {
 	}
 }
 
+// bindDelegatedTurn pairs a delegation with its authoritative turn ID at
+// observe time. Lookup, observation and insertion run in ONE critical
+// section under delegMu — the same lock bindFinalTurn holds — so concurrent
+// observers serialize and can never allocate two identities for one
+// utterance. Pairing rules, in order: an exact call-ID match reuses its ID
+// (a retransmitted delegation); otherwise the oldest still-unpaired final
+// observed by the receive loop with the same normalized text pairs with
+// this delegation (consumed exactly once, by observation order, so a
+// second distinct "yes" delegation pairs with the second final, never the
+// first); otherwise this delegation observes the utterance itself (the
+// callback's Resolve needs the final recorded) and remembers the ID so a
+// late transcript-done reuses it instead of minting a second sequence.
+func (p *registeredNativeProvider) bindDelegatedTurn(turns interface {
+	ObserveAndCurrent(string, string) string
+}, observed string, callID string) string {
+	if turns == nil || observed == "" {
+		return ""
+	}
+	normalized := normalizeDelegatedFinal(observed)
+	p.delegMu.Lock()
+	turnID, ok := "", false
+	if callID != "" {
+		turnID, ok = p.delegByCall[callID]
+	}
+	if !ok && callID != "" {
+		if peekedID, peeked := p.peekDelegPendingLocked(func(e delegPendingFinal) bool {
+			return !e.final && e.eventID == callID
+		}); peeked {
+			turnID, ok = peekedID, true
+			p.recordDelegReplayLocked("", callID, turnID)
+		}
+	}
+	if !ok {
+		if entry, taken := p.takeDelegPendingLocked(func(e delegPendingFinal) bool {
+			return e.final && e.text == normalized
+		}); taken {
+			turnID, ok = entry.turnID, true
+			// Pairing retains BOTH identities: this call ID and the
+			// paired final's item ID (from the consumed entry).
+			p.recordDelegReplayLocked(entry.eventID, callID, turnID)
+		}
+	}
+	if !ok {
+		turnID = turns.ObserveAndCurrent(observed, callID)
+		if turnID != "" {
+			p.recordDelegReplayLocked("", callID, turnID)
+			p.addDelegPendingLocked(delegPendingFinal{turnID: turnID, eventID: callID, text: normalized})
+		}
+	}
+	p.delegMu.Unlock()
+	if p.onDelegatedTask != nil && callID != "" {
+		p.onDelegatedTask(callID, turnID)
+	}
+	return turnID
+}
+
 // answerDelegation runs the registered agent strictly on the host-observed
 // caller utterance (never on model-invented arguments without caller speech)
 // and returns its answer, or a safe failure code, to the vendor.
@@ -254,8 +398,8 @@ func (p *registeredNativeProvider) answerDelegation(ctx context.Context, call To
 		cancelCall()
 	}()
 	code := "caller_speech_not_captured"
-	if observed := p.takeHeard(callCtx); observed != "" {
-		turns.Observe(observed, call.ID)
+	if observed, _ := p.takeHeard(callCtx); observed != "" {
+		p.bindDelegatedTurn(turns, observed, call.ID)
 		answer, err := callback.Answer(callCtx, observed)
 		switch {
 		case ctx.Err() != nil:
@@ -316,7 +460,7 @@ func nativeFailureLine(locale, code string) string {
 // delegated turn. When the vendor's delegation arrives before or during
 // transcription it waits for a transcript-done event or a quiet pause after
 // the last fragment, bounded by nativeHeardWait.
-func (p *registeredNativeProvider) takeHeard(ctx context.Context) string {
+func (p *registeredNativeProvider) takeHeard(ctx context.Context) (string, bool) {
 	deadline := time.Now().Add(nativeHeardWait)
 	for {
 		p.heardMu.Lock()
@@ -324,10 +468,11 @@ func (p *registeredNativeProvider) takeHeard(ctx context.Context) string {
 		now := time.Now()
 		settled := heard != "" && (p.heardDone || now.Sub(p.heardAt) >= nativeHeardQuiet)
 		if settled || !now.Before(deadline) || ctx.Err() != nil {
-			p.heard, p.heardDone = "", false
+			done := p.heardDone
+			p.heard, p.heardDone, p.heardTurnID = "", false, ""
 			p.heardTaken = heard != ""
 			p.heardMu.Unlock()
-			return heard
+			return heard, done
 		}
 		p.heardMu.Unlock()
 		select {
@@ -471,7 +616,7 @@ func (p *registeredNativeProvider) startBackgroundTask(ctx context.Context, call
 	}
 	taskCtx, cancelTask := context.WithCancel(ctx)
 	defer cancelTask()
-	observed := p.takeHeard(taskCtx)
+	observed, _ := p.takeHeard(taskCtx)
 	if observed == "" {
 		refuse("caller_speech_not_captured")
 		return
@@ -485,7 +630,7 @@ func (p *registeredNativeProvider) startBackgroundTask(ctx context.Context, call
 		return
 	}
 	defer p.unregisterBackgroundTask(taskID)
-	turns.Observe(observed, taskID)
+	p.bindDelegatedTurn(turns, observed, taskID)
 	if err := responder.SendToolResponse(ToolResponseFrame{ID: call.ID, Name: call.Name,
 		Response: map[string]any{"status": "running", "task_id": taskID}}); err != nil {
 		return

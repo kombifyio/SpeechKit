@@ -171,7 +171,7 @@ func grantPostgresRuntimeRole(ctx context.Context, db *sql.DB, role string) erro
 // readiness check of older images expects) makes older images refuse that
 // feature until the new image is live, so release the image right after the
 // migration.
-const PostgresSchemaFloor = "postgres:041_voice_journal_subject_erasure"
+const PostgresSchemaFloor = "postgres:042_edge_nonces"
 
 // SchemaStatus is the schema block of /healthz: the floor, the newest
 // migration this binary carries and the newest recorded one, as numbers.

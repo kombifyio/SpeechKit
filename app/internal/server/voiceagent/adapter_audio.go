@@ -222,6 +222,9 @@ func (a *Adapter) relayQueuedOutput(ctx context.Context, q *providerOutputQueue)
 				a.sendProviderError(ctx, "audio_downstream_failed", err, true)
 				return false
 			}
+			// A successful LiveKit send is observed reply audio exactly like
+			// a WebSocket send (audio-only turns must not look text-failed).
+			a.noteReplyAudio()
 			item.offset = len(item.msg.Audio)
 			return true
 		}

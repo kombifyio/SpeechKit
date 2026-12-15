@@ -175,6 +175,17 @@ Experimental integrations use a separate module. Voice agents now recognize
 their adapter names when resolving supported options. Command-line and MCP
 behavior is unchanged.
 
+## 0.83.4 (2026-12-15)
+
+### Features
+
+* **voice:** link SpeechKit turn delivery, interruptions, and verified outcomes to usage ledger
+
+### Bug Fixes
+
+* **api,agents,speechkit:** add PG replay guards, pinned pagination, unified SSE, remove OpenWiki
+* **delivery:** restore 100755 executable mode on sub-product mise delivery tasks
+
 ## 0.83.3 (2026-12-14)
 
 ### Features

@@ -263,6 +263,7 @@ func serverMiddlewareChain(ctx context.Context, cfg *config.Config, app *App) (f
 		middleware.CORS(cfg.Server.CORSAllowedOrigins),
 		serverSecurityHeaders(cfg),
 		middleware.Auth(middleware.AuthOptions{
+			EdgeReplay:          app.edgeReplay,
 			ModeProvider:        app.AuthState.Mode,
 			BearerTokenProvider: app.AuthState.BearerToken,
 			EdgeSecretProvider:  app.AuthState.EdgeSecret,

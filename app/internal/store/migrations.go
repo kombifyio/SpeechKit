@@ -190,6 +190,7 @@ func postgresMigrations() []storeMigration {
 		postgresTransactionalMigration("postgres:036_subject_erasure_owner_indexes", postgresMigration036),
 		postgresLedgerTxMigration("postgres:040_subject_erasure_clean_handles", subjectErasureProtocolStep(postgresMigration040)),
 		postgresLedgerTxMigration("postgres:041_voice_journal_subject_erasure", schemaQualifiedStep(postgresMigration041)),
+		postgresLedgerTxMigration("postgres:042_edge_nonces", schemaQualifiedStep(postgresMigration042)),
 	}
 }
 

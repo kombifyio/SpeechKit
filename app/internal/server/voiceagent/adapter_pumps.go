@@ -157,9 +157,18 @@ func (a *Adapter) logClientControl(frame string) {
 // A cancel while nothing is streaming is a pure ack — suppression stays
 // unarmed so the next reply is unaffected.
 func (a *Adapter) handleCancel(ctx context.Context) {
+	// One atomic fence: settle, read replyActive, arm suppression and
+	// advance the mute epoch all under writeMu — never unlock/relock between
+	// them, or a reply starting in the gap could be muted (or an interrupted
+	// one escape) by the epoch split.
 	a.writeMu.Lock()
 	a.settleDuplexReplyLocked(time.Now())
 	active := a.replyActive.get()
+	// Record the deliberate interruption on the tracker BEFORE releasing
+	// writeMu: a concurrent Done on the output pump must never finish the
+	// turn as completed ahead of this cancellation. A tap-to-interrupt
+	// while a reply is playing is deliberate; an idle cancel is only an ack.
+	a.dialog.turnRecords.noteInterruption(active)
 	if active {
 		a.suppressDownlink.set(true)
 		a.mutedThrough = max(a.mutedThrough, a.outputEpoch)
@@ -405,14 +414,19 @@ func (a *Adapter) admitProviderOutput(ctx context.Context, result providerReceiv
 
 // Nonterminal fields follow their audio, including the real ordered Done.
 // Interrupted/error/GoAway are interpreted immediately at receipt instead.
+// Delivery ordering: reply text is prepared (buffered) before the frames go
+// out, but noteText/logDialogTurn/finish are recorded ONLY AFTER the
+// transcript (and any standalone) write actually succeeds — a failed write
+// never produces a completed text reply.
 func (a *Adapter) forwardProviderOutput(ctx context.Context, msg *LiveMessage, standalone string) {
-	expectsReply := a.trackReplyFollowUp(msg)
+	prepared := a.prepareReply(msg)
+	writesOK := true
 	if msg.InputTranscript != "" || msg.InputTranscriptDone {
 		eventType := EventInputPartial
 		if msg.InputTranscriptDone {
 			eventType = EventInputFinal
 		}
-		a.sendJSON(ctx, TranscriptFrame{
+		if a.sendJSON(ctx, TranscriptFrame{
 			Type:              MsgInputTranscript,
 			EventFrameFields:  a.eventFrameFields(msg, eventType),
 			Text:              msg.InputTranscript,
@@ -421,9 +435,8 @@ func (a *Adapter) forwardProviderOutput(ctx context.Context, msg *LiveMessage, s
 			PersonID:          msg.InputPersonID,
 			DisplayName:       msg.InputDisplayName,
 			SpeakerConfidence: msg.InputSpeakerConfidence,
-		})
-		if msg.InputTranscriptDone {
-			a.noteUserFinal()
+		}) && msg.InputTranscriptDone {
+			a.noteUserFinal(msg.TurnID)
 			a.recordUserTurn(ctx)
 			if msg.InputTranscript != "" {
 				a.routeByTranscript(ctx, msg.InputTranscript)
@@ -432,15 +445,18 @@ func (a *Adapter) forwardProviderOutput(ctx context.Context, msg *LiveMessage, s
 	}
 	if msg.OutputTranscript != "" || msg.OutputTranscriptDone {
 		fields := a.eventFrameFields(msg, EventOutputText)
-		fields.ExpectsReply = expectsReply
-		a.sendJSON(ctx, TranscriptFrame{
+		fields.ExpectsReply = prepared.expects
+		if !a.sendJSON(ctx, TranscriptFrame{
 			Type:             MsgOutputTranscript,
 			EventFrameFields: fields,
 			Text:             msg.OutputTranscript,
 			Done:             msg.OutputTranscriptDone,
-		})
+		}) {
+			writesOK = false
+		}
 	}
 	for _, call := range msg.ToolCalls {
+		a.dialog.turnRecords.noteTaskID(call.ID)
 		if _, claimed := a.serverTools[call.Name]; claimed {
 			// Server-executed tool: the client still receives the
 			// tool_call frame for UI transparency (tagged
@@ -465,36 +481,111 @@ func (a *Adapter) forwardProviderOutput(ctx context.Context, msg *LiveMessage, s
 	}
 	if standalone != "" {
 		fields := a.eventFrameFields(msg, standalone)
-		fields.ExpectsReply = expectsReply
-		a.sendJSON(ctx, EventFrame{Type: MsgEvent, EventFrameFields: fields})
+		fields.ExpectsReply = prepared.expects
+		if !a.sendJSON(ctx, EventFrame{Type: MsgEvent, EventFrameFields: fields}) {
+			writesOK = false
+		}
+	}
+	if writesOK {
+		a.commitReply(msg, prepared)
+	} else if msg.Done {
+		// Failed write: no text delivery and no finish are recorded; drop
+		// the buffered reply so it cannot leak into the next turn.
+		a.replyText.Reset()
 	}
 }
 
-// trackReplyFollowUp accumulates the current reply's text and, on the
-// message that ends the turn, returns whether the reply expects an answer.
-// It returns nil for every other message and for turns without reply text;
-// a barge-in clears the cut reply (its muted tail never reaches this path).
-// Only the ordered output path calls it.
-func (a *Adapter) trackReplyFollowUp(msg *LiveMessage) *bool {
+type preparedReply struct {
+	expects      *bool
+	rule         string
+	fragmentText int
+	// fragment is this message's trimmed reply text. It is appended to the
+	// reply buffer ONLY in commitReply, after the transcript write
+	// succeeds: a failed non-terminal write must not leak its fragment
+	// into the buffer (and thus into the next turn's text or decision).
+	fragment string
+	done     bool
+}
+
+// prepareReply snapshots this message's reply fragment WITHOUT buffering it
+// and, on the ending message, computes the follow-up decision over the
+// buffered-plus-current text — recording NO delivery telemetry yet (that
+// is commitReply, after the write). The buffer itself is appended to only
+// once the write succeeds, so a failed write drops the fragment cleanly.
+func (a *Adapter) prepareReply(msg *LiveMessage) preparedReply {
+	a.dialog.turnRecords.bind(a.logSessionID())
 	if msg.Interrupted {
 		a.replyText.Reset()
 		a.dialog.interrupted.Add(1)
+		a.dialog.turnRecords.noteInterruption(a.replyActive.get() || a.dialog.turnRecords.replyStarted())
 	}
+	out := preparedReply{done: msg.Done}
 	if text := strings.TrimSpace(msg.OutputTranscript); text != "" {
+		out.fragment = text
+		out.fragmentText = len(text)
+	}
+	if !msg.Done {
+		return out
+	}
+	buffered := a.replyText.String()
+	composed := buffered
+	if out.fragment != "" {
+		if composed != "" {
+			composed += " "
+		}
+		composed += out.fragment
+	}
+	if composed == "" {
+		return out
+	}
+	expects, rule := replyFollowUpDecision(composed)
+	out.expects = &expects
+	out.rule = rule
+	return out
+}
+
+// commitReply records text delivery and, on Done, finishes the turn. It runs
+// only after the transcript write succeeded; the fragment joins the reply
+// buffer here, never earlier.
+func (a *Adapter) commitReply(msg *LiveMessage, prepared preparedReply) {
+	// A delayed Done for a reply that an interruption (or a newer final)
+	// already superseded must not finish the successor turn that is
+	// current now, nor retire its pending final: consume it as stale
+	// before its fragment or finish can touch the successor.
+	if msg.Done && a.dialog.turnRecords.consumeStaleDone(msg.TurnID) {
+		return
+	}
+	if prepared.fragmentText > 0 {
 		if a.replyText.Len() > 0 {
 			a.replyText.WriteByte(' ')
 		}
-		a.replyText.WriteString(text)
+		a.replyText.WriteString(prepared.fragment)
+		a.dialog.turnRecords.noteText(prepared.fragmentText)
 	}
 	if !msg.Done {
-		return nil
+		return
 	}
 	defer a.replyText.Reset()
+	audio := a.dialog.turnRecords.replyStartedAudio()
+	completion := a.dialog.turnRecords.completionEligible()
 	if a.replyText.Len() == 0 {
-		a.logDialogTurn(nil, followUpRuleNoText, 0)
-		return nil
+		a.logDialogTurn(nil, followUpRuleNoText, 0, audio)
+		completed := a.dialog.turnRecords.finish(completion)
+		a.retireAnsweredNativeFinal(completed)
+		return
 	}
-	expects, rule := replyFollowUpDecision(a.replyText.String())
-	a.logDialogTurn(&expects, rule, a.replyText.Len())
-	return &expects
+	a.logDialogTurn(prepared.expects, prepared.rule, a.replyText.Len(), audio)
+	completed := a.dialog.turnRecords.finish(completion)
+	a.retireAnsweredNativeFinal(completed)
+}
+
+// retireAnsweredNativeFinal drops the completed turn's unmatched pending
+// final on the native provider once a direct response has concluded it, so a
+// later delegation can never bind to the completed turn. Only that turn's
+// entry is removed: a newer turn's pending final (bound on the read pump
+// while this reply awaited delivery) stays intact.
+func (a *Adapter) retireAnsweredNativeFinal(completedTurnID string) {
+	if native, ok := a.Provider.(*registeredNativeProvider); ok {
+		native.retireAnsweredPendingFinal(completedTurnID)
+	}
 }

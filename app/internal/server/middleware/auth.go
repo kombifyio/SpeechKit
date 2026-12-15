@@ -32,7 +32,6 @@ type authRuntime struct {
 	bearerTokenProvider       func() string
 	edgeSecretProvider        func() string
 	edgeKeysProvider          func() []EdgeKey
-	edgeReplay                *edgeReplayGuard
 	profileMode               string
 	profileKeysProvider       func() []EdgeKey
 	bearerRoleProvider        func() string
@@ -128,7 +127,6 @@ func newAuthRuntime(opts AuthOptions) authRuntime {
 		edgeKeysProvider:          edgeKeysProvider,
 		profileMode:               profileMode,
 		profileKeysProvider:       profileKeysProvider,
-		edgeReplay:                newEdgeReplayGuard(edgeReplayGuardCapacity),
 		bearerRoleProvider:        bearerRoleProvider,
 		adminUsernameProvider:     adminUsernameProvider,
 		adminPasswordHashProvider: adminPasswordHashProvider,
@@ -277,7 +275,7 @@ func (a authRuntime) verifyEdge(r *http.Request) (Identity, bool) {
 	if !hasEdgeEnvelope(r) {
 		return Identity{}, false
 	}
-	return verifyEdgeEnvelope(r, a.edgeKeysProvider(), a.edgeReplay, time.Now())
+	return verifyEdgeEnvelope(r, a.edgeKeysProvider(), a.opts.EdgeReplay, time.Now())
 }
 
 func (a authRuntime) serveAuthenticated(ctx context.Context, next http.Handler, w http.ResponseWriter, r *http.Request, id Identity) {

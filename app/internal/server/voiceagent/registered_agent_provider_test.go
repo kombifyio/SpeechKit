@@ -16,6 +16,9 @@ import (
 	"testing"
 	"time"
 
+	"go.opentelemetry.io/otel/propagation"
+	"go.opentelemetry.io/otel/trace"
+
 	"github.com/kombifyio/SpeechKit/app/internal/server/wssession"
 	publiccascaded "github.com/kombifyio/SpeechKit/pkg/speechkit/voiceagent/cascaded"
 	"github.com/kombifyio/SpeechKit/pkg/speechkit/x/voiceagent/a2a"
@@ -177,7 +180,13 @@ func TestRegisteredAgentHeadersBindTurnWithoutDisclosure(t *testing.T) {
 	if first.Text != "Alles läuft." {
 		t.Fatalf("unexpected first response: %q", first.Text)
 	}
-	second, err := disclosing.Run(context.Background(), publiccascaded.AgentInput{Utterance: "Und jetzt?", Locale: "de-DE"})
+	firstParent := propagation.TraceContext{}.Extract(context.Background(), propagation.HeaderCarrier(received))
+	if !trace.SpanContextFromContext(firstParent).IsValid() {
+		t.Fatal("voice turn without upstream context must start a valid trace")
+	}
+	const parent = "00-0123456789abcdef0123456789abcdef-1234567890abcdef-00"
+	ctx := propagation.TraceContext{}.Extract(context.Background(), propagation.MapCarrier{"traceparent": parent})
+	second, err := disclosing.Run(ctx, publiccascaded.AgentInput{Utterance: "Und jetzt?", Locale: "de-DE"})
 	if err != nil || second.Text != "Alles läuft." {
 		t.Fatalf("unexpected second response: %q err=%v", second.Text, err)
 	}
@@ -186,6 +195,10 @@ func TestRegisteredAgentHeadersBindTurnWithoutDisclosure(t *testing.T) {
 	}
 	if received.Get("X-Kombify-Capability-Lease") != lease {
 		t.Fatal("registered-agent capability lease missing")
+	}
+	if received.Get("traceparent") != parent || received.Get("X-Kombify-Trace-Id") != parent[3:35] ||
+		received.Get("X-Kombify-Run-Id") == "" || received.Get("X-Kombify-Run-Id") == parent[3:35] {
+		t.Fatal("turn did not preserve the trace independently of its run")
 	}
 	encoded := received.Get("X-Kombify-A2a-Delegation-Context")
 	timestamp := received.Get("X-Kombify-A2a-Delegation-Timestamp")

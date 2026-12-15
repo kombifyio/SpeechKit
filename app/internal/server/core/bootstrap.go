@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"os"
 	"strings"
 	"sync/atomic"
 
@@ -33,6 +34,7 @@ import (
 	"github.com/kombifyio/SpeechKit/app/internal/server/ttsapi"
 	"github.com/kombifyio/SpeechKit/app/internal/server/vocabulary"
 	"github.com/kombifyio/SpeechKit/app/internal/store"
+	edgeauth "github.com/kombifyio/SpeechKit/internal/edgeauthv1"
 	assistpkg "github.com/kombifyio/SpeechKit/pkg/speechkit/assist"
 	speechcustomize "github.com/kombifyio/SpeechKit/pkg/speechkit/customize"
 	"github.com/kombifyio/SpeechKit/pkg/speechkit/lifecycle"
@@ -82,6 +84,7 @@ type App struct {
 	// SourceRevision is the exact source commit of the build, or empty.
 	SourceRevision string
 	AuthState      *middleware.AuthState
+	edgeReplay     edgeauth.ReplayGuard
 	// Exact routes that verify their own machine identity in their handler.
 	SelfAuthenticatedRoutes []middleware.PublicRoute
 	STTRouter               *stt.Router
@@ -194,10 +197,26 @@ func Run(ctx context.Context, cfg *config.Config, opts RunOptions) error {
 	}
 	initServerLifecycle(app) //nolint:contextcheck // lifecycle hooks are process-scoped startup state, not request-scoped work.
 
-	if cfg.Server.Features.StorageReads || cfg.Server.Features.Vocabulary {
+	postgres := strings.EqualFold(strings.TrimSpace(cfg.Store.Backend), "postgres")
+	if postgres || cfg.Server.Features.StorageReads || cfg.Server.Features.Vocabulary {
 		if err := ensureStore(cfg, app); err != nil { //nolint:contextcheck // store.Open has no context-aware API; startup migration is bounded by CI/runtime gates.
 			return fmt.Errorf("core.Run: %w", err)
 		}
+	}
+	if pg, ok := app.Store.(*store.PostgresStore); ok {
+		guard, err := middleware.PostgresEdgeReplay(pg.DB())
+		if err != nil {
+			return fmt.Errorf("core.Run: edge replay guard: %w", err)
+		}
+		app.edgeReplay = guard
+	} else if !postgres && !cfg.Store.PostgresRuntimeRole && strings.TrimSpace(cfg.Store.PostgresDSN) == "" {
+		switch strings.ToLower(strings.TrimSpace(os.Getenv("KOMBIFY_ENV"))) {
+		case "local", "development", "test":
+			app.edgeReplay = middleware.LocalEdgeReplay()
+		}
+	}
+	if app.edgeReplay == nil && (cfg.Server.AuthMode == "edge_hmac" || cfg.Server.AuthMode == "bearer_or_edge") {
+		return errors.New("core.Run: edge authentication requires a PostgreSQL nonce store or explicit local development mode")
 	}
 	if (cfg.Server.Features.TTSDirect || wyomingNeedsTTS(cfg) || cfg.Server.DeviceAgent.Enabled) && app.TTSRouter == nil {
 		ttsRouter, ttsEnabled, ttsNotes := buildTTSRouter(cfg)

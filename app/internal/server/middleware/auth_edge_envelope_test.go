@@ -57,7 +57,7 @@ func TestAnonymousRouteRequiresScopedEdgeIdentity(t *testing.T) {
 func envelopeAuth(t *testing.T, next http.Handler) http.Handler {
 	t.Helper()
 	return Auth(AuthOptions{
-		Mode:               "edge_hmac",
+		Mode: "edge_hmac", EdgeReplay: LocalEdgeReplay(),
 		EdgeSecretProvider: func() string { return envelopeTestSecret },
 		EdgeKeysProvider:   func() []EdgeKey { return []EdgeKey{{ID: "primary", Secret: envelopeTestSecret}} },
 	})(next)
@@ -255,6 +255,14 @@ func TestEdgeEnvelopeVoiceBudgetReceiptBinding(t *testing.T) {
 				t.Fatal("denied budget reached the protected handler")
 			}
 		})
+	}
+}
+
+func TestEdgeEnvelopeRequiresReplayGuard(t *testing.T) {
+	key := EdgeKey{ID: "primary", Secret: envelopeTestSecret}
+	r := signedEnvelopeRequest(t, http.MethodGet, "/api/v1/settings", key)
+	if _, ok := verifyEdgeEnvelope(r, []EdgeKey{key}, nil, time.Now()); ok {
+		t.Fatal("missing replay store admitted an edge request")
 	}
 }
 

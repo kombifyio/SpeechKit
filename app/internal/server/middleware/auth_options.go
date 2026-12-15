@@ -4,6 +4,8 @@ package middleware
 
 import (
 	"net/http"
+
+	edgeauth "github.com/kombifyio/SpeechKit/internal/edgeauthv1"
 )
 
 // AuthMode selects which credential format the server accepts.
@@ -46,6 +48,8 @@ const (
 
 // AuthOptions configures the Auth middleware.
 type AuthOptions struct {
+	// EdgeReplay is shared by the origin and voice grants. Missing guards deny edge credentials.
+	EdgeReplay        edgeauth.ReplayGuard
 	Mode              string
 	BearerTokenEnv    string
 	EdgeSecretEnv     string

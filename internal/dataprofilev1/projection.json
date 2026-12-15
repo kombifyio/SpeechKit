@@ -4,6 +4,9 @@
   "sourceCommit": "f201447e1970a36b827757741281a40acfe71c4f",
   "sourceSum": "h1:PLhdeBmP7hzzAvpk1zJfSqtT67YzXBfSd9Oqb2tLPBE=",
   "sourceFiles": {
+    "edgeauth/edgeauth.go": "3c4312a780fad2e31fa3a94695a224b73f8d082933b2066390e73f34b71bbd9a",
+    "edgeauth/replay_memory.go": "cdcfcd8052382017d4d370ec7a5a5fe589ef89c81ddadae40cf2749dbf388c95",
+    "edgeauth/replay_sql.go": "b10a300907304ca6cd97fddd3ed1c99b328f25d9bfaf6263f7bb0163b57d702c",
     "edition/edition.go": "5b2c15e02809f1825576e25f470ac231e35d7a4fbc7de9734c37bffff6a61c1e",
     "denial/envelope.go": "e71a87b611a991bfde9e99e6ab7e098eb96902df4618930a0aea30bd376a475d",
     "denial/model.go": "0e76a1e3639afd51612d3c27c5f8a1e2155b3ccb5141e91ae0f0998a2f4fd4b3",
@@ -11,6 +14,9 @@
     "dataprofile/egress.go": "91bfce20b7599542a59c8e1295d099d8c3cb95e741e2bed7ce70a3d14b60e049"
   },
   "projectedFiles": {
+    "internal/edgeauthv1/edgeauth.go": "4b9d484500d9af2b8007b73067829753dd3a91054d33d59652ca2bb73214898a",
+    "internal/edgeauthv1/replay_memory.go": "10748951d0ab02becfde4477e109fea7c5428bdda1547f9549abc9dd085fc111",
+    "internal/edgeauthv1/replay_sql.go": "bd7c51cc6455d452deb278180b1c9e47a63fa20522ee87263ca653dc0f4f65c2",
     "internal/editionv1/edition.go": "e7a8c3fc7d1bbd80e8fb6ad0a4ff01eb5e282c1f41f5272f343783d3c070a033",
     "internal/denialv1/envelope.go": "deb52fb9d7407b88ef6a006b284655f70f1670de758f99c762c685c86447c6c4",
     "internal/denialv1/model.go": "a5219919d95ca91c056fc136f898e10221ea634a549d4330b3797d113b1b9576",
@@ -22,6 +28,7 @@
     "comment-only lines removed",
     "standalone SA1019 directives added for legacy transport hook resets",
     "transport-only parseEnvelope omitted when transport.go is excluded",
+    "only ReplayGuard and defaultSignatureWindow retained from edgeauth.go",
     "canonical import paths rewritten",
     "generated provenance header",
     "LF line endings",

@@ -33,13 +33,13 @@ type FinalTurnBinding struct {
 	// finals holds the latest finals (normalized text), oldest first; the last
 	// one has identity sequence.
 	finals   []string
-	eventIDs map[string]struct{}
+	eventIDs map[string]uint64
 	changed  chan struct{}
 }
 
 // NewFinalTurnBinding scopes native final transcript identities to one voice session.
 func NewFinalTurnBinding(sessionID string) *FinalTurnBinding {
-	return &FinalTurnBinding{prefix: sessionID, changed: make(chan struct{}), eventIDs: make(map[string]struct{})}
+	return &FinalTurnBinding{prefix: sessionID, changed: make(chan struct{}), eventIDs: make(map[string]uint64)}
 }
 
 // normalizeUtterance collapses whitespace so a vendor that joins finals with a
@@ -51,28 +51,39 @@ func normalizeUtterance(text string) string {
 // Observe records one native final. eventID, when supplied by the provider,
 // deduplicates retransmitted finals. Empty uses the native ordered event stream.
 func (b *FinalTurnBinding) Observe(text, eventID string) {
+	_ = b.ObserveAndCurrent(text, eventID)
+}
+
+// ObserveAndCurrent records one native final and returns its authoritative
+// turn ID ("{session}:{seq}") bound at observe time, so callers pass that
+// exact ID with the event instead of re-reading the mutable sequence later.
+// A retransmitted final returns the ID it was first bound to.
+func (b *FinalTurnBinding) ObserveAndCurrent(text, eventID string) string {
 	text = normalizeUtterance(text)
 	if text == "" {
-		return
+		return ""
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if eventID != "" {
-		if _, seen := b.eventIDs[eventID]; seen {
-			return
+		if seq, seen := b.eventIDs[eventID]; seen {
+			return fmt.Sprintf("%s:%d", b.prefix, seq)
 		}
 		if len(b.eventIDs) >= 256 {
-			return
+			return ""
 		}
-		b.eventIDs[eventID] = struct{}{}
 	}
 	b.sequence++
+	if eventID != "" {
+		b.eventIDs[eventID] = b.sequence
+	}
 	b.finals = append(b.finals, text)
 	if len(b.finals) > finalTurnWindow {
 		b.finals = b.finals[len(b.finals)-finalTurnWindow:]
 	}
 	close(b.changed)
 	b.changed = make(chan struct{})
+	return fmt.Sprintf("%s:%d", b.prefix, b.sequence)
 }
 
 // Current returns the identity of the latest observed final, the one Resolve

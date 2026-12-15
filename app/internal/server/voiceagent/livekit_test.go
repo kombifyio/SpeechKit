@@ -135,7 +135,7 @@ func TestLiveKitTokenRefreshRequiresSessionOwner(t *testing.T) {
 	mux := http.NewServeMux()
 	handler.Mount(mux)
 	t.Setenv("TEST_EDGE_SECRET", "edge-secret")
-	wrapped := middleware.Auth(middleware.AuthOptions{Mode: "edge_hmac", EdgeSecretEnv: "TEST_EDGE_SECRET"})(mux)
+	wrapped := middleware.Auth(middleware.AuthOptions{EdgeReplay: middleware.LocalEdgeReplay(), Mode: "edge_hmac", EdgeSecretEnv: "TEST_EDGE_SECRET"})(mux)
 
 	req := httptest.NewRequest(http.MethodGet, "https://speechkit.test/v1/voiceagent/sessions/"+session.ID+"/livekit-token", nil)
 	setEdgeAuthHeaders(req, "edge-secret", Identity{UserID: "other", OrgID: "org-1"})
