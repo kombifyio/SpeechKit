@@ -175,6 +175,12 @@ Experimental integrations use a separate module. Voice agents now recognize
 their adapter names when resolving supported options. Command-line and MCP
 behavior is unchanged.
 
+## 0.83.5 (2026-12-15)
+
+### Bug Fixes
+
+* **speechkit:** resolve the nested voiceagent module without go.work
+
 ## 0.83.4 (2026-12-15)
 
 ### Features
