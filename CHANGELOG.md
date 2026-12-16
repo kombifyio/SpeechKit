@@ -175,6 +175,12 @@ Experimental integrations use a separate module. Voice agents now recognize
 their adapter names when resolving supported options. Command-line and MCP
 behavior is unchanged.
 
+## 0.83.6 (2026-12-16)
+
+### Bug Fixes
+
+* **public-beta:** use aqua sqlc backend and SpeechKit frontend check script
+
 ## 0.83.5 (2026-12-15)
 
 ### Bug Fixes
