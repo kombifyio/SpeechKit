@@ -175,6 +175,12 @@ Experimental integrations use a separate module. Voice agents now recognize
 their adapter names when resolving supported options. Command-line and MCP
 behavior is unchanged.
 
+## 0.83.8 (2026-12-17)
+
+### Features
+
+* **journeys:** Journey E served proof and window coverage, Journey D Agents reader as a window lane
+
 ## 0.83.7 (2026-12-17)
 
 ### Bug Fixes

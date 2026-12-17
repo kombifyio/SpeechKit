@@ -34,3 +34,15 @@ Everything needed to build the APK is published:
 
 `main` in that fork is kept as a clean mirror of upstream, so the SpeechKit
 patch series is exactly `git log main..speechkit`.
+
+## HeliBoard icon attribution
+
+The keyboard fork also carries the upstream HeliBoard launcher/application
+icon. Upstream's `README.md` ("License", line 123) licenses the icon under
+Creative Commons Attribution-ShareAlike 4.0 International (CC BY-SA 4.0) and
+credits its author as Fabian OvrWrt, with contributions from The Eclectic
+Dyslexic. Attribution: "HeliBoard icon © Fabian OvrWrt and contributors, licensed
+under CC BY-SA 4.0 (https://creativecommons.org/licenses/by-sa/4.0/)"; the
+licence text travels as `LICENSE-CC-BY-SA-4.0` in the fork. Changes to the icon
+are shared under the same licence; the GPL-3.0 assembly notice above does not
+relicense the icon beyond those terms.
