@@ -175,6 +175,12 @@ Experimental integrations use a separate module. Voice agents now recognize
 their adapter names when resolving supported options. Command-line and MCP
 behavior is unchanged.
 
+## 0.83.7 (2026-12-17)
+
+### Bug Fixes
+
+* **public-beta:** build Workbench workspace dependencies before its typecheck and stop the SpeechKit Windows pnpm install race (, )
+
 ## 0.83.6 (2026-12-16)
 
 ### Bug Fixes

@@ -110,9 +110,24 @@ Its component registrar must be present in the target debug application's
 manifest, not only the instrumentation APK; the helper is excluded from release.
 It requires an actual nonempty response attributed to `FIREBASE_CLOUD`; it does
 not weaken App Check or treat local generation as a successful cloud request.
-Keep a reusable development token in approved credential custody, outside source
-and distributed APKs. Revoke it when exposed or no longer needed; one completed
-test does not require revocation. The foreground
+
+The development token for `io.kombify.speechkit.oss` is the 1Password reference
+`op://kombify/speechkit-hybrid-appcheck-dev-debug-token/credential`. Keep it out
+of source and distributed APKs. From the workspace root, read it into a
+process-only variable and never echo it:
+
+```powershell
+$env:SPEECHKIT_APPCHECK_DEBUG = mise run op -- read 'op://kombify/speechkit-hybrid-appcheck-dev-debug-token/credential'
+try {
+  gcloud firebase test android run --type instrumentation --app $app --test $test `
+    --results-bucket $bucket --results-dir $run `
+    --environment-variables "requireCloud=true,firebaseAppCheckDebugSecret=$env:SPEECHKIT_APPCHECK_DEBUG"
+} finally { Remove-Item Env:SPEECHKIT_APPCHECK_DEBUG }
+```
+
+The Firebase debug provider writes the token to the device logcat, which Test Lab
+stores in the results folder. Delete that folder after reading the results. Revoke
+and replace the token when it is exposed or no longer needed. The foreground
 journey writes `hybrid-device.png` under the installed app's external
 `files/acceptance` directory for visual review.
 
@@ -165,8 +180,8 @@ These APK hashes identify the tested worktree build. A later publication or
 integration commit is not automatically an identical built artifact. The
 four test methods were subsequently split into the journey, migration and
 authorization classes above without changing their assertions. The
-private reusable debug token remains in encrypted Windows credential custody;
-the central 1Password intake is pending. Temporary plaintext test flags were
+private debug tokens used for the recorded runs are revoked; the current one is
+the 1Password item named above. Temporary plaintext test flags were
 removed. No production release or contest submission was performed.
 
 Remote sessions retain their server-issued session ID before opening media.
