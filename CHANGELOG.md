@@ -175,6 +175,12 @@ Experimental integrations use a separate module. Voice agents now recognize
 their adapter names when resolving supported options. Command-line and MCP
 behavior is unchanged.
 
+## 0.83.10 (2026-12-18)
+
+### Bug Fixes
+
+* **speechkit:** Windows lint analyses natively and go vet and go test find their packages again
+
 ## 0.83.9 (2026-12-17)
 
 ## 0.83.8 (2026-12-17)

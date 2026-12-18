@@ -679,7 +679,7 @@ func TestDeltaIDsInFlightAndLateTask(t *testing.T) {
 		t.Fatalf("mid-turn delta = %v/%v, want empty (in-flight not counted)", turns, tasks)
 	}
 	tr.finish(true)
-	turns, tasks, pairings, late := tr.deltaReport()
+	turns, _, pairings, late := tr.deltaReport()
 	if len(turns) != 1 || turns[0] != "voice-9:1" || len(late) != 0 {
 		t.Fatalf("merged-final delta turns=%v late=%v, want voice-9:1 stable", turns, late)
 	}
@@ -687,7 +687,7 @@ func TestDeltaIDsInFlightAndLateTask(t *testing.T) {
 		t.Fatalf("pairings = %+v", pairings)
 	}
 	tr.noteTaskID("task-late") // attaches to the settled turn
-	turns, tasks, pairings, late = tr.deltaReport()
+	turns, tasks, _, late := tr.deltaReport()
 	if len(turns) != 0 || len(tasks) != 1 || tasks[0] != "task-late" {
 		t.Fatalf("late delta turns=%v tasks=%v, want no turn re-emit + task-late", turns, tasks)
 	}
@@ -1373,7 +1373,7 @@ func TestRound7MutedInterruptedTurnDelayedDone(t *testing.T) {
 	// Early Done: Done 1 lands BEFORE Final 2, so the tracker is already
 	// closed (current nil, nothing pending) when Final 2 starts, and
 	// Final 2's own bare Done finishes it rather than being eaten.
-	a, p, media, bound = round7NativeStack(t)
+	a, p, media, _ = round7NativeStack(t)
 	final(t, a, p, media, "item-1")
 	media.push(&LiveMessage{Audio: []byte{1, 0}})
 	receiveOne(t, p)
