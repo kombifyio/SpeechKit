@@ -175,6 +175,12 @@ Experimental integrations use a separate module. Voice agents now recognize
 their adapter names when resolving supported options. Command-line and MCP
 behavior is unchanged.
 
+## 0.83.13 (2026-12-18)
+
+### Bug Fixes
+
+* **speechkit:** preflight:release builds the Windows bundle once; health depends on build (, )
+
 ## 0.83.12 (2026-12-18)
 
 ### Features
