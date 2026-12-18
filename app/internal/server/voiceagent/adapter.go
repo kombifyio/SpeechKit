@@ -533,7 +533,7 @@ func (a *Adapter) Run(parent context.Context) {
 		binding := a.Session.VoiceAgentBinding
 		credential := a.Session.DelegatedCredential
 		cfg.KnowledgeBriefing, cfg.KnowledgeKeyterms = binding.KnowledgeBriefing, binding.KnowledgeKeyterms
-		cfg.WikiEndpoint, cfg.DefaultSpaceSlug = binding.WikiEndpoint, binding.DefaultSpaceSlug
+		cfg.WikiEndpoint, cfg.DefaultSpaceSlug, cfg.HomeEndpoint = binding.WikiEndpoint, binding.DefaultSpaceSlug, binding.HomeEndpoint
 		if agentAuthority := a.Session.AgentAuthority; agentAuthority != nil && binding.TargetAgentID != "" {
 			// The conversation starts on the session's current delegation, which a renewal may already have replaced.
 			current := agentAuthority.Current()

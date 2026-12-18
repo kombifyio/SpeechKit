@@ -110,7 +110,8 @@ func (p *RegisteredAgentProvider) Connect(ctx context.Context, cfg LiveConfigFra
 		agent.OnDispatchAcknowledged = cfg.TurnReceiptDispatched
 		deps.Agent = &receiptCascadedAgent{agent: agent, sessionID: cfg.VoiceSessionID, start: cfg.TurnReceiptStart, done: cfg.TurnReceiptDone, turns: &companionTurnAgent{}}
 	} else {
-		deps.Agent = &companionTurnAgent{inner: agent, fallback: fallback}
+		// An Assist turn that is a spoken home command ("Licht an") runs it directly (home_direct.go).
+		deps.Agent = newHomeDirectAgent(&companionTurnAgent{inner: agent, fallback: fallback}, newHomeDirect(cfg, secret))
 	}
 	if warm := gatewayPolicyWarmer(ctx, cfg.AgentEndpoint, client); warm != nil {
 		// The Gateway reads the agent plugin policy before every turn; asking for that read when the session opens and
@@ -228,7 +229,9 @@ func registeredAgentHeaders(cfg LiveConfigFrame, secret string) a2a.HeaderProvid
 		delegation := map[string]any{
 			"version": 1, "contract": "kombify.a2a-delegation.v1", "issued_at": now, "expires_at": min(now+300, expiresAt.Unix()),
 			"source_agent": "speechkit-server", "delegated_agent_id": cfg.AgentTargetID,
-			"trace_id": traceID, "session_id": turn.SessionID, "run_id": runID,
+			// The signed proof is single use and names one run: the Gateway admits it only when trace_id and
+			// run_id agree. The distributed trace travels in traceparent and X-Kombify-Trace-Id instead.
+			"trace_id": runID, "session_id": turn.SessionID, "run_id": runID,
 			"subject": cfg.OwnerUserID, "org_id": cfg.OwnerOrgID, "actor_type": "user",
 			"scopes": []string{"openid"}, "entitlements": capabilities, "tier": cfg.OwnerPlan,
 			"act_sub": nil, "act_claim_available": false,

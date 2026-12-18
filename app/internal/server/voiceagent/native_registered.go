@@ -412,6 +412,8 @@ func (p *registeredNativeProvider) Connect(ctx context.Context, cfg LiveConfigFr
 			fallback = modeAgent
 		}
 		agent = newNativeCompanionAgent(agent, fallback)
+		// An Assist turn that is a spoken home command ("Licht an") runs it directly (home_direct.go).
+		agent = newNativeHomeDirectAgent(agent, newHomeDirect(cfg, secret))
 	}
 	callbackToken := rand.Text() + rand.Text()
 	callback, err := a2a.NewOpenAIHandler(ctx, agent, callbackToken, expiresAt, cfg.Locale)

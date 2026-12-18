@@ -106,6 +106,8 @@ type LiveConfigFrame struct {
 	KnowledgeKeyterms []string
 	WikiEndpoint      string
 	DefaultSpaceSlug  string
+	// HomeEndpoint is the Gateway voice home route an Assist turn runs a direct home command through (home_direct.go).
+	HomeEndpoint string
 	// ThinkMode is "" or "managed" (the vendor's own model) or "platform" (the owner's platform mode reasons
 	// through the Gateway; Deepgram and AssemblyAI only).
 	ThinkMode             string                              `json:"think_mode,omitempty"`

@@ -45,6 +45,7 @@ type VoiceAgentBinding struct {
 	KnowledgeKeyterms            []string
 	WikiEndpoint                 string
 	DefaultSpaceSlug             string
+	HomeEndpoint                 string
 	TargetAgentID                string
 	Endpoint                     string
 	Lease                        string
@@ -112,7 +113,7 @@ func verifiedVoiceAgentBindingFromRequest(r *http.Request, id Identity, secret s
 		return VoiceAgentBinding{}, true, err
 	}
 	binding.KnowledgeBriefing, binding.KnowledgeKeyterms = knowledge.Briefing, knowledge.Keyterms
-	binding.WikiEndpoint, binding.DefaultSpaceSlug = knowledge.WikiEndpoint, knowledge.DefaultSpaceSlug
+	binding.WikiEndpoint, binding.DefaultSpaceSlug, binding.HomeEndpoint = knowledge.WikiEndpoint, knowledge.DefaultSpaceSlug, knowledge.HomeEndpoint
 	encoded, signature := r.Header.Get(ModeVoiceBindingHeader), r.Header.Get(ModeVoiceHMACHeader)
 	if encoded == "" && signature == "" {
 		return binding, present || r.Header.Get("X-Edge-Voice-Knowledge-Context") != "", nil
@@ -138,6 +139,9 @@ func verifiedVoiceAgentBindingFromRequest(r *http.Request, id Identity, secret s
 	return binding, true, nil
 }
 
+// voiceHomePath is the path of the Gateway route an Assist turn runs a direct home command through.
+const voiceHomePath = "/v1/speechkit/voiceagent/home"
+
 type voiceKnowledgeProof struct {
 	Version          int      `json:"version"`
 	Kind             string   `json:"kind"`
@@ -148,6 +152,7 @@ type voiceKnowledgeProof struct {
 	Keyterms         []string `json:"keyterms"`
 	WikiEndpoint     string   `json:"wikiEndpoint"`
 	DefaultSpaceSlug string   `json:"defaultSpaceSlug"`
+	HomeEndpoint     string   `json:"homeEndpoint"`
 }
 
 func verifiedVoiceKnowledge(r *http.Request, id Identity, secret string) (voiceKnowledgeProof, error) {
@@ -179,6 +184,14 @@ func verifiedVoiceKnowledge(r *http.Request, id Identity, secret string) (voiceK
 	if proof.WikiEndpoint != "" {
 		endpoint, err := url.Parse(proof.WikiEndpoint)
 		if err != nil || endpoint.Scheme != "https" || endpoint.Host == "" || endpoint.User != nil || endpoint.RawQuery != "" || endpoint.ForceQuery || endpoint.Fragment != "" {
+			return voiceKnowledgeProof{}, deny
+		}
+	}
+	if proof.HomeEndpoint != "" {
+		// Only the Gateway's voice home route: an Assist turn sends household commands there.
+		endpoint, err := url.Parse(proof.HomeEndpoint)
+		if err != nil || endpoint.Scheme != "https" || endpoint.Host == "" || endpoint.User != nil || endpoint.RawQuery != "" || endpoint.ForceQuery ||
+			endpoint.Fragment != "" || endpoint.Path != voiceHomePath {
 			return voiceKnowledgeProof{}, deny
 		}
 	}

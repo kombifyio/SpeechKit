@@ -175,6 +175,16 @@ Experimental integrations use a separate module. Voice agents now recognize
 their adapter names when resolving supported options. Command-line and MCP
 behavior is unchanged.
 
+## 0.83.12 (2026-12-18)
+
+### Features
+
+* **speechkit:** Assist runs spoken home commands directly
+
+### Bug Fixes
+
+* **speechkit:** pass the Foundry resource model list credential to the model freshness gate
+
 ## 0.83.11 (2026-12-18)
 
 ### Bug Fixes

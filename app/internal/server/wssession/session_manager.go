@@ -107,6 +107,7 @@ type VoiceAgentBinding struct {
 	KnowledgeKeyterms            []string
 	WikiEndpoint                 string
 	DefaultSpaceSlug             string
+	HomeEndpoint                 string
 	TargetAgentID                string
 	Endpoint                     string
 	Lease                        string
