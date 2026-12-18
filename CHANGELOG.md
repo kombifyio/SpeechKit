@@ -175,6 +175,8 @@ Experimental integrations use a separate module. Voice agents now recognize
 their adapter names when resolving supported options. Command-line and MCP
 behavior is unchanged.
 
+## 0.83.9 (2026-12-17)
+
 ## 0.83.8 (2026-12-17)
 
 ### Features
