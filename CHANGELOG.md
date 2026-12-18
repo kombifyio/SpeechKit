@@ -175,6 +175,12 @@ Experimental integrations use a separate module. Voice agents now recognize
 their adapter names when resolving supported options. Command-line and MCP
 behavior is unchanged.
 
+## 0.83.11 (2026-12-18)
+
+### Bug Fixes
+
+* **speechkit:** find renamed vendor model families in model freshness discovery
+
 ## 0.83.10 (2026-12-18)
 
 ### Bug Fixes
