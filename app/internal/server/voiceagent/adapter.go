@@ -420,7 +420,14 @@ func (a *Adapter) Run(parent context.Context) {
 		mediaProvider := normalizeProviderName(start.MediaProvider)
 		if mediaProvider == "" && a.native != nil && a.Session != nil && a.Session.VoiceAgentBinding.TargetAgentID != "" && a.Session.VoiceAgentBinding.DirectEndpoint == nil && a.Session.VoiceBudget.ReservationID != "" && a.Session.VoiceAgentBinding.ConsentVerified && a.Session.VoiceAgentBinding.CloudProcessing {
 			candidate := normalizeProviderName(requested)
-			if candidate == "kombify-agent" {
+			if candidate == "kombify-agent" && assistWakeEntry(start) && a.Providers["kombify-agent"] != nil {
+				// A wake word opens Assist: one answer, then the device stops. It runs on the
+				// Companion route that hears the whole request and runs a spoken home command
+				// itself (home_direct.go). The account's Voice Agent model serves the
+				// conversation a tap opens, not this turn. A server without that route keeps
+				// the native one.
+				candidate = "cascaded"
+			} else if candidate == "kombify-agent" {
 				candidate = voiceAgentProviderForModel(a.Session.VoicePrefs.VAModel)
 				if candidate != "cascaded" {
 					if _, ok := a.Providers[candidate]; !ok || !delegatedNativeProvider(candidate) {

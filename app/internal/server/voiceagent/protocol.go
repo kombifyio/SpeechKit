@@ -144,7 +144,10 @@ type StartFrame struct {
 	// check only cuts a matched phrase off the audio the provider hears. A
 	// silent candidate is cued by wake_verified and ends with wake_rejected
 	// when the phrase is missing. Ignored for LiveKit media and on servers
-	// without a wake verifier.
+	// without a wake verifier. A registered-agent start on WebSocket media with
+	// a wake candidate, one-shot conversation_control and no provider of its
+	// own is Assist: it runs on the Companion route (STT, Companion, TTS) where
+	// the server has one, not on the account's Voice Agent model.
 	Wake *WakeCandidate `json:"wake,omitempty"`
 }
 

@@ -100,6 +100,17 @@ func voiceAgentProviderForModel(model string) string {
 	return normalizeProviderName(model)
 }
 
+// assistWakeEntry reports whether a registered-agent start is an Assist turn a wake word opened: it names a
+// wake candidate on WebSocket media (LiveKit media ignores the candidate) and starts the agent-owned control in
+// one-shot mode. A tap starts without a candidate and asks for a conversation afterwards. The caller applies it only
+// when the start named no provider of its own.
+func assistWakeEntry(start StartFrame) bool {
+	if transport, err := normalizeMediaTransport(start.MediaTransport); err != nil || transport != MediaTransportWebSocket {
+		return false
+	}
+	return start.Wake != nil && start.ConversationControl != nil && start.ConversationControl.Mode == "oneshot"
+}
+
 // validPrefLocale accepts a BCP-47 shaped tag (language plus optional
 // subtags, e.g. "de", "de-DE", "zh-Hans"); anything else is ignored so a
 // malformed preference never reaches a provider.

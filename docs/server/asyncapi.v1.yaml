@@ -450,7 +450,13 @@ components:
             answered wake_rejected and the session ends with reason
             wake_rejected. A check that cannot run never ends a session.
             Ignored for media_transport livekit and by servers without a
-            verifier, which go straight to listening.
+            verifier, which go straight to listening. A registered-assistant
+            start on websocket media that carries a wake candidate,
+            conversation_control in mode oneshot and no provider or
+            media_provider is an Assist turn: where the server has the
+            Companion route (speech recognition, the assistant, speech
+            output) it runs there, not on the account's Voice Agent model,
+            which serves the conversation a tap opens.
           properties:
             phrase:
               type: string
