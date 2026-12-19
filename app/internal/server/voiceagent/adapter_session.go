@@ -157,6 +157,64 @@ func (a *Adapter) selectProvider(requested string) (LiveProviderAdapter, string,
 	return factory.NewProvider(), name, nil
 }
 
+// EUQualifier is implemented by a ProviderFactory whose sessions stay inside
+// the EU when the request carries the EU data profile: its provider connects
+// to EU endpoints and EU-routed models only.
+type EUQualifier interface {
+	EUQualified() bool
+}
+
+// euVoiceOrder is the order in which a session under the EU data profile
+// picks an EU-qualified provider: Gemini Live on Vertex AI first, as the
+// native speech-to-speech model, then the Deepgram Voice Agent.
+var euVoiceOrder = []string{"gemini", "deepgram"}
+
+// euQualified reports whether provider runs its sessions inside the EU.
+func (a *Adapter) euQualified(provider string) bool {
+	qualifier, ok := a.Providers[normalizeProviderName(provider)].(EUQualifier)
+	return ok && qualifier.EUQualified()
+}
+
+// euProvider returns provider when it is EU-qualified, otherwise the first
+// EU-qualified provider of euVoiceOrder other than skip, or "" when there is
+// none.
+func (a *Adapter) euProvider(provider, skip string) string {
+	if provider = normalizeProviderName(provider); provider != "" && provider != skip && a.euQualified(provider) {
+		return provider
+	}
+	for _, candidate := range euVoiceOrder {
+		if candidate != skip && a.euQualified(candidate) {
+			return candidate
+		}
+	}
+	return ""
+}
+
+// euRoute moves an EU-profile session to an EU-qualified provider. A native
+// speech choice, or the cascaded pipeline whose speech legs have no EU
+// guarantee, is replaced by the EU provider. A registered agent keeps its agent
+// and gets EU native media (agentMedia: the session may carry native media for
+// its agent). ok is false when the session cannot run inside the EU.
+func (a *Adapter) euRoute(mediaProvider, requested string, agentMedia bool) (string, string, bool) {
+	if mediaProvider == "" && agentMedia && normalizeProviderName(requested) == "kombify-agent" {
+		mediaProvider = a.euProvider("", "")
+		return mediaProvider, requested, mediaProvider != ""
+	}
+	if mediaProvider != "" {
+		eu := a.euProvider(mediaProvider, "")
+		return eu, requested, eu != ""
+	}
+	chosen := normalizeProviderName(requested)
+	if chosen == "" {
+		chosen = normalizeProviderName(a.DefaultProvider)
+	}
+	if !delegatedNativeProvider(chosen) && chosen != "cascaded" {
+		return mediaProvider, requested, false
+	}
+	eu := a.euProvider(chosen, "")
+	return mediaProvider, eu, eu != ""
+}
+
 func normalizeProviderName(provider string) string {
 	// Canonical alias table lives in app/internal/config so this adapter, the
 	// core serving wiring, and catalog readiness cannot drift.

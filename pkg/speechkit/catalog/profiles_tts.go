@@ -339,5 +339,32 @@ func ttsProviderProfiles() []speechkit.ProviderProfile {
 			AllowInference: true,
 			Experimental:   true,
 		},
+		{
+			// Voxtral TTS from Mistral AI's EU endpoint. ModelID is the voice id
+			// (the model is fixed by the adapter configuration); GET
+			// /v1/audio/voices lists every preset voice.
+			ID:            "tts.mistral.voxtral-mini-tts-3",
+			Mode:          speechkit.ModeTTS,
+			Name:          "Voxtral TTS (Mistral)",
+			ProviderKind:  speechkit.ProviderKindDirectProvider,
+			ExecutionMode: speechkit.ExecutionModeMistral,
+			Provider:      "mistral",
+			ModelID:       "01a0f318-4ae8-7446-a3e4-45aa092940b2",
+			Lifecycle:     speechkit.ModelLifecycleGA,
+			Source:        "Mistral AI",
+			Description:   "Text to speech on Mistral AI's Voxtral Mini TTS 3 (POST /v1/audio/speech) from the EU endpoint api.eu.mistral.ai: preset voices per language, MP3 or WAV output.",
+			License:       "proprietary",
+			Capabilities:  []speechkit.Capability{speechkit.CapabilityTTS},
+			AdapterKind:   "mistral_tts",
+			EvidenceURL:   "https://docs.mistral.ai/capabilities/audio/text_to_speech",
+			Variants: []speechkit.ModelVariant{
+				{ID: "mistral.voxtral-tts.heidi", Name: "Heidi (German, female)", ModelID: "01a0f318-4ae8-7446-a3e4-45aa092940b2", Recommended: true},
+				{ID: "mistral.voxtral-tts.marie", Name: "Marie, neutral (French, female)", ModelID: "5a271406-039d-46fe-835b-fbbb00eaf08d"},
+				{ID: "mistral.voxtral-tts.jane", Name: "Jane, neutral (English, female)", ModelID: "82c99ee6-f932-423f-a4a3-d403c8914b8d"},
+				{ID: "mistral.voxtral-tts.oliver", Name: "Oliver, neutral (English UK, male)", ModelID: "e3596645-b1af-469e-b857-f18ddedc7652"},
+				{ID: "mistral.voxtral-tts.paul", Name: "Paul, neutral (English US, male)", ModelID: "c69964a6-ab8b-4f8a-9465-ec0925096ec8"},
+			},
+			AllowInference: true,
+		},
 	}
 }

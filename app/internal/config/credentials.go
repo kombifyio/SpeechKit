@@ -21,6 +21,7 @@ const (
 	DeepgramAPIKeyEnv               = "DEEPGRAM_API_KEY"
 	AssemblyAIAPIKeyEnv             = "ASSEMBLYAI_API_KEY"
 	XAIAPIKeyEnv                    = "XAI_API_KEY"
+	MistralAPIKeyEnv                = "MISTRAL_API_KEY"
 )
 
 var (
@@ -479,6 +480,7 @@ func CloudCredentialEnvNames(cfg *Config) []string {
 		ProviderCredentialEnvName(cfg, "openai"),
 		ProviderCredentialEnvName(cfg, "groq"),
 		ProviderCredentialEnvName(cfg, "xai"),
+		ProviderCredentialEnvName(cfg, "mistral"),
 		ProviderCredentialEnvName(cfg, "deepgram"),
 		ProviderCredentialEnvName(cfg, "assemblyai"),
 		ProviderCredentialEnvName(cfg, "huggingface"),

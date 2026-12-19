@@ -58,30 +58,38 @@ const (
 	modelGroqGPTOSS20B  = "openai/gpt-oss-20b"
 	modelGroqGPTOSS120B = "openai/gpt-oss-120b"
 	modelGroqQwen38     = "qwen/qwen3.8-27b"
-	// modelGemini4Live is the unified GA Gemini 4 Live model (2026-12-02):
-	// fast dialogue when thinking_level is omitted and configurable background
-	// reasoning (low/medium/high) on the same endpoint. modelGemini4LiveTranslate
-	// is the GA Gemini 4 Live speech-to-speech translation model.
-	modelGemini4Live          = "gemini-4-live"
+	// modelGeminiLive1 is Google's GA real-time dialogue model (2026-12-16) on
+	// the same Live API session as Gemini 4 Live: fast dialogue when
+	// thinking_level is omitted, background reasoning (low/medium/high)
+	// otherwise. modelGemini4LiveTranslate stays the GA speech-to-speech
+	// translation model.
+	modelGeminiLive1          = "gemini-live-1"
 	modelGemini4LiveTranslate = "gemini-4-live-translate"
-	// modelGemini38Live, modelGemini38LiveExtendedThinking and
-	// modelGemini35LiveTranslatePreview are superseded by the Gemini 4 Live
-	// family (2026-12-02). Retired: configs carrying them migrate on load.
+	// modelGemini4Live, modelGemini38Live, modelGemini38LiveExtendedThinking
+	// and modelGemini35LiveTranslatePreview are superseded. Retired: configs
+	// carrying them migrate on load.
+	modelGemini4Live                  = "gemini-4-live"
 	modelGemini38Live                 = "gemini-3.8-live"
 	modelGemini38LiveExtendedThinking = "gemini-3.8-live-extended-thinking"
 	modelGemini35LiveTranslatePreview = "gemini-3.5-live-translate-preview"
 	// modelGemini31FlashLivePreview and modelGemini25FlashNativeAudioPreview
 	// are earlier Gemini Live previews; retirement chains migrate them to
-	// modelGemini4Live.
+	// modelGeminiLive1.
 	modelGemini31FlashLivePreview        = "gemini-3.1-flash-live-preview"
 	modelGemini25FlashNativeAudioPreview = "gemini-2.5-flash-native-audio-preview-12-2025"
 	// modelGemini38Flash and modelGemini35FlashLite are the Gemini API text
 	// models Google recommends for new projects (2026-09).
 	modelGemini38Flash     = "gemini-3.8-flash"
 	modelGemini35FlashLite = "gemini-3.5-flash-lite"
-	// modelGemini35Transcribe is Google's Gemini Transcribe model on the
-	// Gemini API Interactions endpoint.
+	// modelGeminiTranscribe1 is Google's GA Gemini Transcribe model
+	// (2026-12-16) on the Gemini API Interactions endpoint and Vertex AI; it
+	// replaces modelGemini35Transcribe.
+	modelGeminiTranscribe1  = "gemini-transcribe-1"
 	modelGemini35Transcribe = "gemini-3.5-transcribe"
+	// modelGeminiTranscribeLive1 streams dictation on the Live API; it replaces
+	// modelGemini35TranscribeLive.
+	modelGeminiTranscribeLive1  = "gemini-transcribe-live-1"
+	modelGemini35TranscribeLive = "gemini-3.5-transcribe-live"
 	// modelGemini38FlashTTS and modelGemini38FlashLiteTTS are the Gemini 3.8
 	// speech models (GA 2026-09-22) on the Interactions endpoint.
 	modelGemini38FlashTTS     = "gemini-3.8-flash-tts"
@@ -129,6 +137,12 @@ const (
 	// 1.25 and 2.50 USD per 1M input and output tokens).
 	modelXAIGrok47 = "grok-4.7"
 	modelXAIGrok43 = "grok-4.3"
+	// modelMistralVoxtralMiniTranscribe3 and modelMistralVoxtralSmallTranscribe3
+	// are Mistral AI's Voxtral transcription models on POST
+	// /v1/audio/transcriptions: the mini is the fast default, the small the
+	// higher-accuracy tier.
+	modelMistralVoxtralMiniTranscribe3  = "voxtral-mini-transcribe-3"
+	modelMistralVoxtralSmallTranscribe3 = "voxtral-small-transcribe-3"
 	// modelOpenRouterGPTTranscribe, modelOpenRouterGemini35Flash and
 	// modelOpenRouterGemini35FlashLite are OpenRouter slugs for the current
 	// vendor models.
@@ -138,12 +152,15 @@ const (
 	// modelHFQwen38 is Qwen3.8 27B (Apache-2.0, 2026-08-14) on the Hugging
 	// Face Inference Router.
 	modelHFQwen38 = "Qwen/Qwen3.8-27B"
-	// modelFoundryMAITranscribe2, modelFoundryMAIVoice2 and
+	// modelFoundryMAITranscribe25, modelFoundryMAIVoice2 and
 	// modelFoundryMAIVoice2Flash are Microsoft MAI speech models served by
-	// Azure Speech on a Foundry resource.
-	modelFoundryMAITranscribe2 = "MAI-Transcribe-2"
-	modelFoundryMAIVoice2      = "MAI-Voice-2"
-	modelFoundryMAIVoice2Flash = "MAI-Voice-2-Flash"
+	// Azure Speech on a Foundry resource. MAI-Transcribe-2.5 (public preview,
+	// 2026-12-03) replaces MAI-Transcribe-2 in the same regions and on the
+	// same request.
+	modelFoundryMAITranscribe25 = "MAI-Transcribe-2.5"
+	modelFoundryMAITranscribe2  = "MAI-Transcribe-2"
+	modelFoundryMAIVoice2       = "MAI-Voice-2"
+	modelFoundryMAIVoice2Flash  = "MAI-Voice-2-Flash"
 	// The modelFoundryVoiceLive ids are brains Voice Live hosts without a
 	// deployment (native list as of 2026-09-29).
 	modelFoundryVoiceLiveGPT56Terra    = "gpt-5.6-terra"
@@ -205,7 +222,10 @@ const ModelFreshnessSLA = 7 * 24 * time.Hour
 // gpt-realtime-2.1(-mini), and xAI grok-voice-3.0 remain current; OpenAI
 // gpt-live adopts successor gpt-live-1.1 (created 2026-11-18) on the same
 // /v1/live/sessions protocol and retires gpt-live-1 in RetiredModels.
-const modelRegistryVerifiedAt = "2026-12-07"
+// 2026-12-17 pass against the live OpenAI, Deepgram and xAI model lists, the
+// AssemblyAI and Deepgram changelogs and docs.x.ai: no newer speech model than
+// the rows below.
+const modelRegistryVerifiedAt = "2026-12-17"
 
 // foundryRegistryVerifiedAt is the day the Microsoft Foundry rows were checked
 // against MS Learn model-availability docs (separate vendor-doc pass).
@@ -225,20 +245,30 @@ const modelRegistryVerifiedAt = "2026-12-07"
 // 2026-12-07 pass against MS Learn docs (realtime-2, gpt-live, mai-transcribe,
 // voice-live): gpt-realtime-2.1(-mini), gpt-live-1, MAI-Transcribe-2 and Voice
 // Live native brains remain current.
-const foundryRegistryVerifiedAt = "2026-12-07"
+//
+// 2026-12-17 pass against MS Learn: MAI-Transcribe-2.5 (preview) joins
+// MAI-Transcribe-2 in every supported region and as a Voice Live input
+// transcription model; gpt-live-1 is still the only GPT-Live model on Foundry.
+const foundryRegistryVerifiedAt = "2026-12-17"
 
 // xaiRegistryVerifiedAt is the day the xAI speech-to-text and Assist rows were
 // checked against docs.x.ai and the live GET /v1/language-models list:
 // 2026-12-07 pass: grok-voice-transcribe-2.0 remains the documented STT model,
 // and live GET /v1/models and /v1/language-models still list grok-4.7 and
-// grok-4.3 without deprecation.
-const xaiRegistryVerifiedAt = "2026-12-07"
+// grok-4.3 without deprecation. Unchanged on 2026-12-17.
+const xaiRegistryVerifiedAt = "2026-12-17"
 
-// geminiLiveRegistryVerifiedAt is the day the Gemini 4 Live rows were checked
-// against Google's Gemini Live API release (2026-12-02) and live GET
-// /v1beta/models (2026-12-07): gemini-4-live and gemini-4-live-translate are
-// both listed as active GA models.
-const geminiLiveRegistryVerifiedAt = "2026-12-07"
+// mistralRegistryVerifiedAt is the day the Mistral AI Voxtral rows were checked
+// against the live GET /v1/models list of the EU endpoint.
+const mistralRegistryVerifiedAt = "2026-12-18"
+
+// geminiLiveRegistryVerifiedAt is the day the Gemini speech rows were checked
+// against Google's changelog and live sessions: gemini-live-1,
+// gemini-transcribe-1 and gemini-transcribe-live-1 are GA since 2026-12-16 and
+// answered on the Gemini API; Vertex AI (eu) serves both transcription models
+// but not gemini-live-1 yet. gemini-4-live-translate is still the GA
+// translation model.
+const geminiLiveRegistryVerifiedAt = "2026-12-17"
 
 // MissingFreshnessReports lists default/recommended registry rows that still
 // lack LastVerifiedAt.
@@ -392,15 +422,15 @@ func DefaultModelRegistry() []ProviderModelDescriptor {
 		},
 		{
 			Provider:             "google",
-			ModelID:              modelGemini4Live,
+			ModelID:              modelGeminiLive1,
 			ProfileID:            "realtime.google.gemini-native-audio",
 			Mode:                 speechkit.ModeVoiceAgent,
-			Name:                 "Gemini 4 Live",
+			Name:                 "Gemini Live 1",
 			Lifecycle:            speechkit.ModelLifecycleGA,
 			Default:              true,
 			Recommended:          true,
-			SourceURL:            "https://ai.google.dev/gemini-api/docs/models/gemini-4-live",
-			ReleasedAt:           "2026-12-02",
+			SourceURL:            "https://ai.google.dev/gemini-api/docs/models/gemini-live-1",
+			ReleasedAt:           "2026-12-16",
 			LastVerifiedAt:       geminiLiveRegistryVerifiedAt,
 			MultilanguageCapable: true,
 		},
@@ -518,6 +548,31 @@ func DefaultModelRegistry() []ProviderModelDescriptor {
 			LastVerifiedAt:       xaiRegistryVerifiedAt,
 			MultilanguageCapable: true,
 		},
+		// Mistral AI Voxtral dictation rows. Mistral is served from its EU
+		// endpoint by default, which is what admits it under the EU data profile.
+		{
+			Provider:             "mistral",
+			ModelID:              modelMistralVoxtralMiniTranscribe3,
+			ProfileID:            "stt.mistral.voxtral-mini-transcribe-3",
+			Mode:                 speechkit.ModeDictation,
+			Name:                 "Voxtral Mini Transcribe 3",
+			Lifecycle:            speechkit.ModelLifecycleGA,
+			Default:              true,
+			SourceURL:            "https://docs.mistral.ai/capabilities/audio_transcription",
+			LastVerifiedAt:       mistralRegistryVerifiedAt,
+			MultilanguageCapable: true,
+		},
+		{
+			Provider:             "mistral",
+			ModelID:              modelMistralVoxtralSmallTranscribe3,
+			ProfileID:            "stt.mistral.voxtral-small-transcribe-3",
+			Mode:                 speechkit.ModeDictation,
+			Name:                 "Voxtral Small Transcribe 3",
+			Lifecycle:            speechkit.ModelLifecycleGA,
+			SourceURL:            "https://docs.mistral.ai/capabilities/audio_transcription",
+			LastVerifiedAt:       mistralRegistryVerifiedAt,
+			MultilanguageCapable: true,
+		},
 		// Microsoft Foundry serves the OpenAI realtime family through the
 		// Azure-hosted v1 surface. ModelID doubles as the default deployment
 		// name; users may override it per Foundry deployment.
@@ -569,14 +624,14 @@ func DefaultModelRegistry() []ProviderModelDescriptor {
 		// Foundry resource; the model id is sent verbatim (no deployment).
 		{
 			Provider:             "foundry",
-			ModelID:              modelFoundryMAITranscribe2,
+			ModelID:              modelFoundryMAITranscribe25,
 			ProfileID:            "stt.foundry.mai-transcribe-2",
 			Mode:                 speechkit.ModeDictation,
-			Name:                 "MAI-Transcribe-2 (Foundry)",
+			Name:                 "MAI-Transcribe-2.5 (Foundry)",
 			Lifecycle:            speechkit.ModelLifecyclePreview,
 			Recommended:          true,
 			SourceURL:            "https://learn.microsoft.com/azure/ai-services/speech-service/mai-transcribe",
-			ReleasedAt:           "2026-09-03",
+			ReleasedAt:           "2026-12-03",
 			LastVerifiedAt:       foundryRegistryVerifiedAt,
 			MultilanguageCapable: true,
 		},

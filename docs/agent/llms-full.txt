@@ -143,7 +143,7 @@ Core server surfaces:
   same LiveProvider contract.
 - Gemini Live (opt-in BYOK only, never a default; needs the operator's own
   `GOOGLE_AI_API_KEY` and `[providers.google]`): profile
-  `realtime.google.gemini-native-audio` with `gemini-4-live` (GA, unified fast
+  `realtime.google.gemini-native-audio` with `gemini-live-1` (GA, fast
   dialogue and optional `thinking_level` low/medium/high, mid-session context
   updates, and proactive audio/video).
 - xAI Grok Voice (opt-in BYOK only, never a default; needs the operator's own

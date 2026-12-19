@@ -145,6 +145,9 @@ func enabledProviders(spec models.STTRouterSpec) allproviders.EnabledProviders {
 			Diarization: o.Diarization,
 		}
 	}
+	if o := spec.Mistral; o != nil {
+		enabled.Mistral = &allproviders.MistralOpts{APIKey: o.APIKey, Model: o.Model, BaseURL: o.BaseURL}
+	}
 	if o := spec.XAI; o != nil {
 		enabled.XAI = &allproviders.XAIOpts{APIKey: o.APIKey, Model: o.Model, Selected: o.Selected}
 	}
@@ -180,6 +183,7 @@ func (s EnabledSet) Adapters() []string {
 	add("openai", e.OpenAI != nil)
 	add("deepgram", e.Deepgram != nil)
 	add("assemblyai", e.AssemblyAI != nil)
+	add("mistral", e.Mistral != nil)
 	add("google", e.Google != nil)
 	add("foundry", e.Foundry != nil || e.FoundrySpeech != nil)
 	add("xai", e.XAI != nil)
@@ -216,6 +220,8 @@ func (s EnabledSet) Drop(adapter string) {
 		e.Deepgram = nil
 	case "assemblyai":
 		e.AssemblyAI = nil
+	case "mistral":
+		e.Mistral = nil
 	case "google":
 		e.Google = nil
 	case "foundry":

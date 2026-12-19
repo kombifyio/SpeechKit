@@ -36,6 +36,15 @@ const (
 	DefaultXAITTSVoice = "eve"
 )
 
+// Mistral AI defaults, all on the EU endpoint; the German voice is the preset
+// Heidi.
+const (
+	DefaultMistralBaseURL  = "https://api.eu.mistral.ai"
+	DefaultMistralSTTModel = "voxtral-mini-transcribe-3"
+	DefaultMistralTTSModel = "voxtral-mini-tts-3"
+	DefaultMistralTTSVoice = "01a0f318-4ae8-7446-a3e4-45aa092940b2"
+)
+
 // ApplyAssemblyAILLMDefaults fills AssemblyAI-STT-3.7 and LLM Gateway slots
 // whenever AssemblyAI is enabled — as the STT provider or as the Voice Agent
 // backend — and keeps streaming LLM on so Assist / summaries never start

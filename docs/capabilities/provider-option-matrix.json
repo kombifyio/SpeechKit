@@ -237,6 +237,28 @@
       }
     },
     {
+      "provider": "mistral",
+      "modality": "stt",
+      "profile_ids": [
+        "stt.mistral.voxtral-mini-transcribe-3",
+        "stt.mistral.voxtral-small-transcribe-3"
+      ],
+      "evidence_url": "https://docs.mistral.ai/capabilities/audio_transcription",
+      "supports": {
+        "language": "native",
+        "detect_language": "derived",
+        "punctuation": "unsupported",
+        "smart_format": "unsupported",
+        "vocabulary_bias": "native",
+        "keyterms": "native",
+        "prompt_hint": "unsupported",
+        "speaker_diarization": "unsupported",
+        "timestamps": "unsupported",
+        "endpointing_ms": "unsupported",
+        "no_store": "unsupported"
+      }
+    },
+    {
       "provider": "assemblyai",
       "modality": "voice_agent",
       "profile_ids": [
@@ -413,7 +435,7 @@
       "profile_ids": [
         "stt.google.gemini-3.5-transcribe"
       ],
-      "evidence_url": "https://ai.google.dev/gemini-api/docs/models/gemini-3.5-transcribe",
+      "evidence_url": "https://ai.google.dev/gemini-api/docs/models/gemini-transcribe-1",
       "supports": {
         "language": "native",
         "detect_language": "derived",
@@ -506,6 +528,21 @@
         "language": "native",
         "speed": "native",
         "audio_format": "native",
+        "no_store": "unsupported"
+      }
+    },
+    {
+      "provider": "mistral",
+      "modality": "tts",
+      "profile_ids": [
+        "tts.mistral.voxtral-mini-tts-3"
+      ],
+      "evidence_url": "https://docs.mistral.ai/capabilities/audio/text_to_speech",
+      "supports": {
+        "voice": "native",
+        "language": "derived",
+        "audio_format": "native",
+        "speed": "unsupported",
         "no_store": "unsupported"
       }
     }

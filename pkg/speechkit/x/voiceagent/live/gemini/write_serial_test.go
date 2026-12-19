@@ -37,7 +37,7 @@ func (s *overlapSession) Close() error                                          
 // own goroutines must not write concurrently with streamed audio.
 func TestSessionWritesAreSerialised(t *testing.T) {
 	session := &overlapSession{}
-	p := &Provider{session: session, lastConfig: &live.LiveConfig{Model: "gemini-4-live"}}
+	p := &Provider{session: session, lastConfig: &live.LiveConfig{Model: "gemini-live-1"}}
 	var wg sync.WaitGroup
 	for i := range 12 {
 		wg.Add(1)

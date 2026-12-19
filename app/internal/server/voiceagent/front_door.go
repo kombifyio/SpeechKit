@@ -295,6 +295,7 @@ func classifyVoiceIntent(transcript, wakeCore string) voiceIntent {
 type frontDoor struct {
 	mu       sync.Mutex // small state below
 	sendMu   sync.Mutex // one route_switch send at a time
+	modeMu   sync.Mutex // one mode change with its receipt at a time
 	mode     string
 	routes   map[string]bool
 	wakeCore string
@@ -325,6 +326,9 @@ func newFrontDoor(opt *FrontDoorStart, wakePhrase string) *frontDoor {
 		}
 	}
 	f := &frontDoor{mode: frontModeOneShot, routes: routes, turnID: 1}
+	if opt.Mode == frontModeConversation {
+		f.mode = frontModeConversation
+	}
 	if phrase := intentFold.Replace(strings.ToLower(strings.TrimSpace(wakePhrase))); phrase != "" {
 		parts := strings.FieldsFunc(phrase, func(r rune) bool { return r == '_' || r == '-' || r == ' ' })
 		if len(parts) > 0 {
@@ -332,6 +336,12 @@ func newFrontDoor(opt *FrontDoorStart, wakePhrase string) *frontDoor {
 		}
 	}
 	return f
+}
+
+func (f *frontDoor) currentMode() string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.mode
 }
 
 // addTranscript adds one final transcript segment to the current turn and
@@ -415,19 +425,27 @@ func (a *Adapter) routeByTranscript(ctx context.Context, transcript string) {
 }
 
 func (a *Adapter) sendFrontMode(ctx context.Context, front *frontDoor, mode, reason string) {
+	if front.currentMode() == mode {
+		return
+	}
+	a.setFrontMode(ctx, front, mode, reason, front.nextRequestID(a.Session.ID, mode))
+}
+
+// setFrontMode changes the mode of a plain session and confirms it to the
+// device under requestID, which is the device's own for a requested change.
+func (a *Adapter) setFrontMode(ctx context.Context, front *frontDoor, mode, reason, requestID string) {
+	front.modeMu.Lock()
+	defer front.modeMu.Unlock()
 	front.mu.Lock()
 	previous := front.mode
 	front.mode = mode
 	front.mu.Unlock()
-	if previous == mode {
-		return
-	}
 	receipt := a2a.VoiceModeReceipt{
 		Version:               1,
 		Mode:                  mode,
 		VoiceSessionID:        a.Session.ID,
 		ConversationSessionID: a.Session.ID,
-		RequestID:             front.nextRequestID(a.Session.ID, mode),
+		RequestID:             requestID,
 		Status:                "accepted",
 	}
 	if err := a.sendConversationReceipt(ctx, receipt); err != nil {

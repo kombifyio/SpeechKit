@@ -31,6 +31,7 @@ func DefaultManifests() []ProviderOptionManifest {
 		azureSpeechSTTManifest(),
 		geminiTranscribeSTTManifest(),
 		assemblyAISTTManifest(),
+		mistralSTTManifest(),
 		openRouterSTTManifest(),
 		huggingFaceSTTManifest(),
 		localSTTManifest(),
@@ -43,6 +44,7 @@ func DefaultManifests() []ProviderOptionManifest {
 		piperTTSManifest(),
 		sherpaPiperTTSManifest(),
 		xaiTTSManifest(),
+		mistralTTSManifest(),
 		deepgramVoiceAgentManifest(),
 		assemblyAIVoiceAgentManifest(),
 		geminiVoiceAgentManifest(),
@@ -170,7 +172,7 @@ func openAISTTManifest(provider, label string, profileIDs []string, evidence str
 // geminiTranscribeSTTManifest describes the Gemini Transcribe adapter, which
 // resolves its options under its own provider name "gemini".
 func geminiTranscribeSTTManifest() ProviderOptionManifest {
-	const evidence = "https://ai.google.dev/gemini-api/docs/models/gemini-3.5-transcribe"
+	const evidence = "https://ai.google.dev/gemini-api/docs/models/gemini-transcribe-1"
 	return manifest("gemini", "Gemini Transcribe", ModalitySTT, []string{"stt.google.gemini-3.5-transcribe"}, []OptionSupport{
 		languageOption("transcription_config.language_codes", evidence,
 			"Multilanguage: OMIT the field. language_codes only steers recognition; left out, Gemini Transcribe detects the language itself, so an unpinned session sends none."),
@@ -228,6 +230,40 @@ func assemblyAISTTManifest() ProviderOptionManifest {
 		native(OptionVocabularyBias, TypeBool, "Use keyterms prompting", "keyterms_prompt", "https://www.assemblyai.com/docs/pre-recorded-audio/universal-3-pro/prompting"),
 		native(OptionKeyterms, TypeStringList, "Native keyterms", "keyterms_prompt", "https://www.assemblyai.com/docs/pre-recorded-audio/universal-3-pro/prompting"),
 		unsupported(OptionEndpointingMs, TypeInt, "Endpointing", "Pre-recorded transcription has no endpointing control."),
+	})
+}
+
+// mistralSTTManifest describes the Mistral AI (Voxtral) batch transcription
+// adapter (https://docs.mistral.ai/capabilities/audio_transcription).
+func mistralSTTManifest() ProviderOptionManifest {
+	const evidence = "https://docs.mistral.ai/capabilities/audio_transcription"
+	return manifest("mistral", "Mistral AI", ModalitySTT, []string{"stt.mistral.voxtral-mini-transcribe-3", "stt.mistral.voxtral-small-transcribe-3"}, []OptionSupport{
+		languageOption("language", evidence,
+			"Multilanguage: OMIT the field; Voxtral then detects the language. A pinned locale is reduced to its ISO primary subtag (de-DE becomes de). Verified live 2026-12-18 on the EU endpoint."),
+		derived(OptionDetectLanguage, TypeBool, "Detect language", "Omit language so the model detects it.", evidence),
+		support(OptionVocabularyBias, TypeBool, "Use vocabulary bias", SupportNative, "context_bias", evidence,
+			"Dictionary terms are sent as repeated context_bias fields."),
+		support(OptionKeyterms, TypeStringList, "Context bias", SupportNative, "context_bias", evidence,
+			"One context_bias field per term, at most 100 terms. Never sent as a prompt."),
+		unsupported(OptionPromptHint, TypeString, "Prompt hint", "Voxtral transcription takes context_bias terms, not a free-text prompt."),
+		unsupported(OptionTimestamps, TypeBool, "Timestamps", "The adapter requests no timestamp granularities and keeps only the transcript text."),
+		unsupported(OptionPunctuation, TypeBool, "Punctuation", "The transcription request carries no punctuation switch; the model decides."),
+		unsupported(OptionSmartFormat, TypeBool, "Smart format", "The model formats its transcript; there is no switch."),
+		unsupported(OptionSpeakerDiarization, TypeBool, "Speaker diarization", "Mistral offers diarize with segment timestamps on the transcription API; the SpeechKit adapter does not map it to speaker turns yet."),
+		unsupported(OptionEndpointingMs, TypeInt, "Endpointing", "Batch transcription has no server endpointing control."),
+	})
+}
+
+// mistralTTSManifest describes the Mistral AI Voxtral text-to-speech adapter
+// (https://docs.mistral.ai/capabilities/audio/text_to_speech).
+func mistralTTSManifest() ProviderOptionManifest {
+	const evidence = "https://docs.mistral.ai/capabilities/audio/text_to_speech"
+	return manifest("mistral", "Mistral AI", ModalityTTS, []string{"tts.mistral.voxtral-mini-tts-3"}, []OptionSupport{
+		native(OptionVoice, TypeString, "Voice", "voice", evidence),
+		derived(OptionLanguage, TypeString, "Language", "A preset voice carries its language (GET /v1/audio/voices lists them); the request has no language field.", evidence),
+		support(OptionAudioFormat, TypeString, "Audio format", SupportNative, "response_format", evidence,
+			"mp3 and wav map directly; pcm is the WAV payload without its header (24 kHz, mono, 16-bit); opus is not offered and falls back to mp3."),
+		unsupported(OptionSpeed, TypeFloat, "Speed", "The Voxtral TTS request has no speed control."),
 	})
 }
 
@@ -435,6 +471,7 @@ func geminiVoiceAgentManifest() ProviderOptionManifest {
 		native(OptionTurnDetection, TypeBool, "Turn detection", "realtimeInputConfig.automaticActivityDetection", "https://ai.google.dev/gemini-api/docs/live-guide"),
 		native(OptionContextPrompt, TypeString, "Context prompt", "systemInstruction", "https://ai.google.dev/gemini-api/docs/live-guide"),
 		native(OptionReasoningEffort, TypeString, "Reasoning effort", "thinkingConfig.thinkingLevel", "https://ai.google.dev/gemini-api/docs/live-api/capabilities"),
+		native(OptionKeyterms, TypeStringList, "Custom vocabulary", "inputAudioTranscription.customVocabulary", "https://ai.google.dev/gemini-api/docs/live-api/live-transcribe"),
 		native(OptionResume, TypeBool, "Session resume", "sessionResumption", "https://ai.google.dev/gemini-api/docs/live-api/capabilities"),
 		native(OptionTranslation, TypeBool, "Translation", "translationConfig", "https://ai.google.dev/gemini-api/docs/models/gemini-4-live-translate"),
 		unsupported(OptionLanguageHints, TypeStringList, "Language hints", "Gemini Live uses prompt/locale guidance rather than native language_hints."),

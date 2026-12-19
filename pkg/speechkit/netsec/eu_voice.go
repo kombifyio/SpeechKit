@@ -29,6 +29,9 @@ func EUVoiceProfileError(ctx context.Context) error {
 // EUVoiceClient clones client and restricts redirects to the original HTTPS
 // host, so a regional voice provider cannot redirect egress elsewhere.
 func EUVoiceClient(client *http.Client) *http.Client {
+	if client == nil {
+		client = http.DefaultClient
+	}
 	clone := *client
 	previous := client.CheckRedirect
 	clone.CheckRedirect = func(req *http.Request, via []*http.Request) error {

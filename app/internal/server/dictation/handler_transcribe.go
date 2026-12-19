@@ -92,6 +92,7 @@ func (h *Handler) transcribe(r *http.Request, raw []byte, contentType string, op
 	inDoubt := middleware.IdentityFromContext(r.Context()).VoiceInDoubt
 	var replacements []speechcustomize.Replacement
 	if !inDoubt {
+		opts.VocabularyHints.Keyterms = mergeKeyterms(middleware.VoiceAgentBindingFromContext(r.Context()).KnowledgeKeyterms, opts.VocabularyHints.Keyterms)
 		opts, replacements = h.applyCustomizationHints(ctx, opts)
 	}
 	result, err := h.router.Route(ctx, decoded.PCM, durationSecs, opts)

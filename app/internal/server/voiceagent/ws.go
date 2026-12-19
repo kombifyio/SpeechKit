@@ -45,7 +45,9 @@ type HandlerOptions struct {
 	// D-2026-12-09-02). Empty disables in-session failover; a name this handler
 	// has no factory for is skipped at runtime rather than refused, so a
 	// deployment without that provider still serves sessions.
-	FailoverProvider    string
+	FailoverProvider string
+	// SecondFailover takes over from FailoverProvider itself.
+	SecondFailover      string
 	Persona             PersonaResolver
 	PublicURL           string
 	AllowedOrigins      []string
@@ -97,6 +99,7 @@ type Handler struct {
 	providers          map[string]ProviderFactory
 	defaultProvider    string
 	failoverProvider   string
+	secondFailover     string
 	persona            PersonaResolver
 	publicURL          string
 	allowedOrigins     []string
@@ -178,6 +181,7 @@ func New(opts HandlerOptions) (*Handler, error) {
 		providers:          providers,
 		defaultProvider:    defaultProvider,
 		failoverProvider:   strings.ToLower(strings.TrimSpace(opts.FailoverProvider)),
+		secondFailover:     strings.ToLower(strings.TrimSpace(opts.SecondFailover)),
 		persona:            opts.Persona,
 		publicURL:          strings.TrimSpace(opts.PublicURL),
 		allowedOrigins:     normalizeAllowedOrigins(opts.AllowedOrigins),

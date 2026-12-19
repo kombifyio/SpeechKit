@@ -66,8 +66,8 @@ type ExecutionMode string
 // Execution modes, the technical adapter behind a profile: the in-process
 // local runtime, a self-hosted OpenAI-compatible HTTP service, Hugging Face
 // routed inference, the vendor APIs of OpenAI, Groq, Google (opt-in BYOK),
-// Deepgram, AssemblyAI, OpenRouter, Foundry and xAI (opt-in BYOK), and a
-// local Ollama server.
+// Deepgram, AssemblyAI, Mistral (EU endpoint), OpenRouter, Foundry and xAI
+// (opt-in BYOK), and a local Ollama server.
 const (
 	ExecutionModeLocal          ExecutionMode = "local"
 	ExecutionModeSelfHostedHTTP ExecutionMode = "self_hosted_http"
@@ -81,6 +81,7 @@ const (
 	ExecutionModeOpenRouter     ExecutionMode = "openrouter_api"
 	ExecutionModeFoundry        ExecutionMode = "foundry_api"
 	ExecutionModeXAI            ExecutionMode = "xai_api"
+	ExecutionModeMistral        ExecutionMode = "mistral_api"
 )
 
 // Capability is a mode capability declared by a provider profile.

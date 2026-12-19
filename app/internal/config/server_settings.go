@@ -109,6 +109,7 @@ func SanitizeServerModelSettings(settings ServerModelSettings) ServerModelSettin
 	settings.Credentials.HuggingFace.Value = ""
 	settings.Credentials.OpenRouter.Value = ""
 	settings.Credentials.XAI.Value = ""
+	settings.Credentials.Mistral.Value = ""
 	return settings
 }
 

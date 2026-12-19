@@ -24,6 +24,11 @@ var (
 	DeepgramKeytermLimits   = KeytermLimits{MaxTerms: 100, TokenBudget: 450}
 	AssemblyAIKeytermLimits = KeytermLimits{MaxTerms: 100, MaxChars: 50}
 	XAIKeytermLimits        = KeytermLimits{MaxTerms: 100, MaxChars: 50}
+	// MistralKeytermLimits is context_bias on the Voxtral transcription API.
+	MistralKeytermLimits = KeytermLimits{MaxTerms: 100}
+	// GeminiKeytermLimits is custom_vocabulary on Gemini Live and Gemini
+	// Transcribe.
+	GeminiKeytermLimits = KeytermLimits{MaxTerms: 1000}
 )
 
 // CapKeyterms returns terms in order, trimmed, de-duplicated

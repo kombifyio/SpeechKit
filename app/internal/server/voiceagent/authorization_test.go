@@ -440,6 +440,60 @@ func TestProviderConnectFailureContinuesOnFailoverProvider(t *testing.T) {
 	}
 }
 
+// stallingProvider never finishes its connect: a vendor that accepts the socket
+// and then says nothing.
+type stallingProvider struct{ *fakeProvider }
+
+func (p stallingProvider) Connect(ctx context.Context, _ LiveConfigFrame) error {
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+// The failover provider's own failure reaches a second provider, a vendor that
+// stays silent at connect is given up in time, and a session on the person's
+// own model never moves to another model.
+func TestEveryNativeProviderHasASuccessor(t *testing.T) {
+	a := &Adapter{FailoverProvider: "deepgram", SecondFailover: "openai"}
+	for provider, want := range map[string]string{
+		"gemini": "deepgram", "openai": "deepgram", "gpt-live": "deepgram", "xai": "deepgram", "assemblyai": "deepgram",
+		"deepgram-agent": "openai", "cascaded": "", "kombify-agent": "", "anonymous-guide": "",
+	} {
+		if got := a.failoverProviderFor(provider); got != want {
+			t.Errorf("successor of %s = %q, want %q", provider, got, want)
+		}
+	}
+	for name, own := range map[string]bool{"hosted": false, "own model": true} {
+		t.Run(name, func(t *testing.T) {
+			second := newFakeProvider()
+			second.name = "openai"
+			a.Providers = map[string]ProviderFactory{"openai": adaptedProviderFactory{provider: second}}
+			wrapped, ok := a.withProviderFailover(stallingProvider{newFakeProvider()}, "deepgram").(*providerFailover)
+			if !ok {
+				t.Fatal("the failover provider has no successor of its own")
+			}
+			wrapped.onSwitch = nil
+			wrapped.connectBudget = 20 * time.Millisecond
+			cfg := LiveConfigFrame{Locale: "de"}
+			if own {
+				cfg.NativeLLMBaseURL = "https://models.example.test/v1"
+			}
+			// The whole session has this long to connect; without a successor the
+			// first provider gets all of it.
+			ctx, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
+			defer cancel()
+			started := time.Now()
+			err := wrapped.Connect(ctx, cfg)
+			if waited := time.Since(started); own && waited < 200*time.Millisecond {
+				t.Fatalf("the person's own model was given up after %v", waited)
+			}
+			if moved := wrapped.ServingProvider() == "openai"; moved == own || (err == nil) == own {
+				t.Fatalf("moved=%v err=%v, own model=%v", moved, err, own)
+			}
+			_ = wrapped.Close()
+		})
+	}
+}
+
 func TestProviderReceiveFailureReplaysTheTurnOnFailoverProvider(t *testing.T) {
 	primary := newFakeProvider()
 	primary.name = "gemini"

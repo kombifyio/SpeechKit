@@ -419,7 +419,15 @@ func (a *Adapter) admitProviderOutput(ctx context.Context, result providerReceiv
 // transcript (and any standalone) write actually succeeds — a failed write
 // never produces a completed text reply.
 func (a *Adapter) forwardProviderOutput(ctx context.Context, msg *LiveMessage, standalone string) {
+	if msg.Interrupted && a.heardReply {
+		// The person speaks into the reply to their last turn: that turn is
+		// answered, and what they say now decides whether they are done.
+		a.nextHeardTurn()
+	}
 	prepared := a.prepareReply(msg)
+	if msg.Done && !msg.Interrupted {
+		a.closeEndedTalk(ctx)
+	}
 	writesOK := true
 	if msg.InputTranscript != "" || msg.InputTranscriptDone {
 		eventType := EventInputPartial
@@ -439,9 +447,13 @@ func (a *Adapter) forwardProviderOutput(ctx context.Context, msg *LiveMessage, s
 			a.noteUserFinal(msg.TurnID)
 			a.recordUserTurn(ctx)
 			if msg.InputTranscript != "" {
+				a.noteDialogEnd(msg.InputTranscript)
 				a.routeByTranscript(ctx, msg.InputTranscript)
 			}
 		}
+	}
+	if msg.Interrupted || msg.OutputTranscript != "" || len(msg.Audio) > 0 {
+		a.heardReply = true
 	}
 	if msg.OutputTranscript != "" || msg.OutputTranscriptDone {
 		fields := a.eventFrameFields(msg, EventOutputText)
@@ -492,6 +504,7 @@ func (a *Adapter) forwardProviderOutput(ctx context.Context, msg *LiveMessage, s
 		// Failed write: no text delivery and no finish are recorded; drop
 		// the buffered reply so it cannot leak into the next turn.
 		a.replyText.Reset()
+		a.nextHeardTurn()
 	}
 }
 
@@ -539,6 +552,11 @@ func (a *Adapter) prepareReply(msg *LiveMessage) preparedReply {
 		return out
 	}
 	expects, rule := replyFollowUpDecision(composed)
+	if expects {
+		if over, why := a.endsDialog(); over {
+			expects, rule = false, why
+		}
+	}
 	out.expects = &expects
 	out.rule = rule
 	return out
@@ -566,6 +584,8 @@ func (a *Adapter) commitReply(msg *LiveMessage, prepared preparedReply) {
 		return
 	}
 	defer a.replyText.Reset()
+	a.nextHeardTurn()
+	a.rounds++
 	audio := a.dialog.turnRecords.replyStartedAudio()
 	completion := a.dialog.turnRecords.completionEligible()
 	if a.replyText.Len() == 0 {

@@ -25,6 +25,8 @@ import (
 // 24 kHz to match the kernel's live.LiveMessage.Audio contract.
 const (
 	deepgramAgentURL = "wss://agent.deepgram.com/v1/agent/converse"
+	// deepgramAgentEUURL is the Voice Agent endpoint inside the EU.
+	deepgramAgentEUURL = "wss://api.eu.deepgram.com/v1/agent/converse"
 
 	deepgramListenModelDefault  = "flux-general-multi"
 	deepgramSpeakModelDefaultEN = "aura-2-thalia-en"

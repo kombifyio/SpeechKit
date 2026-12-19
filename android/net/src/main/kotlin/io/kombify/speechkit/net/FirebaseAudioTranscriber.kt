@@ -59,7 +59,7 @@ class FirebaseAudioTranscriber(private val profile: ConnectionProfile.Firebase, 
     companion object {
         const val MAX_AUDIO_BYTES = 14 * 1024 * 1024
         /** Gemini's speech-to-text model; dictation and audio files use it before the text model. */
-        const val TRANSCRIPTION_MODEL = "gemini-3.5-transcribe"
+        const val TRANSCRIPTION_MODEL = "gemini-transcribe-1"
     }
 }
 

@@ -58,7 +58,7 @@ func NewLocalWakeVerifier(t wakeTranscriber, phrases map[string]WakePhrase, fall
 	}
 	norm := make(map[string]WakePhrase, len(phrases))
 	for id, p := range phrases {
-		n := WakePhrase{Codes: p.Codes}
+		n := WakePhrase{Codes: p.Codes, Heard: p.Heard}
 		for _, w := range p.Weak {
 			n.Weak = append(n.Weak, normalizeWakeWord(w))
 		}
@@ -124,8 +124,12 @@ func (v *localWakeVerifier) VerifyWakeCloud(ctx context.Context, pcm []byte, phr
 	if v.fallback == nil {
 		return WakeVerdict{}, errors.New("voiceagent: no cloud wake verifier")
 	}
-	verdict, err := v.fallback.VerifyWake(ctx, pcm, phrase, locale)
-	verdict.Stage = "cloud"
+	decide := v.fallback.VerifyWake
+	if staged, ok := v.fallback.(wakeStaged); ok {
+		decide = staged.VerifyWakeCloud
+	}
+	verdict, err := decide(ctx, pcm, phrase, locale)
+	verdict.Stage = wakeStageCloud
 	return verdict, err
 }
 
@@ -149,6 +153,6 @@ func (v *localWakeVerifier) verifyLocal(ctx context.Context, pcm []byte, phrase 
 	if res == nil {
 		return WakeVerdict{}, errors.New("voiceagent: empty local wake transcription")
 	}
-	return matchWake(id, wakeRule{cores: spec.Cores, codes: spec.Codes, weak: spec.Weak,
+	return matchWake(id, wakeRule{cores: spec.Cores, codes: spec.Codes, heard: spec.Heard, weak: spec.Weak,
 		codeMinLetters: wakeLocalCodeMinLetters, singleWordCodes: true}, res), nil
 }

@@ -48,6 +48,8 @@ const (
 	AzureRealtimeVoiceType = "azure-realtime-native"
 	// DefaultTranscriptionModel transcribes user speech for the kernel's
 	// input transcripts.
+	// mai-transcribe-2 runs in every Voice Live region; mai-transcribe-2.5
+	// (preview) is selectable.
 	DefaultTranscriptionModel = "mai-transcribe-2"
 	// DefaultVoice is used when cfg.Voice is empty.
 	DefaultVoice = "en-US-Harper:MAI-Voice-2-Flash"

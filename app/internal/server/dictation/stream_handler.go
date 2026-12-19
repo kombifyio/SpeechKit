@@ -288,6 +288,8 @@ func (h *StreamHandler) createSession(w http.ResponseWriter, r *http.Request) {
 		// provider names; used as the segment default when a `start` frame
 		// omits provider_profile_id.
 		session.VoicePrefs = wssession.VoicePrefs(middleware.VoicePrefsFromContext(r.Context()))
+		// So are the names of the person's household (people, rooms, devices).
+		session.VoiceAgentBinding.KnowledgeKeyterms = middleware.VoiceAgentBindingFromContext(r.Context()).KnowledgeKeyterms
 		if profile, ok := dataprofile.FromContext(r.Context()); ok {
 			session.DataProfile = &profile
 		}

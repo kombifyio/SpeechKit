@@ -32,6 +32,8 @@ func NormalizeProviderID(provider string) string {
 		return "assemblyai"
 	case "xai", "x-ai", "grok", "grok-voice":
 		return "xai"
+	case "mistral", "mistral-ai", "mistralai", "voxtral":
+		return "mistral"
 	case "openai-compatible", "openedai-speech", "openedai":
 		return "openedai"
 	default:
@@ -73,8 +75,8 @@ func ProviderIDForProfile(profile speechkit.ProviderProfile) string {
 
 // ProviderIDForExecutionMode maps a runtime execution mode to the canonical
 // provider id it implies ("local", "selfhosted", "huggingface", "openai",
-// "groq", "deepgram", "assemblyai", "ollama", "openrouter", "foundry" or
-// "xai");
+// "groq", "deepgram", "assemblyai", "mistral", "ollama", "openrouter",
+// "foundry" or "xai");
 // "" for a mode that does not imply a single provider.
 func ProviderIDForExecutionMode(mode speechkit.ExecutionMode) string {
 	switch mode {
@@ -102,6 +104,8 @@ func ProviderIDForExecutionMode(mode speechkit.ExecutionMode) string {
 		return "foundry"
 	case speechkit.ExecutionModeXAI:
 		return "xai"
+	case speechkit.ExecutionModeMistral:
+		return "mistral"
 	default:
 		return ""
 	}
@@ -171,6 +175,8 @@ func providerDisplayName(provider string) string {
 		return "Microsoft Foundry"
 	case "xai":
 		return "xAI"
+	case "mistral":
+		return "Mistral AI"
 	case "foundry-voicelive":
 		return "Microsoft Foundry Voice Live"
 	case "gpt-live":
@@ -202,6 +208,7 @@ func providerOrderIndex(provider string) int {
 		"google",
 		"deepgram",
 		"assemblyai",
+		"mistral",
 		"foundry",
 		"foundry-voicelive",
 		"foundry-gpt-live",

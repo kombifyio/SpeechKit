@@ -156,7 +156,7 @@ func (r *personaResolver) resolve(start vsserver.StartFrame, stepIndex int) (vss
 
 	// Layer (1): explicit client thinking & activity-detection overrides.
 	// If an older client explicitly pinned the retired extended-thinking model
-	// ID without sending start.Thinking, preserve reasoning mode on gemini-4-live.
+	// ID without sending start.Thinking, preserve reasoning mode on its successor.
 	if strings.EqualFold(strings.TrimSpace(start.Model), "gemini-3.8-live-extended-thinking") &&
 		strings.TrimSpace(start.Thinking) == "" && !frame.ThinkingEnabled {
 		applyThinkingOverride(&frame, "low")

@@ -70,6 +70,21 @@ type ProvidersConfig struct {
 	Cloudflare CloudflareProviderConfig `toml:"cloudflare"`
 	Foundry    FoundryProviderConfig    `toml:"foundry"`
 	XAI        XAIProviderConfig        `toml:"xai"`
+	Mistral    MistralProviderConfig    `toml:"mistral"`
+}
+
+// MistralProviderConfig configures Mistral AI (Voxtral) on its EU endpoint:
+// batch dictation and text-to-speech on one MISTRAL_API_KEY. BaseURL defaults to https://api.eu.mistral.ai;
+// the EU data profile refuses any other host. TTS is registered only when a
+// model_selection.tts profile names Mistral, like xAI speech.
+type MistralProviderConfig struct {
+	Enabled   bool   `toml:"enabled"`
+	APIKeyEnv string `toml:"api_key_env"`
+	BaseURL   string `toml:"base_url"`
+	STTModel  string `toml:"stt_model"`
+	TTSModel  string `toml:"tts_model"`
+	// TTSVoice is a preset voice id or slug from GET /v1/audio/voices.
+	TTSVoice string `toml:"tts_voice"`
 }
 
 // XAIProviderConfig configures xAI as an opt-in bring-your-own-key provider:
@@ -232,15 +247,23 @@ type GoogleProviderConfig struct {
 	// Gemini speech. Cloud
 	// Text-to-Speech (no Gemini TTS model) and Cloud Speech-to-Text keep their
 	// own keys. The location must serve the models: on 2026-12-09 "eu" served
-	// gemini-3.8-live, gemini-3.8-flash-tts and gemini-3.5-transcribe(-live),
+	// gemini-3.8-live, gemini-3.8-flash-tts and gemini-transcribe(-live)-1,
 	// "europe-west4" none of the latter three.
 	VertexProject  string `toml:"vertex_project"`
 	VertexLocation string `toml:"vertex_location"`
 	// VertexLiveModel is the Live model Vertex serves every Gemini Live
 	// dialogue session, e.g. "gemini-3.8-live": Vertex does not serve every
-	// Gemini API Live model (gemini-4-live is Gemini API only). Empty keeps the
+	// Gemini API Live model (gemini-live-1 is Gemini API only). Empty keeps the
 	// requested model. Translation sessions keep theirs.
 	VertexLiveModel string `toml:"vertex_live_model"`
+	// PlanAPIKeyEnv names the environment variable of a second Gemini API key
+	// whose prepaid credits Gemini Live uses first, e.g. the key of a Google AI
+	// plan. Only with Vertex set: a session the key cannot open (no credits,
+	// rate limit, outage) runs on Vertex in the same connect, and the key is
+	// left alone for a while. A session on this key runs on the Gemini API, so
+	// it gets the model it asked for and VertexLocation does not apply to it.
+	// Empty, or a variable without a value, keeps every session on Vertex.
+	PlanAPIKeyEnv string `toml:"plan_api_key_env"`
 }
 
 type DeepgramProviderConfig struct {

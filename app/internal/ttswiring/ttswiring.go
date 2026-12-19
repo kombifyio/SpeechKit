@@ -251,6 +251,28 @@ func ResolveEnabledProvidersWithAuth(cfg *config.Config, auth Auth) (tts.Enabled
 		}
 	}
 
+	// Mistral Voxtral text-to-speech (EU endpoint) follows the xAI rule: it is
+	// registered only when a tts.mistral.* profile is the primary or fallback of
+	// [model_selection.tts], so enabling Mistral for Dictation never moves
+	// speech output to it.
+	if cfg.ModelSelection.TTS.NamesProvider("mistral") {
+		switch {
+		case !cfg.Providers.Mistral.Enabled:
+			notes = append(notes, "TTS: Mistral is selected but [providers.mistral] is not enabled; skipping")
+		case cloudAllowed && allowed("mistral", true):
+			if apiKey := providerCredential(cfg, "mistral"); apiKey != "" {
+				enabled.Mistral = &tts.MistralOpts{
+					APIKey:  apiKey,
+					Model:   firstNonEmpty(cfg.Providers.Mistral.TTSModel, config.DefaultMistralTTSModel),
+					Voice:   firstNonEmpty(cfg.Providers.Mistral.TTSVoice, config.DefaultMistralTTSVoice),
+					BaseURL: cfg.Providers.Mistral.BaseURL,
+				}
+			} else {
+				notes = append(notes, "TTS: Mistral is selected but no MISTRAL_API_KEY is stored")
+			}
+		}
+	}
+
 	// The bundled on-device voices are the fresh-install default. They need
 	// no key and no operator setup: the sidecar and the voice directory ship
 	// with the desktop, and an explicit voices_dir overrides the lookup.

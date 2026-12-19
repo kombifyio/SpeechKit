@@ -26,7 +26,7 @@ type VoiceAgentConfig struct {
 	// uses the pipeline fallback when enabled), and the Device-Target logs
 	// and surfaces that at session preparation.
 	Provider      string `toml:"provider"`
-	Model         string `toml:"model"`          // Real-time model ID (e.g. "gemini-4-live")
+	Model         string `toml:"model"`          // Real-time model ID (e.g. "gemini-live-1")
 	FallbackModel string `toml:"fallback_model"` // Fallback real-time model
 	Voice         string `toml:"voice"`          // Voice name for real-time model
 	// Deepgram Voice Agent think-LLM selection. The think leg reasons over the
@@ -143,7 +143,7 @@ type VoiceAgentConfig struct {
 
 // VoiceAgentWakeConfig is [voice_agent.wake].
 type VoiceAgentWakeConfig struct {
-	// Keyterms bias the first recognition pass towards the wake words.
+	// Keyterms bias the recognition towards the wake words.
 	Keyterms []string                        `toml:"keyterms"`
 	Phrases  map[string]VoiceAgentWakePhrase `toml:"phrases"`
 	// LocalSTTModel is the absolute path of a sherpa-onnx Parakeet model
@@ -156,9 +156,11 @@ type VoiceAgentWakeConfig struct {
 // VoiceAgentWakePhrase is one [voice_agent.wake.phrases.<id>] entry; see
 // voiceagent.WakePhrase for the matching rules.
 type VoiceAgentWakePhrase struct {
-	Cores        []string `toml:"cores"`
-	Confirm      []string `toml:"confirm"`
-	ConfirmCodes []string `toml:"confirm_codes"`
+	Cores []string `toml:"cores"`
+	// HeardAs are regular expressions for how recognition writes the phrase
+	// from across a noisy room ("kombi (?:frei|5)"). Each one covers one to
+	// three whole words, lower case, umlauts as ae, oe and ue.
+	HeardAs []string `toml:"heard_as"`
 	// Codes are Cologne phonetic codes the local check accepts like a core.
 	Codes []string `toml:"codes"`
 	// Weak words match only as the first word of the audio (see voiceagent.WakePhrase).

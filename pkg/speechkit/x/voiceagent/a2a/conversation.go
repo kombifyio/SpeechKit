@@ -112,6 +112,17 @@ func (s *ConversationSession) Snapshot() ConversationCapability {
 	return s.capability
 }
 
+// End returns a running conversation to single answers because the person
+// closed it in words. The device learns it through the same receipt as a
+// requested change, also when it kept listening on its own decision.
+func (s *ConversationSession) End(ctx context.Context, requestID string) error {
+	current := s.Snapshot()
+	return s.apply(ctx, VoiceModeReceipt{
+		Version: 1, Mode: "oneshot", VoiceSessionID: current.VoiceSessionID,
+		ConversationSessionID: current.OneShotSessionID, RequestID: requestID, Status: "accepted",
+	})
+}
+
 func (s *ConversationSession) apply(ctx context.Context, receipt VoiceModeReceipt) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()

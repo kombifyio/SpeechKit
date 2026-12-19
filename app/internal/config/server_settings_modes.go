@@ -36,6 +36,12 @@ func applyDictationModeSetting(cfg *Config, mode ServerModeSetting) []string {
 		cfg.Routing.Strategy = "cloud-only"
 		cfg.VPS.Enabled = false
 		provider := providerForModeSetting(mode)
+		if provider == "mistral" && model == "" {
+			// The two Voxtral profiles differ only by model.
+			if profile, ok := catalog.DefaultCatalog().Profile(framework.NormalizeProviderProfileID(cleanSetting(mode.ProfileID))); ok {
+				model = profile.ModelID
+			}
+		}
 		applyDirectDictationProvider(cfg, provider, model)
 		if provider == "xai" {
 			selectXAIDictation(cfg, mode.ProfileID)
@@ -299,6 +305,11 @@ func applyDirectDictationProvider(cfg *Config, provider, model string) {
 		cfg.Providers.XAI.Enabled = true
 		if model != "" {
 			cfg.Providers.XAI.STTModel = model
+		}
+	case "mistral":
+		cfg.Providers.Mistral.Enabled = true
+		if model != "" {
+			cfg.Providers.Mistral.STTModel = model
 		}
 	case "google":
 		cfg.Providers.Google.Enabled = true

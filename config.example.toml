@@ -601,6 +601,18 @@ vad_silence_duration_ms = 700
 # assist_model = "openai/gpt-oss-120b"
 # agent_model = "openai/gpt-oss-120b"
 
+# Mistral AI (Voxtral) on its EU endpoint: batch Dictation and text-to-speech on
+# one MISTRAL_API_KEY. The EU data profile admits Mistral for Dictation because its default host is the EU
+# host; it refuses any other base_url. Text-to-speech is used only when
+# [model_selection.tts] names a tts.mistral.* profile, like xAI speech.
+# [providers.mistral]
+# enabled     = false
+# api_key_env = "MISTRAL_API_KEY"
+# base_url    = "https://api.eu.mistral.ai"
+# stt_model   = "voxtral-mini-transcribe-3"   # voxtral-small-transcribe-3 is the higher-accuracy tier
+# tts_model   = "voxtral-mini-tts-3"
+# tts_voice   = "01a0f318-4ae8-7446-a3e4-45aa092940b2"   # preset voice id or slug (GET /v1/audio/voices); this one is German
+
 # Opt-in BYOK only — Google Cloud STT (batch, streaming, diarization), Google
 # Cloud TTS, and Gemini Live with YOUR OWN Google credentials. Never a default;
 # SpeechKit only calls Google when you enable this block. Auth: API key, ADC
@@ -613,8 +625,9 @@ vad_silence_duration_ms = 700
 # application_credentials_env = "GOOGLE_APPLICATION_CREDENTIALS"
 # stt_model = "latest_long"
 # vertex_project = ""                # Run Gemini Live, Gemini TTS and Gemini Transcribe on Vertex AI in this Google Cloud project (its billing pays; ADC authenticates, needs roles/aiplatform.user). Set with vertex_location; empty keeps the Gemini API key.
-# vertex_location = ""               # Vertex AI location serving the Gemini models, e.g. "eu" (multi-region; serves gemini-3.8-live, gemini-3.8-flash-tts, gemini-3.5-transcribe)
+# vertex_location = ""               # Vertex AI location serving the Gemini models, e.g. "eu" (multi-region; serves gemini-3.8-live, gemini-3.8-flash-tts, gemini-transcribe-1)
 # vertex_live_model = ""             # Live model Vertex serves every dialogue session, e.g. "gemini-3.8-live"; empty keeps the requested model
+# plan_api_key_env = ""              # Environment variable with a prepaid Gemini API key Gemini Live uses before Vertex; a key without credits hands the session to Vertex
 
 # [providers.deepgram]
 # enabled = false

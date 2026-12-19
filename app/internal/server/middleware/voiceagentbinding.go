@@ -10,6 +10,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -110,13 +111,16 @@ func verifiedVoiceAgentBindingFromRequest(r *http.Request, id Identity, secret s
 	}
 	knowledge, err := verifiedVoiceKnowledge(r, id, secret)
 	if err != nil {
-		return VoiceAgentBinding{}, true, err
+		// Prompt material and names carry no authority: without a valid proof
+		// the session knows less, it is never refused.
+		slog.Warn("voice knowledge ignored", "err", err)
+		knowledge = voiceKnowledgeProof{}
 	}
 	binding.KnowledgeBriefing, binding.KnowledgeKeyterms = knowledge.Briefing, knowledge.Keyterms
 	binding.WikiEndpoint, binding.DefaultSpaceSlug, binding.HomeEndpoint = knowledge.WikiEndpoint, knowledge.DefaultSpaceSlug, knowledge.HomeEndpoint
 	encoded, signature := r.Header.Get(ModeVoiceBindingHeader), r.Header.Get(ModeVoiceHMACHeader)
 	if encoded == "" && signature == "" {
-		return binding, present || r.Header.Get("X-Edge-Voice-Knowledge-Context") != "", nil
+		return binding, present || knowledge.Version != 0, nil
 	}
 	mode, err := verifiedModeVoiceBinding(encoded, signature, id, secret)
 	if err != nil || binding.DirectEndpoint != nil {
@@ -177,7 +181,7 @@ func verifiedVoiceKnowledge(r *http.Request, id Identity, secret string) (voiceK
 		return voiceKnowledgeProof{}, deny
 	}
 	for _, term := range proof.Keyterms {
-		if len(term) > 48 {
+		if utf8.RuneCountInString(term) > 48 {
 			return voiceKnowledgeProof{}, deny
 		}
 	}

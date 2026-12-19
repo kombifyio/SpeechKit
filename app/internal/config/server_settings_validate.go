@@ -68,6 +68,7 @@ func validateServerSettingsStringLengths(settings ServerModelSettings) error {
 		{"huggingface.value", settings.Credentials.HuggingFace.Value, 4096},
 		{"openrouter.value", settings.Credentials.OpenRouter.Value, 4096},
 		{"xai.value", settings.Credentials.XAI.Value, 4096},
+		{"mistral.value", settings.Credentials.Mistral.Value, 4096},
 	}
 	for _, field := range fields {
 		if len(field.value) > field.limit {
@@ -178,6 +179,7 @@ func validateServerCredentialSettings(settings ServerCredentialSettings) error {
 		{"huggingface.env", settings.HuggingFace.Env, 0},
 		{"openrouter.env", settings.OpenRouter.Env, 0},
 		{"xai.env", settings.XAI.Env, 0},
+		{"mistral.env", settings.Mistral.Env, 0},
 	} {
 		if field.value != "" && !validEnvName(field.value) {
 			return fmt.Errorf("%s must be a valid environment variable name", field.name)

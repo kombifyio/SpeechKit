@@ -50,6 +50,8 @@ func ProviderEnabled(cfg *Config, provider string, mode framework.Mode) bool {
 		return cfg.Providers.Foundry.Enabled
 	case "xai":
 		return cfg.Providers.XAI.Enabled
+	case "mistral":
+		return cfg.Providers.Mistral.Enabled
 	case "openedai", "selfhosted":
 		return true
 	default:
@@ -106,6 +108,8 @@ func SetProviderEnabled(cfg *Config, provider string, enabled bool) error {
 		}
 	case "xai":
 		cfg.Providers.XAI.Enabled = enabled
+	case "mistral":
+		cfg.Providers.Mistral.Enabled = enabled
 	default:
 		return fmt.Errorf("%w %q", ErrUnsupportedProvider, provider)
 	}

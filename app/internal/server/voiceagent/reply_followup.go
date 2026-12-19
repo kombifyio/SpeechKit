@@ -43,6 +43,9 @@ const (
 	followUpRuleInvitation   = "invitation_phrase"
 	followUpRuleQuestionThen = "question_then_short_statement"
 	followUpRuleStatement    = "statement"
+	// The person closed the dialogue, or Assist used its rounds (dialog_end.go).
+	followUpRuleUserDone   = "user_done"
+	followUpRuleRoundLimit = "round_limit"
 )
 
 // replyAnswersItself reports a remark that answers the question before it

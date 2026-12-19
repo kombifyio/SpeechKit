@@ -21,6 +21,8 @@ type EnabledProviders struct {
 	// after every other provider, so only an explicit PreferredProfileID moves
 	// it ahead of them.
 	XAI *XAIOpts
+	// Mistral registers Mistral AI Voxtral speech (EU endpoint by default).
+	Mistral *MistralOpts
 	// FoundrySpeech routes Foundry speech output to the resource's Azure
 	// Speech surface (MAI-Voice) instead of the OpenAI-compatible route. Both
 	// adapters report the shared "foundry" provider id, so a host enables one
@@ -65,6 +67,10 @@ func BuildRouter(strategy Strategy, enabled EnabledProviders) (router *Router, o
 	if enabled.HuggingFace != nil {
 		providers = append(providers, NewHuggingFace(*enabled.HuggingFace))
 		notes = append(notes, "TTS: HuggingFace registered")
+	}
+	if enabled.Mistral != nil {
+		providers = append(providers, NewMistral(*enabled.Mistral))
+		notes = append(notes, "TTS: Mistral Voxtral registered (voice="+enabled.Mistral.Voice+")")
 	}
 	if enabled.Foundry != nil {
 		if strings.TrimSpace(enabled.Foundry.BaseURL) != "" {

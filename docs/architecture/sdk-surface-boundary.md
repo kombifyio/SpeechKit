@@ -91,7 +91,7 @@ table mirrors that inventory.
 | `pkg/speechkit/x/stt/azurespeech` | Experimental | Azure Speech fast transcription on a Microsoft Foundry resource, where the MAI-Transcribe models live; addressed on the resource custom domain, not the OpenAI-compatible route. |
 | `pkg/speechkit/x/stt/deepgram` | Beta | Deepgram: batch transcription, speaker streaming, live dictation, and the Flux turn stream. |
 | `pkg/speechkit/x/stt/google` | Beta | Opt-in bring-your-own-key Google Cloud Speech-to-Text: v1 batch with word-level diarization, v2 regional recognize for `chirp_3` (service-account/ADC only; v2 rejects API keys), and v2 StreamingRecognize. Never a default; needs the user's own dedicated STT key or service-account/ADC credentials. |
-| `pkg/speechkit/x/stt/geminitranscribe` | Experimental | Opt-in Gemini Transcribe (`gemini-3.5-transcribe`) on the Gemini API Interactions endpoint, and live dictation on `gemini-3.5-transcribe-live` over the Gemini Live API, with the user's Gemini key; not yet verified against the live service. |
+| `pkg/speechkit/x/stt/geminitranscribe` | Experimental | Opt-in Gemini Transcribe (`gemini-transcribe-1`) on the Gemini API Interactions endpoint, and live dictation on `gemini-transcribe-live-1` over the Gemini Live API, with the user's Gemini key; not yet verified against the live service. |
 | `pkg/speechkit/x/stt/huggingface` | Beta | HuggingFace Inference API transcription. |
 | `pkg/speechkit/x/stt/local` | Beta | Built-in whisper.cpp subprocess provider plus its model and runtime helpers. |
 | `pkg/speechkit/x/stt/openaicompat` | Beta | One adapter for every OpenAI-compatible audio endpoint: OpenAI, Groq, Ollama. |

@@ -18,7 +18,7 @@ import (
 
 func TestVoiceKnowledgeSignature(t *testing.T) {
 	id := Identity{UserID: "owner", OrgID: "org"}
-	proof := voiceKnowledgeProof{Version: 1, Kind: "voice-knowledge", Subject: id.UserID, OrgID: id.OrgID, ExpiresAt: time.Now().Unix() + 60, Briefing: "brief", Keyterms: []string{"term"}, WikiEndpoint: "https://example.com/wiki"}
+	proof := voiceKnowledgeProof{Version: 1, Kind: "voice-knowledge", Subject: id.UserID, OrgID: id.OrgID, ExpiresAt: time.Now().Unix() + 60, Briefing: "brief", Keyterms: []string{"term", strings.Repeat("ü", 48)}, WikiEndpoint: "https://example.com/wiki"}
 	raw, err := json.Marshal(proof)
 	if err != nil {
 		t.Fatal(err)
@@ -34,8 +34,8 @@ func TestVoiceKnowledgeSignature(t *testing.T) {
 		t.Fatalf("valid proof rejected: %v", err)
 	}
 	request.Header.Set("X-Edge-Voice-Knowledge-Context", encoded+"A")
-	if _, _, err := verifiedVoiceAgentBindingFromRequest(request, id, "secret"); err == nil {
-		t.Fatal("tampered proof accepted")
+	if binding, present, err := verifiedVoiceAgentBindingFromRequest(request, id, "secret"); err != nil || present || binding.KnowledgeBriefing != "" || len(binding.KnowledgeKeyterms) != 0 {
+		t.Fatalf("a tampered proof must be ignored without refusing the request: %v", err)
 	}
 }
 

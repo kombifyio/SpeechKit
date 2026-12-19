@@ -182,6 +182,20 @@ var providerRuntimeRegistry = []ProviderRuntime{
 		UserConfigurable:   true,
 	},
 	{
+		// Mistral AI (Voxtral) serves Dictation and text-to-speech from its EU
+		// endpoint ([providers.mistral]). The EU data profile admits it for
+		// Dictation.
+		Provider:           "mistral",
+		DisplayName:        "Mistral AI",
+		ProviderKind:       framework.ProviderKindDirectProvider,
+		IntegrationKind:    ProviderIntegrationDirectAPI,
+		CredentialTarget:   "mistral",
+		CredentialRequired: true,
+		SetupURL:           "https://console.mistral.ai/api-keys",
+		SupportedModes:     []framework.Mode{framework.ModeDictation, framework.ModeTTS},
+		UserConfigurable:   true,
+	},
+	{
 		// Piper is in the framework catalog as a Local Built-in TTS engine
 		// and had no runtime row, which is what
 		// TestProviderRuntimeRegistryCoversFrameworkMatrix has been failing

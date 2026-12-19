@@ -227,7 +227,7 @@ func preferredSTTModel(ctx context.Context, model string) string {
 		return ""
 	}
 	if netsec.DataProfileEU(ctx) {
-		if provider := catalog.NormalizeProviderID(model); provider != "deepgram" && provider != "assemblyai" {
+		if !stt.EUDictationProvider(model) {
 			return ""
 		}
 	}

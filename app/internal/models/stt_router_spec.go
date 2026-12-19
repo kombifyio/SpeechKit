@@ -14,7 +14,7 @@ import (
 //
 // The adapter ids (Adapters, Drop) are the provider-policy ids:
 // "local", "huggingface", "openrouter", "vps", "ollama", "groq", "openai",
-// "deepgram", "assemblyai", "google", "foundry" (Foundry and
+// "deepgram", "assemblyai", "mistral", "google", "foundry" (Foundry and
 // FoundrySpeech) and "xai".
 type STTRouterSpec struct {
 	Strategy             stt.Strategy
@@ -36,6 +36,7 @@ type STTRouterSpec struct {
 	OpenAI        *KeyedSTTSpec
 	Deepgram      *DeepgramSTTSpec
 	AssemblyAI    *AssemblyAISTTSpec
+	Mistral       *MistralSTTSpec
 	Google        *GoogleSTTSpec
 	Foundry       *FoundrySTTSpec
 	FoundrySpeech *FoundrySpeechOpts
@@ -56,6 +57,14 @@ type LocalSTTSpec struct {
 type KeyedSTTSpec struct {
 	APIKey string
 	Model  string
+}
+
+// MistralSTTSpec is Mistral AI's Voxtral transcription provider. BaseURL
+// empty selects the EU endpoint; the EU data profile refuses any other host.
+type MistralSTTSpec struct {
+	APIKey  string
+	Model   string
+	BaseURL string
 }
 
 // XAISTTSpec is the opt-in xAI Grok Voice Transcribe provider. Selected is
@@ -140,6 +149,7 @@ func (s *STTRouterSpec) Adapters() []string {
 	add("openai", s.OpenAI != nil)
 	add("deepgram", s.Deepgram != nil)
 	add("assemblyai", s.AssemblyAI != nil)
+	add("mistral", s.Mistral != nil)
 	add("google", s.Google != nil)
 	add("foundry", s.Foundry != nil || s.FoundrySpeech != nil)
 	add("xai", s.XAI != nil)
@@ -171,6 +181,8 @@ func (s *STTRouterSpec) Drop(adapter string) {
 		s.Deepgram = nil
 	case "assemblyai":
 		s.AssemblyAI = nil
+	case "mistral":
+		s.Mistral = nil
 	case "google":
 		s.Google = nil
 	case "foundry":

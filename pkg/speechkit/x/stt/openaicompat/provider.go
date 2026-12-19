@@ -17,6 +17,7 @@ import (
 	"io"
 	"mime/multipart"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
@@ -148,8 +149,78 @@ func NewGroq(opts Options) *Provider {
 	return New(withDefaults(opts, "groq", "https://api.groq.com/openai", "whisper-large-v3-turbo"))
 }
 
+// Mistral AI's transcription API (Voxtral) takes the OpenAI multipart shape.
+// Its default endpoint is the EU host, which is what admits the provider under
+// the EU data profile (see [Provider.EUEndpoint]).
+const (
+	// MistralEUBaseURL is Mistral AI's EU endpoint, the default of [NewMistral].
+	MistralEUBaseURL = "https://api.eu.mistral.ai"
+	// MistralDefaultModel is the Voxtral transcription model used when none is
+	// configured; voxtral-small-transcribe-3 is the higher-accuracy tier.
+	MistralDefaultModel = "voxtral-mini-transcribe-3"
+
+	mistralProvider = "mistral"
+	mistralEUHost   = "api.eu.mistral.ai"
+)
+
+// NewMistral creates a provider for Mistral AI's Voxtral transcription API.
+// Empty BaseURL and Model select [MistralEUBaseURL] and [MistralDefaultModel];
+// Name is fixed. Vocabulary terms travel as repeated context_bias fields and
+// never as a prompt, and the language is sent as its ISO primary subtag.
+func NewMistral(opts Options) *Provider {
+	return New(withDefaults(opts, mistralProvider, MistralEUBaseURL, MistralDefaultModel))
+}
+
+// EUEndpoint implements [stt.EUEndpointChecker]. Every provider this adapter
+// serves reports true except Mistral AI, which is EU-qualified only on its EU
+// host: a configured base URL on any other host (including a plain http one)
+// is refused under the EU data profile.
+func (p *Provider) EUEndpoint() bool {
+	if p.name != mistralProvider {
+		return true
+	}
+	u, err := url.Parse(strings.TrimSpace(p.BaseURL))
+	if err != nil || !strings.EqualFold(u.Scheme, "https") {
+		return false
+	}
+	if port := u.Port(); port != "" && port != "443" {
+		return false
+	}
+	return strings.EqualFold(u.Hostname(), mistralEUHost)
+}
+
+// requestClient returns the HTTP client for one request. Under the EU data
+// profile a Mistral request must stay on the EU host: a non-EU endpoint is
+// refused and redirects away from the original host are rejected.
+func (p *Provider) requestClient(ctx context.Context) (*http.Client, error) {
+	if p.name != mistralProvider || !netsec.DataProfileEU(ctx) {
+		return p.client, nil
+	}
+	if err := netsec.EUVoiceProfileError(ctx); err != nil {
+		return nil, err
+	}
+	if !p.EUEndpoint() {
+		return nil, fmt.Errorf("data_profile_processor_ineligible: mistral endpoint is not the EU host")
+	}
+	return netsec.EUVoiceClient(p.client), nil
+}
+
+// mistralLanguage reduces a locale ("de-DE", "en_US") to the ISO primary
+// subtag the Voxtral language field accepts.
+func mistralLanguage(language string) string {
+	language = strings.ToLower(strings.TrimSpace(language))
+	if i := strings.IndexAny(language, "-_"); i > 0 {
+		language = language[:i]
+	}
+	return language
+}
+
 // Transcribe sends audio to the OpenAI-compatible /v1/audio/transcriptions endpoint.
 func (p *Provider) Transcribe(ctx context.Context, audio []byte, opts stt.TranscribeOpts) (*stt.Result, error) {
+	client, err := p.requestClient(ctx)
+	if err != nil {
+		return nil, err
+	}
 	endpoint, err := netsec.BuildEndpoint(p.BaseURL, "v1/audio/transcriptions", p.Validation)
 	if err != nil {
 		return nil, fmt.Errorf("%s endpoint: %w", p.name, err)
@@ -170,7 +241,11 @@ func (p *Provider) Transcribe(ctx context.Context, audio []byte, opts stt.Transc
 		return nil, fmt.Errorf("write audio data: %w", err)
 	}
 
-	if language := resolved.APILanguage(); language != "" {
+	language := resolved.APILanguage()
+	if p.name == mistralProvider {
+		language = mistralLanguage(language)
+	}
+	if language != "" {
 		if err := writer.WriteField("language", language); err != nil {
 			return nil, fmt.Errorf("write language field: %w", err)
 		}
@@ -179,9 +254,14 @@ func (p *Provider) Transcribe(ctx context.Context, audio []byte, opts stt.Transc
 	if err := writer.WriteField("model", model); err != nil {
 		return nil, fmt.Errorf("write model field: %w", err)
 	}
-	if resolved.Prompt != "" {
+	if resolved.Prompt != "" && p.name != mistralProvider {
 		if err := writer.WriteField("prompt", resolved.Prompt); err != nil {
 			return nil, fmt.Errorf("write prompt field: %w", err)
+		}
+	}
+	if p.name == mistralProvider {
+		if err := writeListField(writer, "context_bias", provideropts.CapKeyterms(resolved.Keyterms, provideropts.MistralKeytermLimits)); err != nil {
+			return nil, err
 		}
 	}
 	if p.name == "openai" && acceptsGPTTranscribeFields(model) {
@@ -206,7 +286,7 @@ func (p *Provider) Transcribe(ctx context.Context, audio []byte, opts stt.Transc
 	}
 
 	start := time.Now()
-	resp, err := p.client.Do(req)
+	resp, err := client.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("%s request: %w", p.name, stt.ClassifyTransportError(p.name, err))
 	}
@@ -245,6 +325,11 @@ func (p *Provider) Transcribe(ctx context.Context, audio []byte, opts stt.Transc
 // prompt channel because this adapter only sends keywords/languages to the
 // gpt-transcribe family. Hosts can preview this same manifest with customize.
 func (p *Provider) TranscribeManifest(model string) provideropts.ProviderOptionManifest {
+	if p.name == mistralProvider {
+		if manifest, ok := provideropts.FindManifest(p.name, provideropts.ModalitySTT); ok {
+			return manifest
+		}
+	}
 	if p.name == "openai" && acceptsGPTTranscribeFields(stt.FirstNonEmptyTrimmed(model, p.Model)) {
 		if manifest, ok := provideropts.FindManifest(p.name, provideropts.ModalitySTT); ok {
 			return manifest

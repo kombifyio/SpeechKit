@@ -66,6 +66,7 @@ type ServerCredentialSettings struct {
 	HuggingFace ServerProviderCredentialSettings `json:"huggingface,omitempty"`
 	OpenRouter  ServerProviderCredentialSettings `json:"openrouter,omitempty"`
 	XAI         ServerProviderCredentialSettings `json:"xai,omitempty"`
+	Mistral     ServerProviderCredentialSettings `json:"mistral,omitempty"`
 }
 
 type ServerProviderCredentialSettings struct {

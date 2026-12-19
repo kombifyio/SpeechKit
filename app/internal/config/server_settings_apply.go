@@ -190,6 +190,7 @@ func applyServerCredentialSettings(cfg *Config, credentials ServerCredentialSett
 		{target: "huggingface", credential: credentials.HuggingFace},
 		{target: "openrouter", credential: credentials.OpenRouter},
 		{target: "xai", credential: credentials.XAI},
+		{target: "mistral", credential: credentials.Mistral},
 	} {
 		notes = append(notes, applyServerProviderCredential(cfg, entry.target, entry.credential)...)
 	}

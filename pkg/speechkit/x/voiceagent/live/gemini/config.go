@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/kombifyio/SpeechKit/pkg/speechkit/provideropts"
 	"github.com/kombifyio/SpeechKit/pkg/speechkit/voiceagent/live"
 	"google.golang.org/genai"
 )
@@ -51,6 +52,11 @@ func buildGeminiLiveConnectConfigForModel(cfg live.LiveConfig, model string) *ge
 
 	if policies.EnableInputAudioTranscription {
 		connectCfg.InputAudioTranscription = &genai.AudioTranscriptionConfig{}
+		// Translation keeps the bare field; every dialogue model biases its
+		// recognition towards the caller's terms.
+		if !caps.isTranslate {
+			connectCfg.InputAudioTranscription.CustomVocabulary = provideropts.CapKeyterms(resolved.Keyterms, provideropts.GeminiKeytermLimits)
+		}
 	}
 	if policies.EnableOutputAudioTranscription {
 		connectCfg.OutputAudioTranscription = &genai.AudioTranscriptionConfig{}
@@ -364,7 +370,7 @@ func validateGeminiLiveConfig(cfg live.LiveConfig) error {
 // geminiLiveModelCaps describes the wire capability profile for a Gemini Live
 // model so setup, validation and context updates consult one typed table
 // instead of scattered string checks. Future unified Gemini Live generations
-// (gemini-4-live and newer) inherit the default unified profile automatically.
+// (gemini-live-1 and newer) inherit the default unified profile automatically.
 type geminiLiveModelCaps struct {
 	isTranslate                   bool
 	acceptsThinkingConfig         bool
@@ -415,7 +421,7 @@ func geminiLiveCapabilities(model string) geminiLiveModelCaps {
 			supportsProactivity:           true,
 		}
 	default:
-		// Unified Gemini 4 Live (gemini-4-live) and newer generations:
+		// Gemini Live 1, Gemini 4 Live and newer generations:
 		// fast dialogue when thinkingConfig is omitted, configurable
 		// thinking_level (low/medium/high) with non-blocking tools when
 		// thinking is active, mid-session context updates and proactivity.

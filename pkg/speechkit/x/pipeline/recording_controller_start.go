@@ -14,6 +14,10 @@ import (
 // terminates the session.
 const deadCaptureBackstopFloor = 30 * time.Second
 
+// latchedIdleWatchInterval is the poll interval of a latched hold: the person
+// waits for its text, so its end is noticed sooner than the default poll.
+const latchedIdleWatchInterval = 200 * time.Millisecond
+
 // Start begins a new session: it installs the PCM handler feeding the
 // collector built by the segmenter factory (and, with opts.ProviderStream, the
 // provider-native dictation stream), opens the recorder, and arms the silence
@@ -206,9 +210,9 @@ func (c *RecordingController) Start(opts speechkit.RecordingStartOptions) error 
 	// timeout at zero and skip the watcher entirely.
 	if opts.IdleTimeout > 0 && opts.OnIdleTimeoutCallback != nil {
 		c.mu.Lock()
-		if c.sessionID == sessionID && c.recording && !c.stopping && c.holdReleaseTimer == nil {
+		if c.sessionID == sessionID && c.recording && !c.stopping && !c.holdLatched {
 			cb := opts.OnIdleTimeoutCallback
-			c.replaceIdleWatcherLocked(sessionID, collector, opts.IdleTimeout, func(uint64, uint64) { cb() })
+			c.replaceIdleWatcherLocked(sessionID, collector, idleLimits{silence: opts.IdleTimeout}, func(uint64, uint64) { cb() })
 		}
 		c.mu.Unlock()
 	}
@@ -230,43 +234,63 @@ func (c *RecordingController) ArmIdleTimeout(timeout time.Duration, onTimeout fu
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if !c.recording || c.stopping || c.collector == nil || c.holdReleaseTimer != nil {
+	if !c.recording || c.stopping || c.collector == nil || c.holdLatched {
 		return false
 	}
-	return c.replaceIdleWatcherLocked(c.sessionID, c.collector, timeout, onTimeout)
+	return c.replaceIdleWatcherLocked(c.sessionID, c.collector, idleLimits{silence: timeout}, onTimeout)
 }
 
-// DeferHoldRelease gives a suspected keyboard reset a short window to
-// reassert the held chord. The deadline runs independently of microphone
-// audio. The callback uses StopIfWatcher so it can only stop this take.
-func (c *RecordingController) DeferHoldRelease(delay time.Duration, onRelease func(sessionID, watcherGen uint64)) bool {
-	if c == nil || delay <= 0 || onRelease == nil {
+// LatchHold keeps a hold-to-talk take running after a key-up the keyboard
+// made up: a wireless keyboard that wakes from sleep reports every held key as
+// released about 0.9 s into the hold, and never reports the keys again while
+// the person keeps holding them. The key-up is therefore no evidence that the
+// person stopped, so the take ends on what they do instead: silence after
+// speech, or leadIn when they have not started speaking yet. The host ends it
+// earlier when the chord returns (ReattachHold) and lets go, or when any other
+// key shows that the hand has left the chord (HoldLatched). The session's
+// MaxDuration still applies. onRelease receives the identity StopIfWatcher
+// checks, so it can only stop this take.
+//
+// It returns false when nothing is recording or the take is already latched.
+// A collector that cannot observe silence latches without a silence watcher.
+func (c *RecordingController) LatchHold(silence, leadIn time.Duration, onRelease func(sessionID, watcherGen uint64)) bool {
+	if c == nil || silence <= 0 || onRelease == nil {
 		return false
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if !c.recording || c.stopping || c.holdReleaseTimer != nil {
+	if !c.recording || c.stopping || c.holdLatched {
 		return false
 	}
-	c.clearIdleWatcherLocked()
-	sessionID, gen := c.sessionID, c.watcherGen
-	c.holdReleaseTimer = time.AfterFunc(delay, func() { onRelease(sessionID, gen) })
+	c.holdLatched = true
+	c.replaceIdleWatcherLocked(c.sessionID, c.collector, idleLimits{silence: silence, leadIn: max(silence, leadIn), interval: latchedIdleWatchInterval}, onRelease)
 	return true
 }
 
-// ReattachHold cancels the pending release if the chord reappears before
-// its deadline, restoring the hold's regular idle backstop.
+// HoldLatched reports whether the active take outlived a made-up key-up and
+// still waits for its real end (LatchHold).
+func (c *RecordingController) HoldLatched() bool {
+	if c == nil {
+		return false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.recording && !c.stopping && c.holdLatched
+}
+
+// ReattachHold returns a latched take to its key when the chord is pressed
+// again, restoring the hold's regular idle backstop.
 func (c *RecordingController) ReattachHold(timeout time.Duration, onTimeout func(sessionID, watcherGen uint64)) bool {
 	if c == nil {
 		return false
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if !c.recording || c.stopping || c.holdReleaseTimer == nil || !c.holdReleaseTimer.Stop() {
+	if !c.recording || c.stopping || !c.holdLatched {
 		return false
 	}
-	c.holdReleaseTimer = nil
-	c.replaceIdleWatcherLocked(c.sessionID, c.collector, timeout, onTimeout)
+	c.holdLatched = false
+	c.replaceIdleWatcherLocked(c.sessionID, c.collector, idleLimits{silence: timeout}, onTimeout)
 	return true
 }
 
@@ -280,17 +304,33 @@ func (c *RecordingController) clearIdleWatcherLocked() {
 
 func (c *RecordingController) clearStopWatchersLocked() {
 	c.clearIdleWatcherLocked()
-	if c.holdReleaseTimer != nil {
-		c.holdReleaseTimer.Stop()
-		c.holdReleaseTimer = nil
-	}
+	c.holdLatched = false
 	c.stopMaxDurationTimerLocked()
 }
 
+// idleLimits is how long an idle watcher lets a take stay silent.
+type idleLimits struct {
+	// silence ends the take once it has been silent this long.
+	silence time.Duration
+	// leadIn, when set, applies instead of silence until the watcher has seen
+	// speech: a person who pauses before the first word is not finished.
+	leadIn time.Duration
+	// interval overrides the controller's poll interval when shorter.
+	interval time.Duration
+}
+
+// at returns the limit that applies now.
+func (l idleLimits) at(spoken bool) time.Duration {
+	if l.leadIn > 0 && !spoken {
+		return l.leadIn
+	}
+	return l.silence
+}
+
 // replaceIdleWatcherLocked replaces the active silence watcher while holding c.mu.
-func (c *RecordingController) replaceIdleWatcherLocked(sessionID uint64, collector speechkit.SegmentCollector, timeout time.Duration, callback func(sessionID, watcherGen uint64)) bool {
+func (c *RecordingController) replaceIdleWatcherLocked(sessionID uint64, collector speechkit.SegmentCollector, limits idleLimits, callback func(sessionID, watcherGen uint64)) bool {
 	c.clearIdleWatcherLocked()
-	if collector == nil || timeout <= 0 || callback == nil {
+	if collector == nil || limits.silence <= 0 || callback == nil {
 		return false
 	}
 	gen := c.watcherGen
@@ -298,16 +338,19 @@ func (c *RecordingController) replaceIdleWatcherLocked(sessionID uint64, collect
 	if interval <= 0 {
 		interval = defaultIdleWatchInterval
 	}
+	if limits.interval > 0 && limits.interval < interval {
+		interval = limits.interval
+	}
 	switch observer := collector.(type) {
 	case speechkit.AudioIdleObserver:
 		done := make(chan struct{})
 		c.idleWatcherCh = done
-		c.spawnAudioIdleWatcher(done, sessionID, gen, observer, timeout, interval, callback)
+		c.spawnAudioIdleWatcher(done, sessionID, gen, observer, limits, interval, callback)
 		return true
 	case speechkit.IdleObserver:
 		done := make(chan struct{})
 		c.idleWatcherCh = done
-		c.spawnIdleWatcher(done, sessionID, gen, observer, timeout, interval, callback)
+		c.spawnIdleWatcher(done, sessionID, gen, observer, limits, interval, callback)
 		return true
 	default:
 		return false
@@ -353,9 +396,10 @@ func (c *RecordingController) stopMaxDurationTimerLocked() {
 }
 
 // spawnIdleWatcher runs a goroutine that polls observer.IdleSince() every
-// interval and fires callback once the gap to time.Now exceeds timeout. The
+// interval and fires callback once the gap to time.Now exceeds the limit. The
 // watcher exits when done is closed or when it has already fired.
-func (c *RecordingController) spawnIdleWatcher(done chan struct{}, sessionID, gen uint64, observer speechkit.IdleObserver, timeout, interval time.Duration, callback func(sessionID, watcherGen uint64)) {
+func (c *RecordingController) spawnIdleWatcher(done chan struct{}, sessionID, gen uint64, observer speechkit.IdleObserver, limits idleLimits, interval time.Duration, callback func(sessionID, watcherGen uint64)) {
+	spoken := observer.IdleSince().IsZero()
 	go func() {
 		ticker := time.NewTicker(interval)
 		defer ticker.Stop()
@@ -371,7 +415,12 @@ func (c *RecordingController) spawnIdleWatcher(done chan struct{}, sessionID, ge
 					return
 				}
 				idleSince := observer.IdleSince()
-				if idleSince.IsZero() || c.clockNow().Sub(idleSince) < timeout {
+				if idleSince.IsZero() {
+					spoken = true
+					continue
+				}
+				limit := limits.at(spoken)
+				if c.clockNow().Sub(idleSince) < limit {
 					continue
 				}
 				c.mu.Lock()
@@ -381,7 +430,7 @@ func (c *RecordingController) spawnIdleWatcher(done chan struct{}, sessionID, ge
 				}
 				c.idleWatcherCh = nil
 				c.mu.Unlock()
-				c.onLog(fmt.Sprintf("Silence timeout reached (%.1fs) — auto-stopping dictate.", timeout.Seconds()), "info")
+				c.onLog(fmt.Sprintf("Silence timeout reached (%.1fs) — auto-stopping dictate.", limit.Seconds()), "info")
 				callback(sessionID, gen)
 				return
 			}
@@ -391,17 +440,22 @@ func (c *RecordingController) spawnIdleWatcher(done chan struct{}, sessionID, ge
 
 // spawnAudioIdleWatcher is the audio-anchored variant of spawnIdleWatcher:
 // it polls observer.IdleAudio() and fires callback once the *processed
-// audio* has been silent for timeout. Because silence only accumulates
+// audio* has been silent for the limit. Because silence only accumulates
 // while frames actually flow, a CPU-starvation delivery stall freezes the
 // countdown instead of auto-stopping mid-dictation. A dead-capture
 // backstop still terminates the session when no frames arrive at all for
-// max(timeout, deadCaptureBackstopFloor).
-func (c *RecordingController) spawnAudioIdleWatcher(done chan struct{}, sessionID, gen uint64, observer speechkit.AudioIdleObserver, timeout, interval time.Duration, callback func(sessionID, watcherGen uint64)) {
-	backstop := timeout
+// max(silence limit, deadCaptureBackstopFloor).
+func (c *RecordingController) spawnAudioIdleWatcher(done chan struct{}, sessionID, gen uint64, observer speechkit.AudioIdleObserver, limits idleLimits, interval time.Duration, callback func(sessionID, watcherGen uint64)) {
+	backstop := limits.silence
 	if backstop < deadCaptureBackstopFloor {
 		backstop = deadCaptureBackstopFloor
 	}
 	watcherStart := c.clockNow()
+	// Speech is seen as the silence counter at zero, or falling between two
+	// polls when a short utterance fits in between. Before the first frame the
+	// counter is zero as well: nothing was said yet.
+	lastSilence, firstFrame := observer.IdleAudio()
+	spoken := lastSilence == 0 && !firstFrame.IsZero()
 
 	go func() {
 		ticker := time.NewTicker(interval)
@@ -419,12 +473,15 @@ func (c *RecordingController) spawnAudioIdleWatcher(done chan struct{}, sessionI
 				}
 				now := c.clockNow()
 				silence, lastFrame := observer.IdleAudio()
+				spoken = spoken || (!lastFrame.IsZero() && (silence == 0 || silence < lastSilence))
+				lastSilence = silence
+				limit := limits.at(spoken)
 				fire := false
 				reason := ""
 				level := "info"
 				switch {
-				case silence >= timeout:
-					reason = fmt.Sprintf("Silence timeout reached (%.1fs audio silence, limit %.1fs) — auto-stopping dictate.", silence.Seconds(), timeout.Seconds())
+				case silence >= limit:
+					reason = fmt.Sprintf("Silence timeout reached (%.1fs audio silence, limit %.1fs) — auto-stopping dictate.", silence.Seconds(), limit.Seconds())
 					fire = true
 				case lastFrame.IsZero() && now.Sub(watcherStart) >= backstop:
 					// Capture never delivered a single frame — dead device.

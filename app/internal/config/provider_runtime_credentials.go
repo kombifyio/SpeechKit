@@ -38,7 +38,7 @@ func NormalizeProviderCredentialTarget(target string) string {
 	}
 	provider := catalog.NormalizeProviderID(target)
 	switch provider {
-	case "openai", "groq", "google", "deepgram", "assemblyai", "huggingface", "openrouter", "cloudflare", "foundry", "xai":
+	case "openai", "groq", "google", "deepgram", "assemblyai", "huggingface", "openrouter", "cloudflare", "foundry", "xai", "mistral":
 		return provider
 	case "gpt-live":
 		return "openai"
@@ -74,6 +74,7 @@ func ProviderCredentialTargets() []string {
 		"cloudflare",
 		"foundry",
 		"xai",
+		"mistral",
 	}
 }
 
@@ -128,6 +129,11 @@ func ProviderCredentialEnvName(cfg *Config, target string) string {
 			return strings.TrimSpace(cfg.Providers.XAI.APIKeyEnv)
 		}
 		return XAIAPIKeyEnv
+	case "mistral":
+		if cfg != nil && strings.TrimSpace(cfg.Providers.Mistral.APIKeyEnv) != "" {
+			return strings.TrimSpace(cfg.Providers.Mistral.APIKeyEnv)
+		}
+		return MistralAPIKeyEnv
 	default:
 		return ""
 	}
@@ -161,6 +167,8 @@ func SetProviderCredentialEnvName(cfg *Config, target, envName string) error {
 		cfg.Providers.Foundry.APIKeyEnv = envName
 	case "xai":
 		cfg.Providers.XAI.APIKeyEnv = envName
+	case "mistral":
+		cfg.Providers.Mistral.APIKeyEnv = envName
 	default:
 		return fmt.Errorf("%w %q", ErrUnsupportedProvider, target)
 	}

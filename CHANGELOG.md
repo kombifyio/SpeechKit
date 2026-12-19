@@ -13,14 +13,28 @@ IDs, source paths, and other maintainer-only vocabulary.
 
 ### Changed
 
+- A tap on the assistant of a Box opens the Voice Agent, which keeps listening
+  until you end the conversation. A wake word opens Assist: a quick answer, at
+  most three rounds. Say "let's talk" to turn it into a conversation.
+
+- Dictation and the Voice Agent know the names of your household: the people,
+  rooms, floors and devices you keep in kombify. They are recognised as written
+  there, next to your own vocabulary and the kombify terms.
+
 - The Windows Companion has its own Start menu entry (kombify > Companion), so
   Windows search finds it and starts it without opening a kombify app first.
   Starting it while it already runs brings Kubi to the front.
 
-- Opt-in Gemini Live voice sessions now default to **Gemini 4 Live**
-  (`gemini-4-live`) and live translation sessions to **Gemini 4 Live Translate**
+- Opt-in Gemini voice sessions now use **Gemini Live 1** (`gemini-live-1`),
+  Google's newest voice model, which finishes multi-step requests more reliably
+  and keeps its voice in long conversations. Your words and names now steer its
+  speech recognition too. Gemini dictation moves to **Gemini Transcribe 1**, and
+  Microsoft dictation to **MAI-Transcribe-2.5** (65 languages). Saved settings
+  move over by themselves.
+
+- Live translation sessions default to **Gemini 4 Live Translate**
   (`gemini-4-live-translate`), with automatic migration for saved Gemini 3.8
-  Live and Gemini 3.5 Live Translate configurations. Gemini 4 Live unifies fast
+  Live and Gemini 3.5 Live Translate configurations. Gemini Live unifies fast
   dialogue and configurable reasoning (`thinking_level` low, medium, or high)
   on one model, adds in-place instruction and tool updates without reconnecting,
   supports proactive audio/video and video frame streaming, and exposes target
@@ -37,6 +51,28 @@ IDs, source paths, and other maintainer-only vocabulary.
   decoration, startup visibility, and polling/animation suspension on hide.
 
 ### Fixed
+
+- A voice session no longer ends because one provider fails. Every cloud voice
+  has a replacement that takes over in the same conversation and answers what
+  you just said, and a provider that stays silent while connecting is given up
+  after six seconds.
+
+- The Companion answers spoken requests with your data, memory and devices
+  again. Its answers were refused, and a Box ended the turn after a few seconds.
+
+- Assist stops when you are done. After "thanks", "no", "that's all" or "stop"
+  the assistant no longer asks another question, and it no longer offers more
+  help at the end of every answer.
+
+- Wake words are recognised more reliably from across the room, and a Box no
+  longer chimes or lights up by itself: a doubtful hit is checked silently
+  first. What you say meanwhile is kept.
+
+- The first dictation after a pause is no longer cut off after one to two
+  seconds. A wireless keyboard that wakes from sleep reports the held shortcut
+  as released although you still hold it; SpeechKit and the Windows Companion
+  now keep recording until you stop speaking, press another key, or press the
+  shortcut again and let go.
 
 - The Windows Companion no longer accepts Ctrl plus a single letter (such as
   Ctrl+S or Ctrl+Z) as one of its shortcuts, and does not bind one that is
@@ -174,6 +210,12 @@ Developers can use the stable SDK independently of experimental integrations.
 Experimental integrations use a separate module. Voice agents now recognize
 their adapter names when resolving supported options. Command-line and MCP
 behavior is unchanged.
+
+## 0.83.14 (2026-12-19)
+
+### Bug Fixes
+
+* **voice:** the Companion answers again, dictation is not cut off, and no provider ends a session
 
 ## 0.83.13 (2026-12-18)
 

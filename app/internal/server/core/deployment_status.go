@@ -93,6 +93,9 @@ func deploymentStatusSnapshot(app *App) map[string]any {
 			"xai": map[string]any{
 				"api_key": providerEnvStatus(cfg, "xai"),
 			},
+			"mistral": map[string]any{
+				"api_key": providerEnvStatus(cfg, "mistral"),
+			},
 			"deepgram": map[string]any{
 				"api_key": providerEnvStatus(cfg, "deepgram"),
 			},

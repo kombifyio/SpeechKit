@@ -245,6 +245,7 @@ func activeServerCredentialSettings(cfg *config.Config) config.ServerCredentialS
 		HuggingFace: activeCredential(cfg.HuggingFace.Enabled, config.ProviderCredentialEnvName(cfg, "huggingface")),
 		OpenRouter:  activeCredential(cfg.Providers.OpenRouter.Enabled, config.ProviderCredentialEnvName(cfg, "openrouter")),
 		XAI:         activeCredential(cfg.Providers.XAI.Enabled, config.ProviderCredentialEnvName(cfg, "xai")),
+		Mistral:     activeCredential(cfg.Providers.Mistral.Enabled, config.ProviderCredentialEnvName(cfg, "mistral")),
 	}
 }
 

@@ -205,6 +205,12 @@ var providerRegistry = map[string]providerDescriptor{
 			return provider, nil
 		},
 	},
+	"mistral": {
+		Name: "mistral",
+		Build: func(spec BuildSpec) (stt.STTProvider, error) {
+			return openaicompat.NewMistral(openaicompat.Options{BaseURL: spec.BaseURL, APIKey: spec.APIKey, Model: spec.ModelID}), nil
+		},
+	},
 	"assemblyai": {
 		Name: "assemblyai",
 		Build: func(spec BuildSpec) (stt.STTProvider, error) {
@@ -353,6 +359,16 @@ type (
 		Model  string
 	}
 
+	// MistralOpts configures the Mistral AI (Voxtral) transcription provider.
+	// Model defaults to "voxtral-mini-transcribe-3" and BaseURL to the EU
+	// endpoint "https://api.eu.mistral.ai"; under the EU data profile any other
+	// BaseURL is refused.
+	MistralOpts struct {
+		APIKey  string
+		Model   string
+		BaseURL string
+	}
+
 	// GoogleOpts configures the opt-in Google Cloud Speech-to-Text provider
 	// (bring your own key). Model defaults to "latest_long" when empty; a
 	// Gemini Transcribe model (see IsGeminiTranscribeModel) builds the Gemini
@@ -422,7 +438,7 @@ type (
 	// resource's Azure Speech surface (MAI-Transcribe fast transcription).
 	// Host is the Speech custom domain derived from the project endpoint
 	// (myresource.cognitiveservices.azure.com); Model defaults to
-	// "MAI-Transcribe-2". The provider reports the shared "foundry" id, so a
+	// "MAI-Transcribe-2.5". The provider reports the shared "foundry" id, so a
 	// host enables either FoundryOpts or FoundrySpeechOpts, not both.
 	FoundrySpeechOpts struct {
 		APIKey string
@@ -473,6 +489,7 @@ type EnabledProviders struct {
 	OpenAI      *OpenAIOpts
 	Deepgram    *DeepgramOpts
 	AssemblyAI  *AssemblyAIOpts
+	Mistral     *MistralOpts
 	Google      *GoogleOpts
 	Foundry     *FoundryOpts
 	// FoundrySpeech routes Foundry dictation to Azure Speech (MAI-Transcribe)
@@ -492,7 +509,7 @@ type EnabledProviders struct {
 // BuildRouter is the single source of truth for assembling an STT router from
 // a set of enabled providers: it constructs each enabled provider in a stable
 // order (cloud fallback order: HuggingFace, OpenRouter, VPS, Ollama, Groq,
-// OpenAI, Deepgram, AssemblyAI, Google, Foundry, xAI, then Extra), applies optional
+// OpenAI, Deepgram, AssemblyAI, Mistral, Google, Foundry, xAI, then Extra), applies optional
 // model_selection pinning, and returns the router plus human-readable notes.
 // ok is false (router nil) when nothing is enabled.
 func BuildRouter(cfg RouterConfig, enabled EnabledProviders) (router *stt.Router, ok bool, notes []string) {
@@ -578,6 +595,11 @@ func BuildRouter(cfg RouterConfig, enabled EnabledProviders) (router *stt.Router
 		}
 		cloud = append(cloud, p)
 		notes = append(notes, "STT: AssemblyAI registered (models="+strings.Join(p.Models, ",")+")")
+	}
+	if o := enabled.Mistral; o != nil {
+		p := openaicompat.NewMistral(openaicompat.Options{BaseURL: o.BaseURL, APIKey: o.APIKey, Model: o.Model})
+		cloud = append(cloud, p)
+		notes = append(notes, "STT: Mistral registered (model="+p.Model+")")
 	}
 	if o := enabled.Google; o != nil && IsGeminiTranscribeModel(o.Model) {
 		cloud = append(cloud, geminitranscribe.New(geminitranscribe.Options{APIKey: o.APIKey, Model: o.Model, Vertex: o.GeminiVertex}))

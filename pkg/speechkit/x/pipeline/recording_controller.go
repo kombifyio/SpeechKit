@@ -65,11 +65,14 @@ type RecordingController struct {
 
 	// pcmMu serializes capture callbacks with stream adoption. Buffered audio
 	// must reach the provider before the first frame captured after its dial.
-	pcmMu            sync.Mutex
-	mu               sync.Mutex
-	recording        bool
-	stopping         bool
-	holdReleaseTimer *time.Timer
+	pcmMu     sync.Mutex
+	mu        sync.Mutex
+	recording bool
+	stopping  bool
+	// holdLatched is true while a hold-to-talk take outlives a key-up the
+	// keyboard made up (LatchHold); only its own watcher, the returning chord
+	// or a stop ends it.
+	holdLatched      bool
 	sessionID        uint64
 	watcherGen       uint64
 	startedAt        time.Time

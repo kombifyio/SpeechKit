@@ -417,7 +417,11 @@ func (a *StreamAdapter) startSegment(ctx context.Context, id uint64, start Strea
 			// The signed vocabulary preference captured at session mint.
 			segCtx = internalcustomize.WithVocabularyRef(segCtx, a.Session.VoicePrefs.Vocabulary)
 		}
-		request, rules := a.Customization.applyCustomizationHints(segCtx, stt.TranscribeOptionsFromStream(streamOpts))
+		segOpts := stt.TranscribeOptionsFromStream(streamOpts)
+		if a.Session != nil {
+			segOpts.VocabularyHints.Keyterms = mergeKeyterms(a.Session.VoiceAgentBinding.KnowledgeKeyterms, segOpts.VocabularyHints.Keyterms)
+		}
+		request, rules := a.Customization.applyCustomizationHints(segCtx, segOpts)
 		replacements = rules
 		streamOpts = request.DictationStreamOptions(streamOpts)
 	}

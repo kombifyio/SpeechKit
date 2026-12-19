@@ -146,6 +146,7 @@ func buildVoiceAgentHandler(ctx context.Context, cfg *config.Config, app *App) (
 		Providers:          factories,
 		DefaultProvider:    defaultProvider,
 		FailoverProvider:   ProviderDeepgram,
+		SecondFailover:     ProviderOpenAI,
 		Persona:            resolver,
 		PublicURL:          cfg.Server.PublicURL,
 		AllowedOrigins:     cfg.Server.CORSAllowedOrigins,
@@ -270,10 +271,8 @@ func buildWakeVerifier(ctx context.Context, cfg *config.Config) vsserver.WakeVer
 	provider.WordTimestamps = true
 	go superviseLocalWakeSTT(ctx, provider, model)
 	phrases := vsserver.DefaultLocalWakePhrases()
-	// The product phrases and the deployment's spellings, codes and weak
-	// words add to the built-in ones. The deployment's confirm_codes are not
-	// merged: they only hold for the cloud pass, where a second, unbiased
-	// transcription must agree.
+	// The product phrases and the deployment's spellings, patterns, codes and
+	// weak words add to the built-in ones.
 	for id, ph := range productWakePhrases() {
 		merged := phrases[id]
 		merged.Cores = append(merged.Cores, ph.Cores...)
@@ -287,6 +286,7 @@ func buildWakeVerifier(ctx context.Context, cfg *config.Config) vsserver.WakeVer
 		merged.Cores = append(merged.Cores, ph.Cores...)
 		merged.Weak = append(merged.Weak, ph.Weak...)
 		merged.Codes = append(merged.Codes, ph.Codes...)
+		merged.Heard = vsserver.CompileWakeHeard(id, ph.HeardAs)
 		phrases[id] = merged
 	}
 	return vsserver.NewLocalWakeVerifier(provider, phrases, cloud)
@@ -380,7 +380,7 @@ func buildCloudWakeVerifier(cfg *config.Config) vsserver.WakeVerifier {
 	p.NoStore = true
 	phrases := make(map[string]vsserver.WakePhrase, len(cfg.VoiceAgent.Wake.Phrases))
 	for id, ph := range cfg.VoiceAgent.Wake.Phrases {
-		phrases[id] = vsserver.WakePhrase{Cores: ph.Cores, Confirm: ph.Confirm, ConfirmCodes: ph.ConfirmCodes}
+		phrases[id] = vsserver.WakePhrase{Cores: ph.Cores, Heard: vsserver.CompileWakeHeard(id, ph.HeardAs)}
 	}
 	return vsserver.NewSTTWakeVerifier(p, phrases, cfg.VoiceAgent.Wake.Keyterms)
 }
@@ -461,7 +461,7 @@ func buildProviderFactory(ctx context.Context, cfg *config.Config, app *App, pro
 		if apiKey == "" {
 			status = "degraded: no OpenAI API key; gpt-realtime-2 sessions will fail at upgrade"
 		}
-		return &openaiProviderFactory{}, status, nil
+		return &openaiProviderFactory{cfg: cfg}, status, nil
 
 	case ProviderGPTLive:
 		apiKey := resolveRealtimeAPIKey(cfg, provider)

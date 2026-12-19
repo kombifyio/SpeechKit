@@ -62,10 +62,11 @@ const (
 	MsgError            = "error"
 	MsgSessionEnd       = "session_end"
 	MsgPong             = "pong"
-	// MsgWakeVerified answers a start frame that carries a wake candidate,
-	// before any provider connects. A wake candidate is
-	// never dropped, so the server no longer sends wake_rejected.
+	// MsgWakeVerified answers a start frame that carries a wake candidate:
+	// the session goes on. MsgWakeRejected answers only a silent candidate
+	// without the phrase: the session ends and the device stays idle.
 	MsgWakeVerified = "wake_verified"
+	MsgWakeRejected = "wake_rejected"
 )
 
 // Provider-neutral event types surfaced on JSON frames as event_type and
@@ -138,11 +139,12 @@ type StartFrame struct {
 	// Wake marks a session a device opened on a wake word candidate. The
 	// device runs its detector at a low cutoff and sends its pre-roll and
 	// the following speech as soon as the server reports state "verifying";
-	// the server checks the phrase on that audio before any provider
-	// connects and answers wake_verified. The device already cued listening,
-	// so the session always continues: the check only
-	// cuts a matched phrase off the audio the provider hears. Ignored for
-	// LiveKit media and on servers without a wake verifier.
+	// the server looks for the phrase in that audio. A device that cued
+	// listening gets wake_verified and the session always continues: the
+	// check only cuts a matched phrase off the audio the provider hears. A
+	// silent candidate is cued by wake_verified and ends with wake_rejected
+	// when the phrase is missing. Ignored for LiveKit media and on servers
+	// without a wake verifier.
 	Wake *WakeCandidate `json:"wake,omitempty"`
 }
 
@@ -156,13 +158,19 @@ type WakeCandidate struct {
 	// PrerollMs is how much audio before the detection the device sends
 	// first, so the phrase itself is in the verified audio.
 	PrerollMs int `json:"preroll_ms,omitempty"`
+	// Silent says that the device gave no sign of listening yet. It waits for
+	// the verdict and stays idle when the phrase is missing.
+	Silent bool `json:"silent,omitempty"`
 }
 
-// WakeResultFrame is wake_verified. Phrase is the canonical id of the
-// candidate; clients and routing may act on it.
+// WakeResultFrame is wake_verified or wake_rejected. Phrase is the canonical
+// id of the candidate; clients and routing may act on it.
 type WakeResultFrame struct {
 	Type   string `json:"type"`
 	Phrase string `json:"phrase,omitempty"`
+	// Matched on wake_verified says whether the phrase was found. A device
+	// that tunes its own cutoff learns from it, not from the frame type.
+	Matched *bool `json:"matched,omitempty"`
 }
 
 type ConversationControlStart struct {
@@ -178,11 +186,14 @@ type ConversationControlStart struct {
 // conversation_mode receipts but never a route_switch. Unavailable names the
 // routes the client tried and could not open for this request (only "agent"):
 // this plain session then answers in their place and says so in its first
-// answer, and it offers no switch to them.
+// answer, and it offers no switch to them. Mode "conversation" opens the
+// session as a Voice Agent conversation (the person tapped the assistant);
+// empty or "oneshot" is Assist: single answers, at most three rounds.
 type FrontDoorStart struct {
 	Version     int      `json:"version"`
 	Routes      []string `json:"routes,omitempty"`
 	Unavailable []string `json:"unavailable,omitempty"`
+	Mode        string   `json:"mode,omitempty"`
 }
 
 // ConversationModeFrame invokes the agent-owned command from a client button.
@@ -335,7 +346,7 @@ func ErrorRemediation(code string) string { return errorRemediation[code] }
 type SessionEndFrame struct {
 	Type string `json:"type"` // "session_end"
 	EventFrameFields
-	Reason string `json:"reason"` // "idle" | "go_away" | "client" | "error" | "shutdown" | "max_duration" | "authorization_expired"
+	Reason string `json:"reason"` // "idle" | "go_away" | "client" | "error" | "shutdown" | "max_duration" | "authorization_expired" | "wake_rejected"
 }
 
 type PongFrame struct {

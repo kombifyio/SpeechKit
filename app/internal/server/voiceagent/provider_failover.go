@@ -7,6 +7,7 @@ import (
 	"errors"
 	"log/slog"
 	"sync"
+	"time"
 )
 
 // Errors the wrapper returns when the provider now serving the session cannot
@@ -16,6 +17,7 @@ import (
 var (
 	errToolResponseUnsupported      = errors.New("voiceagent: provider does not accept tool responses")
 	errInstructionUpdateUnsupported = errors.New("voiceagent: provider cannot update its instructions")
+	errMessageInjectionUnsupported  = errors.New("voiceagent: provider has no message queue")
 )
 
 // maxTurnCaptureBytes bounds the caller audio one turn keeps for a failover
@@ -24,13 +26,30 @@ var (
 // session's memory without limit.
 const maxTurnCaptureBytes = 4 << 20
 
-// failoverProviderEligible reports whether a session's resolved provider hands
-// a failure over to the session's FailoverProvider. Gemini Live is the provider
-// whose connect and mid-turn close failures are seen in production (a rejected
-// voice id, a 1007 close, a dropped socket), so it is the one whose failure
-// must not end the session.
-func failoverProviderEligible(provider string) bool {
-	return normalizeProviderName(provider) == "gemini"
+// primaryConnectBudget bounds the first provider's connect when a successor is
+// ready: a silent vendor must leave enough of the session's connect time for
+// the successor to answer the person.
+const primaryConnectBudget = 6 * time.Second
+
+// failoverProviderFor names the provider that takes over from provider, or ""
+// when nothing does. Every provider that runs the conversation on its own
+// socket can drop it, so each one hands over to the deployment's failover
+// provider, and that one to the second. The cascaded pipeline and the
+// registered-agent providers have no vendor socket to lose.
+func (a *Adapter) failoverProviderFor(provider string) string {
+	first, second := normalizeProviderName(a.FailoverProvider), normalizeProviderName(a.SecondFailover)
+	switch provider = normalizeProviderName(provider); provider {
+	case "gemini", "openai", "gpt-live", "xai", "assemblyai", "deepgram":
+		if a.euOnly {
+			// An EU-profile session hands over only to another EU-qualified provider.
+			return a.euProvider("", provider)
+		}
+		if provider != first {
+			return first
+		}
+		return second
+	}
+	return ""
 }
 
 // turnCapture keeps the caller's audio of the current turn until the provider
@@ -132,6 +151,11 @@ type providerFailover struct {
 	// onSwitch reports a successful handover to the adapter (client state
 	// frame, media bridge teardown). It runs after the swap.
 	onSwitch func(ctx context.Context, from, to string)
+	// serves reports whether the successor can serve this session at all; nil
+	// means it can.
+	serves func(LiveConfigFrame) bool
+	// connectBudget overrides primaryConnectBudget.
+	connectBudget time.Duration
 
 	// mu guards the session state below and the decision of who owns an uplink
 	// write. It is never held across a provider write.
@@ -139,6 +163,7 @@ type providerFailover struct {
 	current     LiveProviderAdapter
 	cfg         LiveConfigFrame
 	sessionCtx  context.Context
+	stopPrimary context.CancelFunc
 	handedOver  bool
 	handingOver bool
 	closed      bool
@@ -150,25 +175,55 @@ type providerFailover struct {
 }
 
 func (f *providerFailover) Connect(ctx context.Context, cfg LiveConfigFrame) error {
+	// The provider keeps this context for its background work, so only a stalled
+	// connect or the session's end cancels it.
+	primaryCtx, stopPrimary := context.WithCancel(ctx)
 	f.mu.Lock()
+	if f.closed {
+		f.mu.Unlock()
+		stopPrimary()
+		return context.Canceled
+	}
 	f.cfg = cfg
 	f.sessionCtx = ctx
+	f.stopPrimary = stopPrimary
 	if f.current == nil {
 		f.current = f.primary
 	}
 	f.mu.Unlock()
-	if err := f.primary.Connect(ctx, cfg); err != nil {
-		if ctx.Err() != nil {
-			return err
+	if f.serves != nil && !f.serves(cfg) {
+		// Nobody takes this session over, so its provider gets all the time the
+		// session has to connect.
+		err := f.primary.Connect(primaryCtx, cfg)
+		if err != nil {
+			stopPrimary()
 		}
-		// Nothing was spoken yet, so the session simply starts on the successor
-		// instead of failing at upgrade.
-		if !f.handoff(ctx, err) {
-			return err
-		}
+		return err
+	}
+	budget := f.connectBudget
+	if budget <= 0 {
+		budget = primaryConnectBudget
+	}
+	stalled := time.AfterFunc(budget, stopPrimary)
+	err := f.primary.Connect(primaryCtx, cfg)
+	late := !stalled.Stop() && err == nil
+	if late {
+		// It connected just as its time ran out: the connection lost its context.
+		err = context.DeadlineExceeded
+	}
+	if err == nil {
 		return nil
 	}
-	return nil
+	stopPrimary()
+	// Nothing was spoken yet, so the session simply starts on the successor
+	// instead of failing at upgrade. The handover closes the first provider.
+	if ctx.Err() == nil && f.handoff(ctx, err) {
+		return nil
+	}
+	if late {
+		_ = f.primary.Close()
+	}
+	return err
 }
 
 func (f *providerFailover) SendAudio(chunk []byte) error {
@@ -184,6 +239,13 @@ func (f *providerFailover) SendAudio(chunk []byte) error {
 	f.mu.Unlock()
 
 	f.sendMu.Lock()
+	if f.superseded(live) {
+		// A handover replaced the provider after this chunk was captured, and
+		// its replay carried the chunk: writing it again would repeat it, and
+		// the replaced provider is closing.
+		f.sendMu.Unlock()
+		return nil
+	}
 	err := live.SendAudio(chunk)
 	f.sendMu.Unlock()
 	if err == nil {
@@ -213,6 +275,11 @@ func (f *providerFailover) SendAudioStreamEnd() error {
 	f.mu.Unlock()
 
 	f.sendMu.Lock()
+	if f.superseded(live) {
+		// The replay ends the stream on the successor.
+		f.sendMu.Unlock()
+		return nil
+	}
 	err := live.SendAudioStreamEnd()
 	f.sendMu.Unlock()
 	if err == nil {
@@ -228,11 +295,13 @@ func (f *providerFailover) SendAudioStreamEnd() error {
 }
 
 func (f *providerFailover) SendText(text string) error {
+	// Read under the write lock: the text goes to the provider serving the
+	// session, never to one a handover replaced and is closing.
+	f.sendMu.Lock()
+	defer f.sendMu.Unlock()
 	f.mu.Lock()
 	live := f.current
 	f.mu.Unlock()
-	f.sendMu.Lock()
-	defer f.sendMu.Unlock()
 	return live.SendText(text)
 }
 
@@ -254,6 +323,12 @@ func (f *providerFailover) Receive(ctx context.Context) (*LiveMessage, error) {
 			return nil, err
 		}
 		if !f.handoff(ctx, err) {
+			// A write may have started the handover: this read failed because
+			// the failed provider is closing. Keep reading on the successor
+			// once it serves the session.
+			if f.awaitHandover(ctx) && f.superseded(live) {
+				continue
+			}
 			// No successor this error could be handed to, or the successor
 			// itself failed: the adapter's terminal path, with its failure
 			// notice, ends the session as before.
@@ -269,8 +344,11 @@ func (f *providerFailover) Close() error {
 		return nil
 	}
 	f.closed = true
-	live := f.current
+	live, stopPrimary := f.current, f.stopPrimary
 	f.mu.Unlock()
+	if stopPrimary != nil {
+		defer stopPrimary()
+	}
 	f.sendMu.Lock()
 	defer f.sendMu.Unlock()
 	return live.Close()
@@ -298,7 +376,7 @@ func (f *providerFailover) sessionContext() context.Context {
 // notice as before, and a later failure is never handed over again.
 func (f *providerFailover) handoff(ctx context.Context, cause error) bool {
 	f.mu.Lock()
-	if f.handedOver || f.next == nil || f.closed {
+	if f.handedOver || f.next == nil || f.closed || (f.serves != nil && !f.serves(f.cfg)) {
 		f.mu.Unlock()
 		return false
 	}
@@ -356,7 +434,9 @@ func (f *providerFailover) handoff(ctx context.Context, cause error) bool {
 			break
 		}
 		f.mu.Unlock()
-		replayed += len(chunks)
+		for _, chunk := range chunks {
+			replayed += len(chunk)
+		}
 		var replayErr error
 		for _, chunk := range chunks {
 			if replayErr = next.SendAudio(chunk); replayErr != nil {
@@ -378,14 +458,16 @@ func (f *providerFailover) handoff(ctx context.Context, cause error) bool {
 	f.mu.Unlock()
 	if closed {
 		// Close ran while the replay held the write lock and closed the provider
-		// it saw then; the successor belongs to a session that already ended.
+		// it saw then; the successor belongs to a session that already ended,
+		// and the failed provider is still open.
 		_ = next.Close()
+		_ = previous.Close()
 		return false
 	}
 
-	// Nothing writes to the failed provider any more, and the write lock
-	// ordered the swap against every uplink write, so closing it cannot reach a
-	// dead handle from the media bridge or the read pump.
+	// Nothing writes to the failed provider any more: every uplink write checks
+	// under the write lock whether its provider was replaced, so closing it
+	// cannot reach a dead handle from the media bridge or the read pump.
 	_ = previous.Close()
 	slog.Warn("voiceagent: voice provider failed; the session continues on its failover provider",
 		"from", previous.Name(), "to", next.Name(), "replayed_turn", replayed > 0, "replayed_bytes", replayed, "failed", cause)
@@ -401,6 +483,19 @@ func (f *providerFailover) superseded(provider LiveProviderAdapter) bool {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return provider != f.current
+}
+
+// awaitHandover waits while a handover connects its successor and reports
+// whether it finished before ctx ended.
+func (f *providerFailover) awaitHandover(ctx context.Context) bool {
+	for f.handoverInFlight() {
+		select {
+		case <-ctx.Done():
+			return false
+		case <-time.After(20 * time.Millisecond):
+		}
+	}
+	return true
 }
 
 // handoverInFlight reports whether a handover is connecting its successor now.
@@ -424,8 +519,9 @@ func (f *providerFailover) ServingProvider() string {
 // and the registered-agent wrapper probe after connect are forwarded to the
 // provider that currently serves the session. Capabilities whose meaning a
 // handover would change mid-session — a voice that switches language, an agent
-// message injector — are not forwarded: the session's tool list is fixed at
-// connect, so claiming them here would offer a tool the session never declares.
+// message injector — are forwarded only for a provider that has them
+// (switchingFailover): the session's tool list is fixed at connect, so claiming
+// them here would offer a tool the session never declares.
 
 func (f *providerFailover) SupportsLiveKitTransport() bool {
 	f.mu.Lock()
@@ -503,36 +599,92 @@ func (f *providerFailover) NoteThinkRefusal(code string) {
 	}
 }
 
+// switchingFailover is the handle of a session that starts on a provider with
+// one voice per language and its own message queue (Deepgram).
+type switchingFailover struct{ *providerFailover }
+
+// live is the provider that serves the session, or nil once it ended. The
+// caller holds sendMu, so neither a handover nor Close runs beside its write.
+func (f switchingFailover) live() LiveProviderAdapter {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.closed {
+		return nil
+	}
+	return f.current
+}
+
+// SwitchSpeakLanguage moves the voice to another language. A successor without
+// the capability speaks every language with the voice it has.
+func (f switchingFailover) SwitchSpeakLanguage(ctx context.Context, locale, instruction string) (string, error) {
+	f.sendMu.Lock()
+	defer f.sendMu.Unlock()
+	live := f.live()
+	if live == nil {
+		return "", context.Canceled
+	}
+	if switcher, ok := live.(LiveSpeakLanguageSwitcher); ok {
+		return switcher.SwitchSpeakLanguage(ctx, locale, instruction)
+	}
+	return "", nil
+}
+
+func (f switchingFailover) InjectAgentMessage(text, behavior string) error {
+	f.sendMu.Lock()
+	defer f.sendMu.Unlock()
+	live := f.live()
+	if live == nil {
+		return context.Canceled
+	}
+	if injector, ok := live.(LiveAgentMessageInjector); ok {
+		return injector.InjectAgentMessage(text, behavior)
+	}
+	return errMessageInjectionUnsupported
+}
+
 // ── adapter wiring ──────────────────────────────────────────────────────────
 
 // withProviderFailover wraps provider so that a connect or receive failure
-// hands the session to FailoverProvider instead of ending it (D-2026-12-09-02:
-// a person who speaks is never refused). It wraps only a provider whose
-// failures end voice sessions in production and only when the deployment
-// registered a failover provider with a factory of its own.
+// hands the session to its failover provider (failoverProviderFor) instead of
+// ending it (D-2026-12-09-02: a person who speaks is never refused). It wraps
+// only when the deployment registered that provider with a factory of its own.
 func (a *Adapter) withProviderFailover(provider LiveProviderAdapter, resolved string) LiveProviderAdapter {
-	name := normalizeProviderName(a.FailoverProvider)
-	if provider == nil || name == "" || !failoverProviderEligible(resolved) {
+	name := a.failoverProviderFor(resolved)
+	if provider == nil || name == "" {
 		return provider
 	}
 	factory := a.Providers[name]
 	if factory == nil {
 		return provider
 	}
-	adapt := func(cfg LiveConfigFrame) LiveConfigFrame { return cfg }
-	if adapter, ok := factory.(ProviderConfigAdapter); ok {
-		adapt = adapter.AdaptConfig
-	} else {
-		slog.Warn("voiceagent: failover provider does not adapt the session config; it connects with the failed provider's",
+	adapter, ok := factory.(ProviderConfigAdapter)
+	if !ok {
+		// The session config carries the failed provider's credential and model:
+		// a successor that cannot replace them would receive another vendor's key.
+		slog.Warn("voiceagent: failover provider does not adapt the session config; no failover for this session",
 			"provider", name)
+		return provider
 	}
-	return &providerFailover{
+	adapt := adapter.AdaptConfig
+	failover := &providerFailover{
 		primary:  provider,
 		current:  provider,
 		next:     factory.NewProvider,
 		adapt:    adapt,
 		onSwitch: a.providerSwitched,
 	}
+	if name != "deepgram" {
+		// Only Deepgram takes the person's own model as its think step; any other
+		// successor thinks with its own model. A session that runs on the
+		// person's own model or endpoint never moves to such a provider.
+		failover.serves = func(cfg LiveConfigFrame) bool {
+			return cfg.NativeLLMBaseURL == "" && cfg.DirectEndpoint == nil
+		}
+	}
+	if _, ok := provider.(LiveSpeakLanguageSwitcher); ok {
+		return switchingFailover{failover}
+	}
+	return failover
 }
 
 // providerSwitched tells the client which provider now answers the session and

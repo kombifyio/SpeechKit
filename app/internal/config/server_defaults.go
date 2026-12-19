@@ -369,6 +369,9 @@ func noConfiguredTTSSecret(cfg *Config) bool {
 	if cfg.Providers.XAI.Enabled && cfg.ModelSelection.TTS.NamesProvider("xai") && ProviderCredentialAvailable(cfg, "xai") {
 		return false
 	}
+	if cfg.Providers.Mistral.Enabled && cfg.ModelSelection.TTS.NamesProvider("mistral") && ProviderCredentialAvailable(cfg, "mistral") {
+		return false
+	}
 	// Local engines need no credential.
 	if cfg.TTS.Local.Enabled && strings.TrimSpace(cfg.TTS.Local.URL) != "" {
 		return false

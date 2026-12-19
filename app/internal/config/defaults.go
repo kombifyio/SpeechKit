@@ -326,6 +326,13 @@ func defaults() *Config {
 				TTSVoice:  DefaultXAITTSVoice,
 				APIKeyEnv: XAIAPIKeyEnv, //nolint:gosec // not a credential, field name triggers false positive
 			},
+			Mistral: MistralProviderConfig{
+				APIKeyEnv: MistralAPIKeyEnv,
+				BaseURL:   DefaultMistralBaseURL,
+				STTModel:  DefaultMistralSTTModel,
+				TTSModel:  DefaultMistralTTSModel,
+				TTSVoice:  DefaultMistralTTSVoice,
+			},
 			AssemblyAI: AssemblyAIProviderConfig{
 				APIKeyEnv:              AssemblyAIAPIKeyEnv, //nolint:gosec // not a credential, field name triggers false positive
 				STTModels:              "assemblyai-stt-3-7,universal-2",

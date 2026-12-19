@@ -30,7 +30,7 @@ const (
 	// (verified live 2026-09-04).
 	APIVersion = "2025-10-15"
 	// DefaultModel is the MAI transcription model used when none is configured.
-	DefaultModel = "MAI-Transcribe-2"
+	DefaultModel = "MAI-Transcribe-2.5"
 
 	// providerName is the id the router, preference pinning and option
 	// manifests key on; every Foundry adapter reports it regardless of the
@@ -41,7 +41,8 @@ const (
 	modelsPath        = "speechtotext/models/base"
 	defaultStyle      = "clean"
 	defaultTimestamps = "none"
-	defaultMaxPhrases = 100
+	// MAI-Transcribe-2 accepts 200 keywords, MAI-Transcribe-2.5 10,000 words.
+	defaultMaxPhrases = 200
 	userAgent         = "kombify-SpeechKit"
 
 	// Transcription responses are JSON; word timestamps on a long recording
@@ -61,7 +62,7 @@ type Options struct {
 	// BearerToken, when set, wins over APIKey: it is called per request and
 	// the token rides "Authorization: Bearer". Hosts set it for Entra sign-in.
 	BearerToken speechkit.BearerTokenFunc
-	// Model is "MAI-Transcribe-2" (default) or "MAI-Transcribe-1.5".
+	// Model is "MAI-Transcribe-2.5" (default) or "MAI-Transcribe-2".
 	Model string
 	// Style is "clean" (default; dictation wants readable text) or "verbatim".
 	Style string
@@ -70,7 +71,7 @@ type Options struct {
 	// Diarization enables speaker labels for every request. A request can
 	// also ask for them through TranscribeOpts.Speaker.
 	Diarization bool
-	// MaxPhrases caps the phraseList built from keyterms (default 100).
+	// MaxPhrases caps the phraseList built from keyterms (default 200).
 	MaxPhrases int
 }
 

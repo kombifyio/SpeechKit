@@ -34,6 +34,7 @@ func MigrateRetiredModels(cfg *Config) {
 			&p.AssemblyAI.LLMGatewayUtilityModel, &p.AssemblyAI.LLMGatewayAssistModel, &p.AssemblyAI.LLMGatewayAgentModel,
 		},
 		"foundry-voicelive": {&p.Foundry.VoiceLiveModel},
+		"foundry-speech":    {&p.Foundry.STTDeployment},
 	} {
 		for _, field := range fields {
 			migrateRetiredModelField(provider, field)
@@ -48,10 +49,10 @@ func MigrateRetiredModels(cfg *Config) {
 		}
 	}
 	// Preserve reasoning behavior when an install migrates from the retired
-	// gemini-3.8-live-extended-thinking model to the unified gemini-4-live
+	// gemini-3.8-live-extended-thinking model to the current Gemini Live
 	// model, which defaults to fast mode unless thinking is enabled.
 	if strings.EqualFold(priorVoiceAgentModel, "gemini-3.8-live-extended-thinking") &&
-		strings.EqualFold(strings.TrimSpace(cfg.VoiceAgent.Model), "gemini-4-live") &&
+		strings.EqualFold(strings.TrimSpace(cfg.VoiceAgent.Model), catalog.CurrentModelID("google", priorVoiceAgentModel)) &&
 		!cfg.VoiceAgent.ThinkingEnabled {
 		cfg.VoiceAgent.ThinkingEnabled = true
 		level := strings.ToLower(strings.TrimSpace(cfg.VoiceAgent.ThinkingLevel))

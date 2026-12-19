@@ -276,7 +276,7 @@
       "mode": "dictation",
       "capability": "speaker_diarization",
       "provider": "Microsoft Foundry",
-      "framework_api": "Azure Speech fast transcription /speechtotext/transcriptions:transcribe (enhancedMode MAI-Transcribe-2, diarization)",
+      "framework_api": "Azure Speech fast transcription /speechtotext/transcriptions:transcribe (enhancedMode MAI-Transcribe-2.5, diarization)",
       "local_or_cloud": "cloud",
       "streaming_or_batch": "batch",
       "identification_level": "diarization",

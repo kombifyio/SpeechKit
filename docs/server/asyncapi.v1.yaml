@@ -429,6 +429,12 @@ components:
               type: array
               description: route_switch targets the client can act on; unknown entries are ignored. Without "agent" the session gets mode receipts only.
               items: { type: string }
+            mode:
+              type: string
+              enum: [oneshot, conversation]
+              description: |
+                conversation opens a Voice Agent conversation (the person tapped the assistant). Without it
+                the session is Assist: at most three rounds, then expects_reply is false.
         wake:
           type: object
           required: [phrase]
@@ -437,14 +443,14 @@ components:
             a low cutoff and only nominates a candidate. The server answers
             State "verifying"; the client then sends its pre-roll and the
             following speech as binary audio at once. The server transcribes
-            the first 3 s without provider retention and checks the phrase
-            before any provider connects, then answers WakeResultFrame
-            wake_verified. The device already cued listening, so the session
-            always continues: a matched phrase is cut off the audio replayed
-            to the provider, an unmatched or undecided one is kept, and the
-            check is only logged with the device score. The server never ends
-            a session on the wake check. Ignored for media_transport livekit
-            and by servers without a verifier, which go straight to listening.
+            the first 2 to 3 s without provider retention and answers with a
+            WakeResultFrame. A candidate the device already cued always
+            continues (wake_verified); a matched phrase is cut off the audio
+            replayed to the provider. A silent candidate without the phrase is
+            answered wake_rejected and the session ends with reason
+            wake_rejected. A check that cannot run never ends a session.
+            Ignored for media_transport livekit and by servers without a
+            verifier, which go straight to listening.
           properties:
             phrase:
               type: string
@@ -455,6 +461,9 @@ components:
             preroll_ms:
               type: integer
               description: Audio before the detection that the client sends first.
+            silent:
+              type: boolean
+              description: The device gave no sign of listening yet; it cues on wake_verified and stays idle on wake_rejected.
 
     SpeakerOptions:
       type: object
@@ -919,7 +928,10 @@ components:
       type: object
       required: [type]
       properties:
-        type: { type: string, const: wake_verified }
+        type: { type: string, enum: [wake_verified, wake_rejected] }
         phrase:
           type: string
           description: Canonical phrase id of the candidate.
+        matched:
+          type: boolean
+          description: On wake_verified, whether the phrase was found in the audio.

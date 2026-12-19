@@ -9,8 +9,44 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
+	"github.com/kombifyio/SpeechKit/pkg/speechkit/netsec"
 	"github.com/kombifyio/SpeechKit/pkg/speechkit/voiceagent/live"
 )
+
+// agentURL is the Voice Agent endpoint of a session. Under the EU data profile
+// it is the EU endpoint, where Deepgram routes its managed OpenAI and Google
+// think models through their EU infrastructure. Other managed think providers
+// have no EU route there, and a bring-your-own think endpoint has no regional
+// guarantee, so such a session is refused.
+func (p *Provider) agentURL(ctx context.Context) (string, error) {
+	if !netsec.DataProfileEU(ctx) {
+		return deepgramAgentURL, nil
+	}
+	if err := netsec.EUVoiceProfileError(ctx); err != nil {
+		return "", err
+	}
+	route, err := p.thinkRoute()
+	if err != nil {
+		return "", err
+	}
+	if strings.TrimSpace(p.ThinkEndpointURL) != "" {
+		return "", fmt.Errorf("a bring-your-own think endpoint has no EU route")
+	}
+	if !DeepgramEUThinkProvider(route.provider) {
+		return "", fmt.Errorf("think provider %q has no EU route", route.provider)
+	}
+	return deepgramAgentEUURL, nil
+}
+
+// DeepgramEUThinkProvider reports whether Deepgram serves a managed think
+// provider type through EU infrastructure on its EU endpoint.
+func DeepgramEUThinkProvider(provider string) bool {
+	switch strings.ToLower(strings.TrimSpace(provider)) {
+	case "open_ai", "google":
+		return true
+	}
+	return false
+}
 
 // Connect dials the Deepgram Voice Agent WebSocket and sends the initial
 // Settings message describing listen/think/speak and the audio formats. The
@@ -24,9 +60,18 @@ func (p *Provider) Connect(ctx context.Context, cfg live.LiveConfig) error {
 		return fmt.Errorf("deepgram agent: %w", err)
 	}
 
+	agentURL, err := p.agentURL(ctx)
+	if err != nil {
+		return fmt.Errorf("deepgram agent: %w", err)
+	}
 	header := http.Header{}
 	header.Set("Authorization", "Token "+cfg.APIKey)
-	conn, dialResp, err := websocket.Dial(ctx, deepgramAgentURL, &websocket.DialOptions{HTTPHeader: header})
+	dial := &websocket.DialOptions{HTTPHeader: header}
+	if netsec.DataProfileEU(ctx) {
+		// The upgrade must not follow a redirect off the EU host.
+		dial.HTTPClient = netsec.EUVoiceClient(http.DefaultClient)
+	}
+	conn, dialResp, err := websocket.Dial(ctx, agentURL, dial)
 	if dialResp != nil && dialResp.Body != nil {
 		_ = dialResp.Body.Close()
 	}

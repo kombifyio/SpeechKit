@@ -54,7 +54,8 @@ func DefaultProviderAuthRequirement(profile speechkit.ProviderProfile) string {
 	case speechkit.ExecutionModeHFRouted:
 		return ProviderAuthToken
 	case speechkit.ExecutionModeOpenAI, speechkit.ExecutionModeGroq, speechkit.ExecutionModeGoogle, speechkit.ExecutionModeDeepgram,
-		speechkit.ExecutionModeAssemblyAI, speechkit.ExecutionModeOpenRouter, speechkit.ExecutionModeFoundry, speechkit.ExecutionModeXAI:
+		speechkit.ExecutionModeAssemblyAI, speechkit.ExecutionModeOpenRouter, speechkit.ExecutionModeFoundry, speechkit.ExecutionModeXAI,
+		speechkit.ExecutionModeMistral:
 		return ProviderAuthAPIKey
 	default:
 		return ""
@@ -83,7 +84,7 @@ func DefaultProviderTransport(profile speechkit.ProviderProfile) string {
 		return ProviderTransportHTTP
 	case speechkit.ExecutionModeHFRouted, speechkit.ExecutionModeOpenAI, speechkit.ExecutionModeGroq, speechkit.ExecutionModeGoogle,
 		speechkit.ExecutionModeDeepgram, speechkit.ExecutionModeAssemblyAI, speechkit.ExecutionModeOpenRouter, speechkit.ExecutionModeFoundry,
-		speechkit.ExecutionModeXAI:
+		speechkit.ExecutionModeXAI, speechkit.ExecutionModeMistral:
 		return ProviderTransportHTTPS
 	default:
 		return ""

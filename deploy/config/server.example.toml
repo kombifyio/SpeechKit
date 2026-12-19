@@ -264,6 +264,7 @@ realtime_model = "gpt-realtime-2.1"  # Used when [voice_agent].provider = "opena
 # vertex_project              = "my-project"
 # vertex_location             = "eu"
 # vertex_live_model           = "gemini-3.8-live"
+# plan_api_key_env            = "GEMINI_PLAN_API_KEY"   # prepaid key Gemini Live uses before Vertex
 
 # Opt-in bring-your-own-key xAI Grok, never a default. Enabling it makes the
 # Grok Voice Agent switchable; every other surface still needs an explicit

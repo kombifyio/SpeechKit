@@ -8,8 +8,9 @@ import "strings"
 //
 // Provider is a canonical catalog provider id (see [NormalizeProviderID]),
 // plus the adapter-scoped ids "foundry-voicelive" (Voice Live brains, which
-// the service hosts without a deployment) and "assemblyai-llm-gateway" (the
-// AssemblyAI LLM Gateway, whose ids differ from the Gemini API's). Foundry
+// the service hosts without a deployment), "foundry-speech" (the MAI speech
+// models Azure Speech serves without a deployment) and "assemblyai-llm-gateway"
+// (the AssemblyAI LLM Gateway, whose ids differ from the Gemini API's). Foundry
 // deployment names are deliberately absent: they are user-owned names, not
 // model ids, and renaming them would point a config at a deployment that
 // does not exist.
@@ -91,6 +92,15 @@ func retiredModelRows() []ModelRetirement {
 		{Provider: "google", ModelID: modelGemini38Live, Replacement: modelGemini4Live, RetiredAt: "2026-12-02", Reason: retiredReasonSuperseded, SourceURL: "https://ai.google.dev/gemini-api/docs/models/gemini-4-live"},
 		{Provider: "google", ModelID: modelGemini38LiveExtendedThinking, Replacement: modelGemini4Live, RetiredAt: "2026-12-02", Reason: retiredReasonSuperseded, SourceURL: "https://ai.google.dev/gemini-api/docs/models/gemini-4-live"},
 		{Provider: "google", ModelID: modelGemini35LiveTranslatePreview, Replacement: modelGemini4LiveTranslate, RetiredAt: "2026-12-02", Reason: retiredReasonSuperseded, SourceURL: "https://ai.google.dev/gemini-api/docs/models/gemini-4-live-translate"},
+		// 2026-12-16: Gemini Live 1 and Gemini Transcribe 1. The older ids stay
+		// accepted without a shutdown date.
+		{Provider: "google", ModelID: modelGemini4Live, Replacement: modelGeminiLive1, RetiredAt: "2026-12-17", Reason: retiredReasonSuperseded, SourceURL: "https://ai.google.dev/gemini-api/docs/models/gemini-live-1"},
+		{Provider: "google", ModelID: modelGemini35Transcribe, Replacement: modelGeminiTranscribe1, RetiredAt: "2026-12-17", Reason: retiredReasonSuperseded, SourceURL: "https://ai.google.dev/gemini-api/docs/models/gemini-transcribe-1"},
+		{Provider: "google", ModelID: modelGemini35TranscribeLive, Replacement: modelGeminiTranscribeLive1, RetiredAt: "2026-12-17", Reason: retiredReasonSuperseded, SourceURL: "https://ai.google.dev/gemini-api/docs/models/gemini-transcribe-live-1"},
+
+		// Azure Speech serves MAI-Transcribe by model id, not by a user-owned
+		// deployment, so the id can move.
+		{Provider: "foundry-speech", ModelID: modelFoundryMAITranscribe2, Replacement: modelFoundryMAITranscribe25, RetiredAt: "2026-12-17", Reason: retiredReasonSuperseded, SourceURL: "https://learn.microsoft.com/azure/ai-services/speech-service/mai-transcribe"},
 
 		// Groq shut the Llama 3.x text models down on free and developer
 		// tiers on 2026-08-16 and names gpt-oss as the replacements.
@@ -168,6 +178,8 @@ func normalizeRetirementProvider(provider string) string {
 	switch value {
 	case "foundry-voicelive", "voicelive", "voice-live", "foundry-voice-live":
 		return "foundry-voicelive"
+	case "foundry-speech":
+		return "foundry-speech"
 	case "assemblyai-llm-gateway", "assemblyai-gateway", "llm-gateway":
 		return "assemblyai-llm-gateway"
 	default:

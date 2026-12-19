@@ -64,7 +64,7 @@ func delegatedNativeProvider(provider string) bool {
 func applyNativeDelegation(cfg *LiveConfigFrame, provider string) {
 	cfg.NativeClientDelegation = false
 	prompt := "\n\nYou are the user's Companion. Speak naturally." + replyLanguageRule(cfg.Locale) + spokenLengthRule + " Answer ordinary conversation directly. Only call " + nativeCompanionTool + " when personal account data, memory, homelab/device state or actions are needed. If a tool returns \"" + nativeInterruptedResult + "\", the user interrupted: say nothing and listen."
-	// Gemini 4 Live (with thinking enabled) and legacy extended-thinking Live models reject blocking tools, and Gemini calls non-blocking natively.
+	// Gemini Live (with thinking enabled) and legacy extended-thinking Live models reject blocking tools, and Gemini calls non-blocking natively.
 	behavior := "blocking"
 	if provider == "gemini" {
 		behavior = "non_blocking"
@@ -532,10 +532,11 @@ func (p *registeredNativeProvider) deliverBackground(text string) {
 		return
 	}
 	if injector, ok := p.LiveProviderAdapter.(LiveAgentMessageInjector); ok {
-		if err := injector.InjectAgentMessage(text, "queue"); err != nil {
-			slog.Warn("voiceagent: background result could not be queued", "provider", p.provider)
+		err := injector.InjectAgentMessage(text, "queue")
+		if err == nil {
+			return
 		}
-		return
+		slog.Warn("voiceagent: background result could not be queued; it goes as text", "provider", p.provider, "err", err)
 	}
 	p.bgMu.Lock()
 	if p.vendorSpeaking || p.userSpeaking {

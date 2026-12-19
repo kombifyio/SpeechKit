@@ -15,7 +15,7 @@ package config
 //	wss://<host>/voice-live/realtime                   Voice Live (managed voice agent)
 //	https://<host>/api/projects/<project>/deployments  deployment discovery
 //	https://<resource>.cognitiveservices.azure.com/    Azure Speech: MAI-Voice-2 TTS and
-//	                                                   MAI-Transcribe-2 fast transcription
+//	                                                   MAI-Transcribe-2.5 fast transcription
 //
 // Auth is either the resource key (api-key / Ocp-Apim-Subscription-Key) or a
 // bearer token minted for the signed-in Microsoft identity; see AuthMode.
@@ -33,7 +33,7 @@ import (
 // deployments the portal suggests, and users can override each one.
 //
 // Speech in and out default to the Microsoft models the resource serves
-// without a deployment (MAI-Transcribe-2 and MAI-Voice-2-Flash, both public
+// without a deployment (MAI-Transcribe-2.5 and MAI-Voice-2-Flash, both public
 // preview, verified live 2026-09-05). The OpenAI-route alternatives are
 // gpt-transcribe (the current file transcription model per the Foundry
 // model list) and an OpenAI TTS deployment, both addressed by deployment
@@ -65,7 +65,7 @@ const (
 // resource serves them directly, so the names are model ids and voice short
 // names exactly as Azure Speech spells them.
 const (
-	FoundryMAITranscribeModel            = "MAI-Transcribe-2"
+	FoundryMAITranscribeModel            = "MAI-Transcribe-2.5"
 	FoundryMAIVoiceModel                 = "MAI-Voice-2"
 	FoundryMAIVoiceFlashModel            = "MAI-Voice-2-Flash"
 	DefaultFoundryMAIVoice               = "en-US-Harper:MAI-Voice-2"

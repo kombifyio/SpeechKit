@@ -94,7 +94,7 @@ sealed interface ConnectionProfile {
 
     companion object {
         /** Fallback Gemini Live model ID when the bundled catalog is unavailable in `:domain`. */
-        const val DEFAULT_GEMINI_LIVE_MODEL: String = "gemini-4-live"
+        const val DEFAULT_GEMINI_LIVE_MODEL: String = "gemini-live-1"
     }
 }
 

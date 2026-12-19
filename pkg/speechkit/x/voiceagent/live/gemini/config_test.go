@@ -355,7 +355,7 @@ func TestValidateGeminiLiveConfigRejectsUnsupportedGemini31Features(t *testing.T
 		{
 			name: "proactive video without proactive audio",
 			cfg: live.LiveConfig{
-				Model: "gemini-4-live",
+				Model: "gemini-live-1",
 				Policies: live.LivePolicies{
 					Proactivity: live.ProactivityPolicy{
 						ProactiveVideo: true,
@@ -379,7 +379,7 @@ func TestValidateGeminiLiveConfigRejectsUnsupportedGemini31Features(t *testing.T
 		{
 			name: "blocking tool on gemini 4 live when thinking enabled",
 			cfg: live.LiveConfig{
-				Model: "gemini-4-live",
+				Model: "gemini-live-1",
 				Tools: []live.ToolDefinition{
 					{
 						Name:     "lookup",
@@ -412,8 +412,8 @@ func TestValidateGeminiLiveConfigRejectsUnsupportedGemini31Features(t *testing.T
 
 func TestDefaultGeminiLiveModelResolvesFromCatalog(t *testing.T) {
 	t.Parallel()
-	if got := resolvedGeminiLiveModel(live.LiveConfig{}); got != "gemini-4-live" {
-		t.Fatalf("default resolved model = %q, want gemini-4-live", got)
+	if got := resolvedGeminiLiveModel(live.LiveConfig{}); got != "gemini-live-1" {
+		t.Fatalf("default resolved model = %q, want gemini-live-1", got)
 	}
 }
 
@@ -422,7 +422,7 @@ func TestBuildGemini4LiveConnectConfigUnifiedThinkingAndTools(t *testing.T) {
 
 	t.Run("fast mode omits thinking config and keeps blocking tools", func(t *testing.T) {
 		cfg := live.LiveConfig{
-			Model: "gemini-4-live",
+			Model: "gemini-live-1",
 			Tools: []live.ToolDefinition{
 				{Name: "lookup", Description: "Look up status", Behavior: live.ToolBehaviorBlocking},
 			},
@@ -444,7 +444,7 @@ func TestBuildGemini4LiveConnectConfigUnifiedThinkingAndTools(t *testing.T) {
 
 	t.Run("thinking mode maps level, omits budget, and defaults tools to non-blocking", func(t *testing.T) {
 		cfg := live.LiveConfig{
-			Model: "gemini-4-live",
+			Model: "gemini-live-1",
 			Tools: []live.ToolDefinition{
 				{Name: "search_docs", Description: "Search knowledge base"},
 			},
@@ -482,7 +482,7 @@ func TestBuildGemini4LiveConnectConfigUnifiedThinkingAndTools(t *testing.T) {
 
 	t.Run("proactivity maps proactive audio and video on v1beta without clearing defaults", func(t *testing.T) {
 		cfg := live.LiveConfig{
-			Model: "gemini-4-live",
+			Model: "gemini-live-1",
 			Policies: live.LivePolicies{
 				Proactivity: live.ProactivityPolicy{
 					ProactiveAudio: true,

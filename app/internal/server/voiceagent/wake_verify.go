@@ -2,19 +2,23 @@
 
 package voiceagent
 
-// Two-stage wake word verification before provider start.
-// Devices run their wake word detector at a low cutoff and only nominate a
-// candidate; the start frame carries it and the device sends its pre-roll
-// plus the following speech once the server reports state "verifying". The
-// server transcribes the first seconds (no provider retention) and matches
-// the phrase before any provider connects. A rejected candidate ends the
-// session before Connect, so it settles at zero like any unstarted session.
+// Two-stage wake word check. Devices run their wake word detector at a low
+// cutoff and nominate a candidate; the start frame carries it and the device
+// sends its pre-roll plus the following speech once the server reports state
+// "verifying". The server transcribes the first seconds (no provider
+// retention) and looks for the phrase.
+//
+// A candidate the device already cued (its chime, its light) always goes on;
+// the check then only cuts the phrase off the request. A silent candidate
+// was not cued: the device chimes when wake_verified arrives, and a candidate
+// without the phrase ends unnoticed (wake_rejected).
 
 import (
 	"context"
 	"encoding/json"
 	"errors"
 	"log/slog"
+	"regexp"
 	"strings"
 	"time"
 	"unicode"
@@ -26,8 +30,10 @@ import (
 
 const (
 	wakePCMBytesPerSecond = 16000 * 2
-	// The verdict uses the first 3 s: pre-roll, phrase and the start of the
-	// request. Devices send their buffer at once, so this arrives quickly.
+	// The first look takes 2 s: the pre-roll with the phrase and the first
+	// words after it. Devices send their buffer at once, so it arrives
+	// quickly. Without a match the last look takes 3 s.
+	wakeVerifyFirstBytes = 2 * wakePCMBytesPerSecond
 	wakeVerifyAudioBytes = 3 * wakePCMBytesPerSecond
 	wakeVerifyMinBytes   = wakePCMBytesPerSecond / 2
 	wakeCollectTimeout   = 6 * time.Second
@@ -55,10 +61,13 @@ type WakeVerdict struct {
 	// WakePhrase.Weak). A verifier with a second stage treats it as
 	// undecided.
 	Weak bool
-	// Undecided asks the adapter to collect the cloud window and call the
+	// Undecided asks the adapter to collect the full window and call the
 	// verifier's VerifyWakeCloud: the first pass could not decide.
 	Undecided bool
 }
+
+// Heard reports a decided match.
+func (v WakeVerdict) Heard() bool { return v.Accepted && !v.Undecided }
 
 // wakeStaged is a verifier whose first pass may hand over to a second one
 // that needs more audio. WakeWindowBytes is asked when the audio is
@@ -83,7 +92,7 @@ type sttWakeVerifier struct {
 
 // NewSTTWakeVerifier verifies wake candidates with batch transcriptions of
 // the first seconds and a tolerant phrase match. The transcriber must not
-// retain audio (Deepgram: NoStore). keyterms bias the first pass towards
+// retain audio (Deepgram: NoStore). keyterms bias the recognition towards
 // the deployment's wake words.
 func NewSTTWakeVerifier(t wakeTranscriber, phrases map[string]WakePhrase, keyterms []string) WakeVerifier {
 	if t == nil {
@@ -91,12 +100,9 @@ func NewSTTWakeVerifier(t wakeTranscriber, phrases map[string]WakePhrase, keyter
 	}
 	norm := make(map[string]WakePhrase, len(phrases))
 	for id, p := range phrases {
-		n := WakePhrase{ConfirmCodes: p.ConfirmCodes, Codes: p.Codes, Weak: p.Weak}
+		n := WakePhrase{Codes: p.Codes, Weak: p.Weak, Heard: p.Heard}
 		for _, c := range p.Cores {
 			n.Cores = append(n.Cores, normalizeWakeWord(c))
-		}
-		for _, c := range p.Confirm {
-			n.Confirm = append(n.Confirm, normalizeWakeWord(c))
 		}
 		norm[strings.ToLower(strings.TrimSpace(id))] = n
 	}
@@ -113,12 +119,12 @@ func NewSTTWakeVerifier(t wakeTranscriber, phrases map[string]WakePhrase, keyter
 // five letters or fewer must match exactly; longer ones may differ by
 // about one letter in four.
 //
-// Confirm or ConfirmCodes, when set, must also match in an unbiased
-// transcription, at the same word: keyterm bias spells a coined name
-// reliably but also bends near words onto short names (a prompted "Kubi"
-// turned "Kuba", "Kobe" and "Kuhn" into "Kubi" in the 2026-10-22
-// measurement). ConfirmCodes are Cologne phonetic codes of the unbiased
-// words, for names unbiased recognition cannot spell.
+// Heard lists how recognition writes a coined name when the room is noisy or
+// the speaker is far away: "Kombi frei", "Combi 5" or "Comdifi" for
+// "kombify", "Hey Curry" for "Hey Kubi". Each pattern must cover one to three
+// whole words among the first six (normalized, joined by a space). The device
+// already heard the phrase in the same audio, so the patterns may be wide;
+// they must leave everyday sentences ("Der Kombi fährt wieder") alone.
 //
 // Codes are Cologne phonetic codes accepted like a core, for a recognition
 // that spells the word freely (the on-box Parakeet path takes no bias, so it
@@ -126,15 +132,30 @@ func NewSTTWakeVerifier(t wakeTranscriber, phrases map[string]WakePhrase, keyter
 // single words and joins of up to 9 letters, not longer joins: "come buy
 // five" reaches the same code as "kombify" and must not pass.
 type WakePhrase struct {
-	Cores        []string
-	Confirm      []string
-	ConfirmCodes []string
-	Codes        []string
+	Cores []string
+	Heard []*regexp.Regexp
+	Codes []string
 	// Weak words match only as the very first word of the audio. Recognition
 	// often drops the unstressed end of a coined name ("Kombify" heard as
 	// "Combi"); a real word like "Kombi" is common, so it passes only where
 	// the phrase leads the audio, not anywhere in the first words.
 	Weak []string
+}
+
+// CompileWakeHeard compiles a deployment's heard_as patterns. Each pattern is
+// anchored to whole words here; an invalid one is reported and left out, so a
+// typo never switches the wake check off.
+func CompileWakeHeard(phrase string, patterns []string) []*regexp.Regexp {
+	var out []*regexp.Regexp
+	for _, p := range patterns {
+		re, err := regexp.Compile("^(?:" + p + ")$")
+		if err != nil {
+			slog.Error("voiceagent: wake pattern ignored", "phrase", phrase, "pattern", p, "err", err)
+			continue
+		}
+		out = append(out, re)
+	}
+	return out
 }
 
 // wakeLanguages transcribes in the session language and in Deepgram's
@@ -163,7 +184,25 @@ func (v *sttWakeVerifier) phraseFor(phrase string) (string, WakePhrase) {
 	return id, WakePhrase{Cores: []string{normalizeWakeWord(fields[len(fields)-1])}}
 }
 
+// wakeStageCloud marks a verdict of the cloud recognition.
+const wakeStageCloud = "cloud"
+
+// WakeWindowBytes is the audio of the first look.
+func (v *sttWakeVerifier) WakeWindowBytes() int { return wakeVerifyFirstBytes }
+
+// VerifyWake looks for the phrase in the audio collected so far. Without a
+// match on less than the full window it is undecided.
 func (v *sttWakeVerifier) VerifyWake(ctx context.Context, pcm []byte, phrase, locale string) (WakeVerdict, error) {
+	verdict, err := v.VerifyWakeCloud(ctx, pcm, phrase, locale)
+	if err == nil && !verdict.Accepted && len(pcm) < wakeVerifyAudioBytes {
+		verdict.Undecided = true
+	}
+	return verdict, err
+}
+
+// VerifyWakeCloud decides on the audio it is given: both recognitions run at
+// the same time and the first match counts.
+func (v *sttWakeVerifier) VerifyWakeCloud(ctx context.Context, pcm []byte, phrase, locale string) (WakeVerdict, error) {
 	if len(pcm) > wakeVerifyAudioBytes {
 		pcm = pcm[:wakeVerifyAudioBytes]
 	}
@@ -171,92 +210,47 @@ func (v *sttWakeVerifier) VerifyWake(ctx context.Context, pcm []byte, phrase, lo
 	if len(spec.Cores) == 0 {
 		return WakeVerdict{Phrase: id}, nil
 	}
-	type job struct {
-		confirm bool
-		opts    stt.TranscribeOpts
-	}
-	var jobs []job
-	for _, lang := range wakeLanguages(locale) {
-		jobs = append(jobs, job{opts: stt.TranscribeOpts{Language: lang, Keyterms: v.keyterms}})
-		if len(spec.Confirm) > 0 || len(spec.ConfirmCodes) > 0 {
-			jobs = append(jobs, job{confirm: true, opts: stt.TranscribeOpts{Language: lang}})
-		}
-	}
 	type result struct {
-		confirm bool
-		match   WakeVerdict
-		err     error
+		match WakeVerdict
+		err   error
 	}
-	results := make(chan result, len(jobs))
-	for _, j := range jobs {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	languages := wakeLanguages(locale)
+	results := make(chan result, len(languages))
+	for _, lang := range languages {
 		go func() {
-			res, err := v.stt.Transcribe(ctx, pcm, j.opts)
+			res, err := v.stt.Transcribe(ctx, pcm, stt.TranscribeOpts{Language: lang, Keyterms: v.keyterms})
 			if err == nil && res == nil {
 				err = errors.New("voiceagent: empty wake transcription")
 			}
 			if err != nil {
-				results <- result{confirm: j.confirm, err: err}
+				results <- result{err: err}
 				return
 			}
-			switch {
-			case !j.confirm:
-				results <- result{match: matchWake(id, wakeRule{cores: spec.Cores, fuzzy: true}, res)}
-			default:
-				results <- result{confirm: true, match: matchWake(id, wakeRule{cores: spec.Confirm, codes: spec.ConfirmCodes, fuzzy: true}, res)}
-			}
+			results <- result{match: matchWake(id, wakeRule{cores: spec.Cores, heard: spec.Heard, fuzzy: true}, res)}
 		}()
 	}
-	var heard, confirmed []WakeVerdict
 	var firstErr error
-	answered := 0
-	for range jobs {
+	for range languages {
 		r := <-results
-		switch {
-		case r.err != nil:
+		if r.err != nil {
 			if firstErr == nil {
 				firstErr = r.err
 			}
-		case r.confirm:
-			answered++
-			if r.match.Accepted {
-				confirmed = append(confirmed, r.match)
-			}
-		default:
-			answered++
-			if r.match.Accepted {
-				heard = append(heard, r.match)
-			}
+			continue
+		}
+		if r.match.Accepted {
+			r.match.Stage = wakeStageCloud
+			return r.match, nil
 		}
 	}
-	if answered == 0 {
+	// Without a match, one failed pass leaves the question open: the other
+	// language may be the one that was spoken.
+	if firstErr != nil {
 		return WakeVerdict{}, firstErr
 	}
-	needConfirm := len(spec.Confirm) > 0 || len(spec.ConfirmCodes) > 0
-	for _, h := range heard {
-		if !needConfirm {
-			return h, nil
-		}
-		for _, c := range confirmed {
-			if wakeSameWord(h, c) {
-				return h, nil
-			}
-		}
-	}
-	return WakeVerdict{Phrase: id}, nil
-}
-
-// wakeSameWord requires the biased and the unbiased match to end within
-// half a second: a short word joined with the next one can reach the same
-// phonetic code, but not where the biased transcript heard its match.
-func wakeSameWord(a, b WakeVerdict) bool {
-	if a.TrimBytes == 0 || b.TrimBytes == 0 {
-		return true
-	}
-	d := a.TrimBytes - b.TrimBytes
-	if d < 0 {
-		d = -d
-	}
-	return d <= wakePCMBytesPerSecond/2
+	return WakeVerdict{Phrase: id, Stage: wakeStageCloud}, nil
 }
 
 // normalizeWakeWord lowercases, folds umlauts and drops everything but
@@ -427,6 +421,7 @@ func colognePhonetic(w string) string {
 // distance of a long spelling such as "kombifai".
 type wakeRule struct {
 	cores, codes, weak []string
+	heard              []*regexp.Regexp
 	fuzzy              bool
 	// codeMinLetters is the shortest word a code may match. The local rule sets
 	// 6: "Kampf" has the same Cologne code (4613) as "kombify".
@@ -435,6 +430,15 @@ type wakeRule struct {
 	// sets it: "Kombi wie" joins to "kombiwie", which has the code of
 	// "kombify" (4613).
 	singleWordCodes bool
+}
+
+func wakeHeardMatches(words string, patterns []*regexp.Regexp) bool {
+	for _, re := range patterns {
+		if re.MatchString(words) {
+			return true
+		}
+	}
+	return false
 }
 
 // matchWake looks for one of the rule's cores among the first words of the
@@ -461,13 +465,17 @@ func matchWake(id string, rule wakeRule, res *stt.Result) WakeVerdict {
 	}
 	// The phrase sits at the start of the audio, after the pre-roll; a few
 	// leading words of background speech are tolerated.
-	const searchWords = 8
+	const searchWords, heardWords = 8, 6
 	for start := 0; start < len(words) && start < searchWords; start++ {
 		var joined strings.Builder
+		spaced := ""
 		for n := 1; n <= 3 && start+n <= len(words); n++ {
-			joined.WriteString(words[start+n-1].text)
+			text := words[start+n-1].text
+			joined.WriteString(text)
+			spaced = strings.TrimSpace(spaced + " " + text)
 			codeMatch := (n == 1 || !rule.singleWordCodes) && wakeCodeMatches(joined.String(), codes, rule.codeMinLetters)
-			if !wakeCoreMatches(joined.String(), cores, n > 1, rule.fuzzy) && !codeMatch {
+			if !wakeCoreMatches(joined.String(), cores, n > 1, rule.fuzzy) && !codeMatch &&
+				(start >= heardWords || !wakeHeardMatches(spaced, rule.heard)) {
 				continue
 			}
 			trim := 0
@@ -494,95 +502,101 @@ func matchWake(id string, rule wakeRule, res *stt.Result) WakeVerdict {
 	return WakeVerdict{Phrase: id}
 }
 
-// collectWakeAudio reads uplink audio until the verdict window is full. A
-// stop or audio_end ends it early; other text frames are ignored here.
-func (a *Adapter) collectWakeAudio(ctx context.Context) ([]byte, bool, error) {
-	readCtx, cancel := context.WithTimeout(ctx, wakeCollectTimeout)
-	defer cancel()
-	window := wakeVerifyAudioBytes
-	if w, ok := a.WakeVerifier.(wakeStaged); ok && w.WakeWindowBytes() > 0 {
-		window = w.WakeWindowBytes()
-	}
-	return a.readWakeAudio(readCtx, make([]byte, 0, window+4096), window)
+// wakeUplink is the device audio the check has read so far. ended is set once
+// the device committed the utterance: no more audio follows, and the provider
+// must be told after the replay. stopped means the client ended the session.
+type wakeUplink struct {
+	pcm            []byte
+	ended, stopped bool
 }
 
-// readWakeAudio appends uplink audio to buf until it holds target bytes.
-func (a *Adapter) readWakeAudio(ctx context.Context, buf []byte, target int) ([]byte, bool, error) {
-	for len(buf) < target {
+// collectWakeAudio reads uplink audio until it holds target bytes or the
+// device committed or ended the turn.
+func (a *Adapter) collectWakeAudio(ctx context.Context, in *wakeUplink, target int) error {
+	ctx, cancel := context.WithTimeout(ctx, wakeCollectTimeout)
+	defer cancel()
+	for len(in.pcm) < target && !in.ended && !in.stopped {
 		typ, data, err := a.Conn.Read(ctx)
 		if err != nil {
-			return buf, false, err
+			return err
 		}
 		if typ == websocket.MessageBinary {
-			buf = append(buf, data...)
+			in.pcm = append(in.pcm, data...)
 			continue
 		}
 		var env envelope
-		if json.Unmarshal(data, &env) == nil && (env.Type == MsgStop || env.Type == MsgAudioEnd) {
-			return buf, env.Type == MsgStop, nil
+		if json.Unmarshal(data, &env) == nil {
+			in.ended = env.Type == MsgAudioEnd
+			in.stopped = env.Type == MsgStop
 		}
 	}
-	return buf, false, nil
+	return nil
 }
 
-// verifyWake runs the second stage. The device already cued listening for the
-// candidate (its chime, its light), so the turn is never dropped: the
-// verdict only cuts the matched phrase off the audio
-// the provider hears, and it is logged with the device's score. It returns
-// the audio to replay to the provider after Connect, and false only when the
-// client stopped or its socket broke.
-func (a *Adapter) verifyWake(ctx context.Context, start StartFrame) ([]byte, bool, string) {
+// verifyWake runs the second stage and returns the audio to replay to the
+// provider after Connect. ok is false when the session must end: the client
+// stopped, its socket broke, or a silent candidate does not carry the phrase.
+func (a *Adapter) verifyWake(ctx context.Context, start StartFrame) wakeCheckResult {
 	a.sendJSON(ctx, StateFrame{Type: MsgState, State: "verifying"})
-	audio, stopped, err := a.collectWakeAudio(ctx)
-	if err != nil || stopped {
-		return nil, false, "client"
+	window := wakeVerifyAudioBytes
+	staged, hasStages := a.WakeVerifier.(wakeStaged)
+	if hasStages && staged.WakeWindowBytes() > 0 {
+		window = staged.WakeWindowBytes()
+	}
+	in := &wakeUplink{pcm: make([]byte, 0, wakeVerifyAudioBytes+4096)}
+	if err := a.collectWakeAudio(ctx, in, window); err != nil || in.stopped {
+		return wakeCheckResult{reason: "client"}
 	}
 	began := time.Now()
 	verdict := WakeVerdict{Phrase: start.Wake.Phrase}
-	if len(audio) >= wakeVerifyMinBytes {
+	var err error
+	if len(in.pcm) >= wakeVerifyMinBytes {
 		vctx, cancel := context.WithTimeout(ctx, wakeVerifyTimeout)
-		verdict, err = a.WakeVerifier.VerifyWake(vctx, audio, start.Wake.Phrase, start.Locale)
+		verdict, err = a.WakeVerifier.VerifyWake(vctx, in.pcm, start.Wake.Phrase, start.Locale)
 		cancel()
-		if err == nil && verdict.Undecided {
-			// The first pass could not decide (local pass unavailable, slow,
-			// or a weak word alone): the cloud pass gets its own, longer
-			// window. It only decides whether the phrase is cut off.
-			if staged, ok := a.WakeVerifier.(wakeStaged); ok {
-				if len(audio) < wakeVerifyAudioBytes {
-					rctx, rcancel := context.WithTimeout(ctx, wakeCollectTimeout)
-					var more bool
-					audio, more, err = a.readWakeAudio(rctx, audio, wakeVerifyAudioBytes)
-					rcancel()
-					if err != nil || more {
-						return nil, false, "client"
-					}
-				}
+		if err == nil && verdict.Undecided && hasStages {
+			// The first look could not decide: the last one gets the full
+			// window. The same recognition on the same audio says the same.
+			seen := len(in.pcm)
+			if readErr := a.collectWakeAudio(ctx, in, wakeVerifyAudioBytes); readErr != nil || in.stopped {
+				return wakeCheckResult{reason: "client"}
+			}
+			if len(in.pcm) > seen || verdict.Stage != wakeStageCloud {
 				cctx, ccancel := context.WithTimeout(ctx, wakeVerifyTimeout)
-				verdict, err = staged.VerifyWakeCloud(cctx, audio, start.Wake.Phrase, start.Locale)
+				verdict, err = staged.VerifyWakeCloud(cctx, in.pcm, start.Wake.Phrase, start.Locale)
 				ccancel()
 			}
 		}
 		if err != nil {
 			slog.Warn("voiceagent: wake verification unavailable, the turn goes on without cutting the phrase", "phrase", start.Wake.Phrase, "ms", time.Since(began).Milliseconds(), "err", err)
-			verdict = WakeVerdict{Phrase: start.Wake.Phrase}
+			verdict = WakeVerdict{}
 		}
 	}
-	matched := verdict.Accepted && !verdict.Undecided
 	if verdict.Phrase == "" {
 		verdict.Phrase = start.Wake.Phrase
 	}
-	slog.Info("voiceagent: wake candidate", "phrase", verdict.Phrase, "score", start.Wake.Score, "matched", matched, "ms", time.Since(began).Milliseconds(), "audio_ms", len(audio)*1000/wakePCMBytesPerSecond, "stage", verdict.Stage)
-	a.sendJSON(ctx, WakeResultFrame{Type: MsgWakeVerified, Phrase: verdict.Phrase})
-	if matched && verdict.TrimBytes > 0 && verdict.TrimBytes < len(audio) {
-		audio = audio[verdict.TrimBytes:]
+	matched := verdict.Heard()
+	// A check that could not run never drops speech.
+	rejected := start.Wake.Silent && !matched && err == nil
+	slog.Info("voiceagent: wake candidate", "phrase", verdict.Phrase, "score", start.Wake.Score, "silent", start.Wake.Silent, "matched", matched, "rejected", rejected,
+		"ms", time.Since(began).Milliseconds(), "audio_ms", len(in.pcm)*1000/wakePCMBytesPerSecond, "stage", verdict.Stage)
+	if rejected {
+		a.sendJSON(ctx, WakeResultFrame{Type: MsgWakeRejected, Phrase: verdict.Phrase})
+		return wakeCheckResult{reason: "wake_rejected"}
 	}
-	return audio, true, ""
+	a.sendJSON(ctx, WakeResultFrame{Type: MsgWakeVerified, Phrase: verdict.Phrase, Matched: &matched})
+	if matched && verdict.TrimBytes > 0 && verdict.TrimBytes < len(in.pcm) {
+		in.pcm = in.pcm[verdict.TrimBytes:]
+	}
+	return wakeCheckResult{audio: in.pcm, ended: in.ended, ok: true}
 }
 
 // wakeCheckResult is what verifyWake returned, handed from its goroutine to
 // the session that connects the provider meanwhile (see Adapter.Run).
 type wakeCheckResult struct {
-	audio  []byte
+	audio []byte
+	// ended: the device committed the utterance while the check read it.
+	ended  bool
 	ok     bool
 	reason string
 }

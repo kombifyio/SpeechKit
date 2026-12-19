@@ -90,15 +90,19 @@ export interface StartFrame {
   /**
    * Opt a plain realtime session into spoken mode commands and Companion
    * requests (conversation_mode and route_switch receipts). Older servers
-   * ignore the field; unknown routes are ignored.
+   * ignore the field; unknown routes are ignored. Mode "conversation" opens a
+   * Voice Agent conversation (the person tapped); without it the session is
+   * Assist: single answers, at most three rounds.
    */
-  front_door?: { version: 1; routes?: string[] };
+  front_door?: { version: 1; routes?: string[]; mode?: "oneshot" | "conversation" };
   /**
    * Two-stage wake word: the device's low-cutoff detection. The server
    * answers state "verifying"; send the pre-roll and following speech at
-   * once, then expect wake_verified or wake_rejected.
+   * once, then expect wake_verified or wake_rejected. Set silent when the
+   * device gave no sign of listening yet: only a silent candidate is rejected,
+   * every other one goes on.
    */
-  wake?: { phrase: string; score?: number; preroll_ms?: number };
+  wake?: { phrase: string; score?: number; preroll_ms?: number; silent?: boolean };
 }
 
 export interface ConversationModeFrame {
@@ -321,7 +325,8 @@ export interface SessionEndFrame extends ServerFrameMeta {
 export interface WakeResultFrame {
   type: "wake_verified" | "wake_rejected";
   phrase?: string;
-  reason?: "no_match" | "no_audio";
+  /** On wake_verified: whether the phrase was found in the audio. */
+  matched?: boolean;
 }
 
 export interface PongFrame {

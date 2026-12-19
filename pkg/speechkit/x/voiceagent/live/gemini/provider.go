@@ -10,8 +10,10 @@ package gemini
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"github.com/kombifyio/SpeechKit/pkg/speechkit/internal/logutil"
+	"github.com/kombifyio/SpeechKit/pkg/speechkit/netsec"
 	"github.com/kombifyio/SpeechKit/pkg/speechkit/voiceagent/live"
 	"log/slog"
 	"strings"
@@ -70,7 +72,7 @@ func defaultGeminiLiveModel() string {
 			return model
 		}
 	}
-	return "gemini-4-live"
+	return "gemini-live-1"
 }
 
 // New creates a Gemini Live provider.
@@ -80,9 +82,46 @@ func New() *Provider {
 	}
 }
 
+// openLive opens the Live session and ends with ctx. The genai SDK ignores the
+// context while it dials and waits for the setup answer, so a silent endpoint
+// would hold the caller for good; a session that opens too late is closed.
+func openLive(ctx context.Context, client *genai.Client, model string, cfg *genai.LiveConnectConfig) (*genai.Session, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	type opened struct {
+		session *genai.Session
+		err     error
+	}
+	done := make(chan opened, 1)
+	go func() {
+		session, err := client.Live.Connect(ctx, model, cfg)
+		done <- opened{session, err}
+	}()
+	select {
+	case o := <-done:
+		return o.session, o.err
+	case <-ctx.Done():
+		go func() {
+			if o := <-done; o.err == nil {
+				_ = o.session.Close()
+			}
+		}()
+		return nil, ctx.Err()
+	}
+}
+
 // Connect opens a Gemini Live session for cfg, trying cfg.FallbackModel when
 // the primary model fails to connect. It implements [live.LiveProvider].
 func (g *Provider) Connect(ctx context.Context, cfg live.LiveConfig) error {
+	// Under the EU data profile only Vertex AI in an EU location may serve the
+	// session; the Gemini API transport has no regional guarantee.
+	if err := netsec.EUVoiceProfileError(ctx); err != nil {
+		return fmt.Errorf("gemini live: %w", err)
+	}
+	if netsec.DataProfileEU(ctx) && !g.InEU() {
+		return errors.New("gemini live: the EU data profile needs Vertex AI in an EU location")
+	}
 	requested := resolvedGeminiLiveModel(cfg)
 	cfg = g.withServedModels(cfg)
 	if err := validateGeminiLiveConfig(cfg); err != nil {
@@ -108,7 +147,7 @@ func (g *Provider) Connect(ctx context.Context, cfg live.LiveConfig) error {
 	var lastErr error
 	for i, model := range candidates {
 		connectCfg := buildGeminiLiveConnectConfigForModel(cfg, model)
-		session, err := client.Live.Connect(ctx, model, connectCfg)
+		session, err := openLive(ctx, client, model, connectCfg)
 		if err == nil {
 			connectedCfg := cfg
 			connectedCfg.Model = model
@@ -474,7 +513,7 @@ func (g *Provider) Reconnect(ctx context.Context) error {
 	connectCfg := buildGeminiLiveConnectConfigForModel(*lastCfg, model)
 	connectCfg.SessionResumption = buildGeminiLiveSessionResumptionConfig(resumeHandleValue)
 
-	session, err := client.Live.Connect(ctx, model, connectCfg)
+	session, err := openLive(ctx, client, model, connectCfg)
 	if err != nil {
 		return fmt.Errorf("gemini live: reconnect to %s: %w", model, err)
 	}

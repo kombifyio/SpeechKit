@@ -20,7 +20,7 @@ import (
 
 // LiveModel is Gemini Transcribe's streaming model on the Live API. Live
 // dictation always runs on it; the batch path keeps Provider.Model.
-const LiveModel = "gemini-3.5-transcribe-live"
+const LiveModel = "gemini-transcribe-live-1"
 
 // Wire shape source: the Gemini cookbook quickstart Get_started_transcribe
 // (section "Real-time live streaming transcription") and the google-genai
@@ -136,8 +136,7 @@ func (p *Provider) liveConnectConfig(opts speechkit.DictationStreamOptions) *gen
 }
 
 // liveTranscribeModel keeps a requested model only when it is a Gemini live
-// transcription id; the batch gemini-3.5-transcribe is not served on the
-// Live API.
+// transcription id; the batch model is not served on the Live API.
 func liveTranscribeModel(requested string) string {
 	requested = strings.TrimSpace(requested)
 	lower := strings.ToLower(requested)

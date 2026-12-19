@@ -29,7 +29,9 @@ func sessionTimezone(name string) *time.Location {
 // reply cannot be skimmed, and a device without echo cancellation cannot be
 // interrupted by speaking.
 const spokenLengthRule = " Keep every spoken answer short: one to three sentences unless the user asks for detail. " +
-	"Offer more instead of reading out long lists or explanations."
+	"Say the most important part instead of reading out long lists or explanations. Carry out a clear request at once and confirm it in a few words. " +
+	"Ask a question only when you cannot answer or act without it, never to offer more help. " +
+	"When the user thanks you, says no or says that they are done, answer with two or three words at most and ask nothing."
 
 // replyLanguageRule names the language every reply is in: the session
 // language, which is also the language of the session's voice. Without it a

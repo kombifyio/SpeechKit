@@ -154,7 +154,22 @@ func mapKernelToolCalls(calls []live.ToolCall) []vsserver.ToolCall {
 
 // ── OpenAI Realtime provider factory + bridge ───────────────────────────────
 
-type openaiProviderFactory struct{}
+type openaiProviderFactory struct{ cfg *config.Config }
+
+// AdaptConfig gives a Realtime session the config it must receive when it takes
+// over from a failed provider (voiceagent.ProviderConfigAdapter): this
+// deployment's OpenAI key and Realtime model, and a voice of the same gender.
+func (f *openaiProviderFactory) AdaptConfig(cfg vsserver.LiveConfigFrame) vsserver.LiveConfigFrame {
+	cfg.APIKey = resolveRealtimeAPIKey(f.cfg, ProviderOpenAI)
+	cfg.Model = firstNonEmpty(f.cfg.Providers.OpenAI.RealtimeModel, liveDefaultModel(ProviderOpenAI), openai.DefaultRealtimeModel)
+	cfg.FallbackModel = ""
+	if deepgram.VoiceMasculine(cfg.Voice) {
+		cfg.Voice = "cedar"
+	} else {
+		cfg.Voice = "marin"
+	}
+	return cfg
+}
 
 func (f *openaiProviderFactory) NewProvider() vsserver.LiveProviderAdapter {
 	return &openaiLiveBridge{inner: openai.New(), keyLabel: "OpenAI"}
@@ -556,6 +571,23 @@ func normalizeVoiceAgentProvider(provider string) string {
 
 type deepgramProviderFactory struct {
 	cfg *config.Config
+}
+
+// EUQualified reports whether Deepgram Voice Agent sessions stay inside the
+// EU (vsserver.EUQualifier): the deployment has a Deepgram key and thinks with
+// a managed model Deepgram routes through EU infrastructure on its EU
+// endpoint. A bring-your-own think endpoint of the deployment has no such
+// guarantee.
+func (f *deepgramProviderFactory) EUQualified() bool {
+	if f.cfg == nil || strings.TrimSpace(resolveRealtimeAPIKey(f.cfg, ProviderDeepgram)) == "" {
+		return false
+	}
+	think := f.cfg.DeepgramThinkConfig()
+	provider := strings.TrimSpace(think.Provider)
+	if provider == "" {
+		provider = "open_ai"
+	}
+	return strings.TrimSpace(think.Model) != "" && strings.TrimSpace(think.EndpointURL) == "" && deepgram.DeepgramEUThinkProvider(provider)
 }
 
 func (f *deepgramProviderFactory) NewProvider() vsserver.LiveProviderAdapter {

@@ -312,9 +312,12 @@ selected provider as degraded, and the WebSocket emits a
 
 ### In-session provider failover (D-2026-12-09-02)
 
-A person who speaks is never refused, so a Gemini Live session that fails at
-connect, or mid-turn on receive (a rejected voice id, a `1007` close, a dropped
-socket), does not end: the session continues on Deepgram in the same session.
+A person who speaks is never refused, so a native session (Gemini Live, OpenAI
+Realtime, GPT-Live, Grok Voice, AssemblyAI) that fails at connect, stays silent
+for six seconds there, or fails mid-turn on receive (a rejected voice id, a
+`1007` close, a dropped socket) does not end: the session continues on Deepgram
+in the same session. A Deepgram session continues on OpenAI Realtime, unless it
+runs on the person's own model or endpoint.
 The server keeps the socket and the caller's audio, replays the turn in flight
 to Deepgram (skipping a turn the failed provider already answered), and answers
 over Deepgram. The client stays connected and receives a plain `state` frame

@@ -279,7 +279,7 @@ func TestGeminiLiveUpdateInstructionsSendsContextUpdate(t *testing.T) {
 	provider := &Provider{
 		session: mockSession,
 		lastConfig: &live.LiveConfig{
-			Model:           "gemini-4-live",
+			Model:           "gemini-live-1",
 			Locale:          "de-DE",
 			FrameworkPrompt: "Initial role.",
 			Policies: live.LivePolicies{

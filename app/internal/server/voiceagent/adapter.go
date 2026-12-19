@@ -7,6 +7,7 @@ import (
 	"errors"
 	"log/slog"
 	"runtime/debug"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -15,6 +16,7 @@ import (
 	"github.com/coder/websocket"
 	"github.com/kombifyio/SpeechKit/app/internal/server/wssession"
 	"github.com/kombifyio/SpeechKit/app/internal/store"
+	"github.com/kombifyio/SpeechKit/pkg/speechkit/netsec"
 	"github.com/kombifyio/SpeechKit/pkg/speechkit/voiceagent/live"
 	"github.com/kombifyio/SpeechKit/pkg/speechkit/x/voiceagent/a2a"
 )
@@ -51,7 +53,19 @@ type Adapter struct {
 	// an answer in the same session (D-2026-12-09-02). Empty disables
 	// in-session failover; a name without a factory here is skipped.
 	FailoverProvider string
-	Persona          PersonaResolver
+	// SecondFailover takes over from FailoverProvider itself.
+	SecondFailover string
+	// euOnly is set for a session under the EU data profile: only EU-qualified
+	// providers serve it and take it over (adapter_session.go euProvider).
+	euOnly  bool
+	Persona PersonaResolver
+	// heardTurn is the caller's current turn, heardEnd whether it closes the
+	// dialogue, rounds the answered turns (dialog_end.go). Output pump only.
+	heardTurn string
+	heardEnd  dialogEnd
+	// heardReply: reply output started since the caller's last final segment.
+	heardReply bool
+	rounds     int
 	// replyText follows the current reply for its expects_reply
 	// classification; only the ordered output path touches it.
 	replyText strings.Builder
@@ -250,6 +264,7 @@ func (a *Adapter) Run(parent context.Context) {
 		defer a.OnClose()
 	}
 
+	a.euOnly = netsec.DataProfileEU(parent)
 	ctx, cancel := context.WithCancel(parent)
 	a.stopAdmission = cancel
 	defer cancel()
@@ -423,6 +438,21 @@ func (a *Adapter) Run(parent context.Context) {
 				mediaProvider = candidate
 			}
 		}
+		if a.euOnly {
+			// Under the EU data profile an EU-qualified provider serves the session in
+			// place of any other choice. A session with no EU route is refused and is
+			// never sent to a provider outside the EU; neither is EU with zero
+			// retention.
+			agentMedia := a.native != nil && a.Session != nil && a.Session.VoiceAgentBinding.TargetAgentID != "" && a.Session.VoiceAgentBinding.DirectEndpoint == nil && a.Session.VoiceBudget.ReservationID != "" && a.Session.VoiceAgentBinding.ConsentVerified && a.Session.VoiceAgentBinding.CloudProcessing
+			ok := netsec.EUVoiceProfileError(ctx) == nil
+			if ok {
+				mediaProvider, requested, ok = a.euRoute(mediaProvider, requested, agentMedia)
+			}
+			if !ok {
+				a.sendFatalError(ctx, "eu_voice_unavailable", "Voice under the EU data profile needs an EU voice provider, and this server has none configured.")
+				return
+			}
+		}
 		if mediaProvider != "" {
 			if a.Session == nil || (a.Session.VoiceAgentBinding.TargetAgentID == "" && a.Session.VoiceAgentBinding.DirectEndpoint == nil) || a.Session.VoiceBudget.ReservationID == "" || (mediaProvider != "assemblyai" && mediaProvider != "deepgram" && !delegatedNativeProvider(mediaProvider)) || a.native == nil {
 				a.sendFatalError(ctx, "native_voice_binding_required", "Reserve Voice quota and bind a registered agent before selecting native voice media.")
@@ -572,11 +602,13 @@ func (a *Adapter) Run(parent context.Context) {
 			if cfg.KnowledgeBriefing != "" {
 				cfg.SystemPrompt = strings.TrimSpace(cfg.SystemPrompt + "\n\n" + cfg.KnowledgeBriefing)
 			}
+			// The person's own names lead: each provider keeps as many terms as
+			// its model takes, from the front (provideropts.KeytermLimits).
 			seen := make(map[string]bool)
-			terms := make([]string, 0, 40)
-			for _, term := range append(cfg.Keyterms, cfg.KnowledgeKeyterms...) {
-				if !seen[term] && len(terms) < 40 {
-					seen[term] = true
+			terms := make([]string, 0, len(cfg.KnowledgeKeyterms)+len(cfg.Keyterms))
+			for _, term := range slices.Concat(cfg.KnowledgeKeyterms, cfg.Keyterms) {
+				if key := strings.ToLower(strings.TrimSpace(term)); key != "" && !seen[key] {
+					seen[key] = true
 					terms = append(terms, term)
 				}
 			}
@@ -683,8 +715,7 @@ func (a *Adapter) Run(parent context.Context) {
 	if start.Wake != nil && a.WakeVerifier != nil && transport != MediaTransportLiveKit {
 		wakeDone = make(chan wakeCheckResult, 1)
 		go func() {
-			audio, ok, reason := a.verifyWake(ctx, start)
-			wakeDone <- wakeCheckResult{audio: audio, ok: ok, reason: reason}
+			wakeDone <- a.verifyWake(ctx, start)
 		}()
 	}
 	if a.Session != nil && a.Session.VoiceBudget.Deferred {
@@ -752,21 +783,25 @@ func (a *Adapter) Run(parent context.Context) {
 		return
 	}
 
-	var wakeAudio []byte
+	var wake wakeCheckResult
 	if wakeDone != nil {
-		wake := <-wakeDone
-		if !wake.ok {
+		if wake = <-wakeDone; !wake.ok {
 			endReason = wake.reason
 			return
 		}
-		wakeAudio = wake.audio
 	}
+	wakeAudio := wake.audio
 	// The verified wake audio (request after the phrase) goes to the provider
 	// first; frames the device sent meanwhile follow through readPump.
 	for off := 0; off < len(wakeAudio); off += 3200 {
 		if err := a.Provider.SendAudio(wakeAudio[off:min(off+3200, len(wakeAudio))]); err != nil {
 			slog.Warn("voiceagent: wake audio replay failed", "err", err)
 			break
+		}
+	}
+	if wake.ended {
+		if err := a.Provider.SendAudioStreamEnd(); err != nil {
+			slog.Warn("voiceagent: wake audio end failed", "err", err)
 		}
 	}
 	// Report the backend and transport that actually serve this session on

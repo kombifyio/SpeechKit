@@ -54,6 +54,14 @@ type ExplicitOnlyProvider interface {
 	ExplicitOnly() bool
 }
 
+// EUEndpointChecker is an optional interface for a provider whose endpoint is
+// configurable and whose EU qualification depends on it. Under the EU data
+// profile a [Router] drops a provider whose EUEndpoint reports false; a
+// provider without this method is judged by name alone.
+type EUEndpointChecker interface {
+	EUEndpoint() bool
+}
+
 // TranscribeOpts configures a single transcription request.
 type TranscribeOpts struct {
 	// VocabularyHints holds dictionary-derived bias; explicit hints remain separate.

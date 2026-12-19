@@ -60,6 +60,12 @@ func (p *RegisteredAgentProvider) SetVoiceMode(ctx context.Context, mode, reques
 }
 
 func (a *Adapter) requestConversationMode(ctx context.Context, frame ConversationModeFrame) {
+	if front := a.front; front != nil && frame.Version == 1 && validConversationRequestID(frame.RequestID) &&
+		(frame.Mode == frontModeOneShot || frame.Mode == frontModeConversation) {
+		// A plain session has no agent to ask: the mode is the server's own.
+		a.setFrontMode(ctx, front, frame.Mode, "client_request", frame.RequestID)
+		return
+	}
 	controller, ok := a.Provider.(voiceModeController)
 	if a.conversation == nil || !ok || frame.Version != 1 || (frame.Mode != "oneshot" && frame.Mode != "conversation") ||
 		!validConversationRequestID(frame.RequestID) {

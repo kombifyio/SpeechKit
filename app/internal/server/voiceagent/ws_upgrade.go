@@ -100,6 +100,7 @@ func (h *Handler) upgradeWS(w http.ResponseWriter, r *http.Request, sessionID st
 		Providers:        h.providers,
 		DefaultProvider:  h.defaultProvider,
 		FailoverProvider: h.failoverProvider,
+		SecondFailover:   h.secondFailover,
 		Persona:          h.persona,
 		native:           h.native,
 		MediaBridge:      h.mediaBridge,

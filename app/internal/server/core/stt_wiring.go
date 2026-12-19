@@ -141,6 +141,19 @@ func buildSTTRouter(cfg *config.Config) (*stt.Router, []namedProvider, []string)
 		}
 	}
 
+	// Mistral AI Voxtral (cloud STT on the EU endpoint). Model defaults to
+	// voxtral-mini-transcribe-3; under the EU data profile a base_url outside
+	// api.eu.mistral.ai is refused per request.
+	if cfg.Providers.Mistral.Enabled {
+		if key, source := credential("mistral"); key != "" {
+			model := firstNonEmpty(cfg.Providers.Mistral.STTModel, config.DefaultMistralSTTModel)
+			enabled.Mistral = &allproviders.MistralOpts{APIKey: key, Model: model, BaseURL: cfg.Providers.Mistral.BaseURL}
+			notes = append(notes, "Mistral STT registered (model="+model+", source="+source+")")
+		} else {
+			notes = append(notes, "Mistral STT disabled ("+source+" not set)")
+		}
+	}
+
 	// AssemblyAI (direct cloud STT + batch diarization / speaker identification).
 	if cfg.Providers.AssemblyAI.Enabled {
 		if key, source := credential("assemblyai"); key != "" {

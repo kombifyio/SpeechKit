@@ -141,9 +141,9 @@ func TestVoiceAgentNativeSignerRequiredBeforeProviderConnect(t *testing.T) {
 			if err := provider.SendText("injected"); err == nil {
 				t.Fatal("SendText must remain blocked on registered native sessions")
 			}
-			geminiCfg := LiveConfigFrame{Model: "gemini-4-live"}
+			geminiCfg := LiveConfigFrame{Model: "gemini-live-1"}
 			applyNativeDelegation(&geminiCfg, "gemini")
-			if geminiCfg.Model != "gemini-4-live" || geminiCfg.Tools[0].Behavior != "non_blocking" {
+			if geminiCfg.Model != "gemini-live-1" || geminiCfg.Tools[0].Behavior != "non_blocking" {
 				t.Fatalf("gemini live configuration: %+v", geminiCfg)
 			}
 		})
@@ -207,6 +207,18 @@ func TestRegisteredAgentHeadersBindTurnWithoutDisclosure(t *testing.T) {
 	want := "v1=" + base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
 	if !hmac.Equal([]byte(received.Get("X-Kombify-A2a-Delegation-Signature")), []byte(want)) {
 		t.Fatal("delegation signature mismatch")
+	}
+	var proof struct {
+		TraceID string `json:"trace_id"`
+		RunID   string `json:"run_id"`
+	}
+	raw, err := base64.RawURLEncoding.DecodeString(encoded)
+	if err != nil || json.Unmarshal(raw, &proof) != nil {
+		t.Fatalf("delegation context unreadable: %v", err)
+	}
+	// The Gateway refuses every turn whose signed trace and run differ.
+	if proof.RunID == "" || proof.TraceID != proof.RunID || proof.RunID != received.Get("X-Kombify-Run-Id") {
+		t.Fatal("signed proof must name one run")
 	}
 }
 
@@ -346,7 +358,7 @@ func receiveOne(t *testing.T, provider *registeredNativeProvider) *LiveMessage {
 
 func TestNativeDelegationOffersFastWikiToolsWithoutBlockingGemini(t *testing.T) {
 	for _, name := range []string{"openai", "gpt-live", "xai", "deepgram", "assemblyai", "gemini"} {
-		cfg := LiveConfigFrame{Model: "gemini-4-live", WikiEndpoint: "https://wiki.example/rpc"}
+		cfg := LiveConfigFrame{Model: "gemini-live-1", WikiEndpoint: "https://wiki.example/rpc"}
 		applyNativeDelegation(&cfg, name)
 		tools := map[string]ToolDefinitionFrame{}
 		for _, tool := range cfg.Tools {

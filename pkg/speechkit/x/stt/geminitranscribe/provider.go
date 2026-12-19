@@ -1,9 +1,9 @@
 // Package geminitranscribe adapts Google's Gemini Transcribe model
-// (gemini-3.5-transcribe) on the Gemini API Interactions endpoint
+// (gemini-transcribe-1) on the Gemini API Interactions endpoint
 // (POST https://generativelanguage.googleapis.com/v1beta/interactions) to
 // [stt.STTProvider]. Audio is sent inline as base64 WAV, so short dictation
 // clips need no File API upload. Live dictation
-// ([speechkit.DictationStreamProvider]) streams on gemini-3.5-transcribe-live
+// ([speechkit.DictationStreamProvider]) streams on gemini-transcribe-live-1
 // over the Gemini Live API. It is an opt-in bring-your-own-key provider and
 // needs a Gemini API key and public https egress. With [Vertex] both paths
 // run on Vertex AI in a Google Cloud project with OAuth credentials instead
@@ -51,7 +51,7 @@ const (
 	audioMimeTypeWAV = "audio/wav"
 
 	// DefaultModel is the GA Gemini Transcribe model used when none is set.
-	DefaultModel = "gemini-3.5-transcribe"
+	DefaultModel = "gemini-transcribe-1"
 )
 
 // Mode selects Gemini Transcribe's transcription mode.

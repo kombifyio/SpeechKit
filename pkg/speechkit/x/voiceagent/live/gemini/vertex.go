@@ -69,6 +69,28 @@ func (g *Provider) Transport() string {
 	return "gemini-api"
 }
 
+// InEU reports whether the provider keeps its sessions inside the EU: on
+// Vertex AI in an EU location. The Gemini API transport has no regional
+// guarantee.
+func (g *Provider) InEU() bool {
+	return g.vertex != nil && VertexLocationInEU(g.vertex.Location)
+}
+
+// vertexEULocations are the Vertex AI locations inside the EU: the "eu"
+// multi-region and the regions in EU member states. London and Zurich are
+// European but outside the EU.
+var vertexEULocations = map[string]bool{
+	"eu": true, "europe-west1": true, "europe-west3": true, "europe-west4": true,
+	"europe-west8": true, "europe-west9": true, "europe-west10": true, "europe-west12": true,
+	"europe-north1": true, "europe-north2": true, "europe-central2": true, "europe-southwest1": true,
+}
+
+// VertexLocationInEU reports whether a Vertex AI location processes inside
+// the EU.
+func VertexLocationInEU(location string) bool {
+	return vertexEULocations[strings.ToLower(strings.TrimSpace(location))]
+}
+
 // vertexLocation is the Vertex AI location sessions run in; empty on the
 // Gemini API transport.
 func (g *Provider) vertexLocation() string {
