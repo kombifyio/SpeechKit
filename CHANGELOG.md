@@ -211,6 +211,12 @@ Experimental integrations use a separate module. Voice agents now recognize
 their adapter names when resolving supported options. Command-line and MCP
 behavior is unchanged.
 
+## 0.83.15 (2026-12-19)
+
+### Features
+
+* **voice:** admit the Gateway pin caller, consume the session pin in SpeechKit and sample TurnDelivery offline
+
 ## 0.83.14 (2026-12-19)
 
 ### Bug Fixes

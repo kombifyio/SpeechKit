@@ -434,6 +434,142 @@ func (f staticProviderFactory) NewProvider() LiveProviderAdapter {
 // session-manager behavior tests themselves moved to
 // app/internal/server/wssession; this helper stays because the WS handler and
 // LiveKit tests construct managers constantly.
+// Offline TurnDelivery sampling (platform-9ph400.1.8): reconciled turns
+// aggregate per (slot, route, provider, language, device class); an error
+// is an accepted input with no first audio, a success a completed or
+// verified turn, and unmeasured cost/load/battery stay unknown (nil),
+// never zero.
+func TestSampleTurnDeliveriesAggregatesHonestly(t *testing.T) {
+	cost := func(v float64) *float64 { return &v }
+	turn := func(id, route, provider string, complete bool, firstAudio int64) TurnDelivery {
+		return TurnDelivery{
+			SessionID: "voice-1", TurnID: id, Mode: VoiceModeVoiceAgent,
+			Route: route, Provider: provider, Execution: ExecutionRemote,
+			InputAccepted: true, FirstAudioSent: firstAudio >= 0,
+			Completion: complete, FirstAudioMs: firstAudio,
+		}
+	}
+	records := []TurnDelivery{
+		turn("t1", "realtime.openai.gpt-realtime-2", "openai", true, 300),
+		turn("t2", "realtime.openai.gpt-realtime-2", "openai", false, -1), // accepted, no first audio: error
+		turn("t3", "realtime.openai.gpt-realtime-2", "openai", true, 500), // box cell, cost unknown on t4
+		turn("t4", "realtime.openai.gpt-realtime-2", "openai", true, 700),
+		turn("t5", "tts.local.sherpa-piper", "local", true, 120),
+		TurnDelivery{SessionID: "voice-1", TurnID: "t6", Mode: VoiceModeDictation, Route: "stt.groq.whisper-large-v3-turbo", Provider: "groq", Execution: ExecutionRemote, InputAccepted: true, FirstAudioSent: true, FirstAudioMs: 100},
+		turn("t7", "realtime.openai.gpt-realtime-2", "openai", true, 300), // no facts: skipped
+	}
+	facts := map[string]TurnSampleFacts{
+		"t1": {Language: "de", DeviceClass: "phone", GrossCostUSD: cost(0.02)},
+		"t2": {Language: "de", DeviceClass: "phone", GrossCostUSD: cost(0.04)},
+		"t3": {Language: "de", DeviceClass: "box", GrossCostUSD: cost(0.03)},
+		"t4": {Language: "de", DeviceClass: "box"}, // cost unknown
+		"t5": {Language: "de", DeviceClass: "box", DeviceLoadPct: cost(40), BatteryPctPerHour: cost(5)},
+		"t6": {Language: "de", DeviceClass: "phone"},
+	}
+	samples, skipped := SampleTurnDeliveries(records, facts)
+	if skipped != 2 {
+		t.Fatalf("skipped = %d, want 2 (dictation turn + unfacted turn)", skipped)
+	}
+	byCell := map[string]VoiceRouteSample{}
+	for _, sample := range samples {
+		byCell[sample.Slot+"|"+sample.Route+"|"+sample.DeviceClass+"|"+sample.Scenario] = sample
+	}
+	phone := byCell["realtime|realtime.openai.gpt-realtime-2|phone|normal"]
+	if phone.Turns != 2 || phone.Errors != 1 || phone.TaskSuccesses != 1 {
+		t.Fatalf("phone cell = %+v, want 2 turns/1 error/1 success", phone)
+	}
+	if phone.FirstAudioP50Ms == nil || *phone.FirstAudioP50Ms != 300 {
+		t.Fatalf("phone first audio = %v, want the measured mean 300", phone.FirstAudioP50Ms)
+	}
+	if phone.GrossCostUSD == nil || *phone.GrossCostUSD != 0.06 {
+		t.Fatalf("phone gross cost = %v, want 0.06 (every turn measured)", phone.GrossCostUSD)
+	}
+	if phone.DeviceLoadPct != nil || phone.BatteryPctPerHour != nil {
+		t.Fatalf("unmeasured load/battery fabricated: %+v", phone)
+	}
+	box := byCell["realtime|realtime.openai.gpt-realtime-2|box|normal"]
+	if box.GrossCostUSD != nil {
+		t.Fatalf("box cost = %v, want unknown while one turn is unmeasured", *box.GrossCostUSD)
+	}
+	if box.FirstAudioP50Ms == nil || *box.FirstAudioP50Ms != 600 {
+		t.Fatalf("box first audio = %v, want 600", box.FirstAudioP50Ms)
+	}
+	local := byCell["tts|tts.local.sherpa-piper|box|normal"]
+	if local.Provider != "local" || local.DeviceLoadPct == nil || *local.DeviceLoadPct != 40 ||
+		local.BatteryPctPerHour == nil || *local.BatteryPctPerHour != 5 || local.GrossCostUSD != nil {
+		t.Fatalf("local cell = %+v, want measured load/battery and unknown cost", local)
+	}
+	// Edge scenarios stay separate samples carrying their observed outcome.
+	edgeRecords := []TurnDelivery{turn("e1", "realtime.openai.gpt-realtime-2", "openai", false, -1)}
+	edgeFacts := map[string]TurnSampleFacts{
+		"e1": {Language: "de", DeviceClass: "phone", Scenario: "provider_outage", FallbackOutcome: "next_allowed"},
+	}
+	edgeSamples, edgeSkipped := SampleTurnDeliveries(edgeRecords, edgeFacts)
+	if edgeSkipped != 0 || len(edgeSamples) != 1 || edgeSamples[0].Scenario != "provider_outage" ||
+		edgeSamples[0].FallbackOutcome != "next_allowed" || edgeSamples[0].Turns != 1 {
+		t.Fatalf("edge samples = %+v skipped=%d", edgeSamples, edgeSkipped)
+	}
+	// A turn never accepted is not an error; providers normalize like the
+	// qualification side, and an invalid provider id skips the turn.
+	extra := []TurnDelivery{
+		// Never accepted (no input stage): not an error even with no first audio.
+		{SessionID: "voice-1", TurnID: "x1", Mode: VoiceModeVoiceAgent, Route: "realtime.openai.gpt-realtime-2", Provider: " OpenAI ", Execution: ExecutionRemote, FirstAudioMs: -1},
+		{SessionID: "voice-1", TurnID: "x2", Mode: VoiceModeVoiceAgent, Route: "realtime.openai.gpt-realtime-2", Provider: "bad provider", Execution: ExecutionRemote, FirstAudioMs: 200, FirstAudioSent: true, Completion: true},
+	}
+	extraFacts := map[string]TurnSampleFacts{
+		"x1": {Language: "de", DeviceClass: "phone"},
+		"x2": {Language: "de", DeviceClass: "phone"},
+	}
+	extraSamples, extraSkipped := SampleTurnDeliveries(extra, extraFacts)
+	if extraSkipped != 1 || len(extraSamples) != 1 || extraSamples[0].Provider != "openai" || extraSamples[0].Errors != 0 {
+		t.Fatalf("extra samples = %+v skipped=%d, want one normalized openai sample with no errors", extraSamples, extraSkipped)
+	}
+}
+
+func TestCompareVoiceRouteSamplesKeepsUnknowns(t *testing.T) {
+	cost := func(v float64) *float64 { return &v }
+	samples := []VoiceRouteSample{
+		{Slot: "realtime", Route: "realtime.openai.gpt-realtime-2", Provider: "openai", Language: "de", DeviceClass: "phone", Turns: 100, Errors: 2, TaskSuccesses: 90, FirstAudioP50Ms: cost(300), GrossCostUSD: cost(9)},
+		{Slot: "realtime", Route: "realtime.alt.model", Provider: "alt", Language: "de", DeviceClass: "phone", Turns: 100, Errors: 4, TaskSuccesses: 80, FirstAudioP50Ms: cost(400)}, // cost unknown
+		{Slot: "realtime", Route: "realtime.alt.model", Provider: "alt", Language: "de", DeviceClass: "box", Turns: 50, Errors: 1, TaskSuccesses: 45},
+	}
+	comparisons := CompareVoiceRouteSamples(samples, "realtime.openai.gpt-realtime-2")
+	if len(comparisons) != 2 {
+		t.Fatalf("comparisons = %+v, want one per candidate cell", comparisons)
+	}
+	byDevice := map[string]VoiceRouteSampleComparison{}
+	for _, comparison := range comparisons {
+		byDevice[comparison.DeviceClass] = comparison
+	}
+	phone := byDevice["phone"]
+	near := func(value *float64, want float64) bool {
+		return value != nil && *value > want-1e-9 && *value < want+1e-9
+	}
+	if !phone.BaselineAvailable || !near(phone.ErrorRateDelta, 0.02) ||
+		!near(phone.SuccessRateDelta, -0.1) || !near(phone.FirstAudioMsDelta, 100) {
+		t.Fatalf("phone comparison = %+v", phone)
+	}
+	if phone.GrossCostPerSuccessDelta != nil {
+		t.Fatalf("candidate cost unknown but delta fabricated: %v", *phone.GrossCostPerSuccessDelta)
+	}
+	box := byDevice["box"]
+	if box.BaselineAvailable || box.Baseline != nil || box.ErrorRateDelta != nil || box.FirstAudioMsDelta != nil {
+		t.Fatalf("baseline-less cell must stay explicitly unavailable: %+v", box)
+	}
+	// Provider binding: the same route under another provider is a
+	// candidate against the (route, lowest-provider) baseline incarnation,
+	// never a second baseline.
+	dualProvider := []VoiceRouteSample{
+		{Slot: "realtime", Route: "realtime.openai.gpt-realtime-2", Provider: "openai", Language: "de", DeviceClass: "phone", Turns: 100, Errors: 2, TaskSuccesses: 90},
+		{Slot: "realtime", Route: "realtime.openai.gpt-realtime-2", Provider: "azure-openai", Language: "de", DeviceClass: "phone", Turns: 100, Errors: 5, TaskSuccesses: 85},
+	}
+	dual := CompareVoiceRouteSamples(dualProvider, "realtime.openai.gpt-realtime-2")
+	if len(dual) != 1 || !dual[0].BaselineAvailable || dual[0].Baseline == nil || dual[0].Baseline.Provider != "azure-openai" ||
+		dual[0].Candidate == nil || dual[0].Candidate.Provider != "openai" {
+		t.Fatalf("dual-provider comparison = %+v, want azure-openai baseline vs openai candidate", dual)
+	}
+}
+
 func mustManager(t *testing.T, opts Options) *SessionManager {
 	t.Helper()
 	if len(opts.TicketSecret) == 0 {

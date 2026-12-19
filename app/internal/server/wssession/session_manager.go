@@ -135,6 +135,54 @@ type VoiceAgentBinding struct {
 	AISessionID string
 }
 
+// VoiceRoutePinRoute is one ordered route of a pinned voice slot: the first
+// route runs, the rest are its fallbacks.
+type VoiceRoutePinRoute struct {
+	ID       string
+	Provider string
+}
+
+// VoiceRoutePinFallback names what a pinned session does when a leg fails.
+type VoiceRoutePinFallback struct {
+	ProviderOutage   string
+	Reconnect        string
+	SubsidyExhausted string
+}
+
+// VoiceRoutePinBudgets bounds background (non-interactive) voice work.
+type VoiceRoutePinBudgets struct {
+	MaxConcurrentSessions int
+	MaxMinutesPerDay      int
+}
+
+// VoiceRoutePin is the immutable route snapshot a session was minted with
+// (platform-9ph400.1.8): one policy revision's realtime/ASR/TTS slots plus
+// the ordered fallback snapshot, minted once at session start by the hosted
+// pin service and signed by the Gateway. It mirrors middleware.VoiceRoutePin
+// field-for-field. Later applies and rollbacks change the revision new
+// sessions pin, never this snapshot, and a renewal never replaces it, so
+// ongoing turns keep the routes they started with.
+type VoiceRoutePin struct {
+	Revision          int64
+	Mode              string
+	Language          string
+	DeviceClass       string
+	Execution         string // hosted | on_device
+	ReasoningModel    string
+	ReasoningEffort   string
+	Realtime          string
+	ASR               string
+	TTS               string
+	RealtimeRoutes    []VoiceRoutePinRoute
+	ASRRoutes         []VoiceRoutePinRoute
+	TTSRoutes         []VoiceRoutePinRoute
+	Fallback          VoiceRoutePinFallback
+	BackgroundBudgets VoiceRoutePinBudgets
+	Qualified         bool
+	Evidence          string
+	Reasons           []string
+}
+
 // VoiceBudget is retained from the authenticated edge decision, never a
 // client start frame. An absolute deadline cannot restart with a transport.
 type VoiceBudget struct {
@@ -323,6 +371,11 @@ type ManagedSession struct {
 	// provider or persona; explicit start-frame values always win. Non-secret
 	// names only — safe to log, never keys.
 	VoicePrefs VoicePrefs
+	// VoiceRoutePin is the immutable voice-route snapshot captured at mint
+	// (nil when the edge pinned none). Renewals never replace it: a rollback
+	// serves new sessions from the restored routes while this session keeps
+	// the snapshot it started with.
+	VoiceRoutePin *VoiceRoutePin
 	// DataProfile is the server-owned policy captured at admission. It never
 	// comes from a WebSocket frame or ticket. Resume also requires a current
 	// authenticated profile and applies the stricter of both values.

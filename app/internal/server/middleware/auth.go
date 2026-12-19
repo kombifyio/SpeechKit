@@ -342,6 +342,16 @@ func (a authRuntime) serveAuthenticated(ctx context.Context, next http.Handler, 
 		if present {
 			ctx = context.WithValue(ctx, voiceAgentBindingCtxKey{}, binding)
 		}
+		// The Gateway-signed voice-route pin rides beside the binding at mint
+		// only; a renewal carries none and the session keeps its mint pin.
+		pin, pinPresent, pinErr := verifiedVoiceRoutePinFromRequest(r, id, strings.TrimSpace(a.edgeSecretProvider()))
+		if pinErr != nil {
+			writeAuthError(w)
+			return
+		}
+		if pinPresent {
+			ctx = context.WithValue(ctx, voiceRoutePinCtxKey{}, pin)
+		}
 	}
 	next.ServeHTTP(w, r.WithContext(ctx))
 }

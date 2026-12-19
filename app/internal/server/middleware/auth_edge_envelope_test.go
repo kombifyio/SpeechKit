@@ -421,6 +421,144 @@ func TestVoiceContinuityEnvelopeIsScopedAndIgnoresAuthorityOverlays(t *testing.T
 	}
 }
 
+// Voice-route pin verification (platform-9ph400.1.8): the Gateway-signed
+// pin envelope is admitted only for its exact owner, unexpired and with a
+// complete execution path; anything forged, spliced or malformed fails.
+func signVoiceRoutePin(t *testing.T, secret string, proof voiceRoutePinProof) (string, string) {
+	t.Helper()
+	raw, err := json.Marshal(proof)
+	if err != nil {
+		t.Fatal(err)
+	}
+	encoded := base64.StdEncoding.EncodeToString(raw)
+	mac := hmac.New(sha256.New, []byte(secret))
+	_, _ = mac.Write([]byte("speechkit-voice-route-pin-v1\n" + encoded))
+	return encoded, hex.EncodeToString(mac.Sum(nil))
+}
+
+func validVoicePinProof() voiceRoutePinProof {
+	return voiceRoutePinProof{
+		Version: 1, Kind: "voice-route-pin", Subject: "user-42", OrgID: "org-1",
+		ExpiresAt: time.Now().Add(10 * time.Minute).Unix(),
+		Pin: VoiceRoutePin{
+			Revision: 7, Mode: "default", Language: "de", DeviceClass: "phone",
+			Execution: "hosted", ReasoningModel: "gpt-5", ReasoningEffort: "medium",
+			Realtime: "realtime.openai.gpt-realtime-2",
+			RealtimeRoutes: []VoiceRoutePinRoute{
+				{ID: "realtime.openai.gpt-realtime-2", Provider: "openai"},
+				{ID: "realtime.assemblyai.voice-agent", Provider: "assemblyai"},
+			},
+			Fallback:          VoiceRoutePinFallback{ProviderOutage: "next_allowed", Reconnect: "resume_pinned", SubsidyExhausted: "soft_quota_continue"},
+			BackgroundBudgets: VoiceRoutePinBudgets{},
+			Evidence:          "ready", Qualified: true, Reasons: []string{},
+		},
+	}
+}
+
+func TestVoiceRoutePinVerification(t *testing.T) {
+	id := Identity{UserID: "user-42", OrgID: "org-1"}
+	requestWithPin := func(encoded, signature string) *http.Request {
+		r := httptest.NewRequest(http.MethodPost, "/api/v1/voiceagent/sessions", nil)
+		if encoded != "" {
+			r.Header.Set(VoiceRoutePinHeader, encoded)
+		}
+		if signature != "" {
+			r.Header.Set(VoiceRoutePinHMACHeader, signature)
+		}
+		return r
+	}
+	encoded, signature := signVoiceRoutePin(t, envelopeTestSecret, validVoicePinProof())
+	pin, present, err := verifiedVoiceRoutePinFromRequest(requestWithPin(encoded, signature), id, envelopeTestSecret)
+	if err != nil || !present || pin == nil || pin.Revision != 7 || pin.Realtime != "realtime.openai.gpt-realtime-2" ||
+		len(pin.RealtimeRoutes) != 2 || pin.RealtimeRoutes[1].Provider != "assemblyai" {
+		t.Fatalf("valid pin refused: present=%v err=%v pin=%+v", present, err, pin)
+	}
+	if _, present, err := verifiedVoiceRoutePinFromRequest(requestWithPin("", ""), id, envelopeTestSecret); err != nil || present {
+		t.Fatalf("absent pin present=%v err=%v, want absent without error", present, err)
+	}
+	refusals := map[string]func() (string, string){
+		"forged signature": func() (string, string) { return encoded, strings.Repeat("0", 64) },
+		"wrong secret": func() (string, string) {
+			return signVoiceRoutePin(t, "other-secret", validVoicePinProof())
+		},
+		"half presented": func() (string, string) { return encoded, "" },
+		"expired": func() (string, string) {
+			proof := validVoicePinProof()
+			proof.ExpiresAt = time.Now().Add(-time.Minute).Unix()
+			return signVoiceRoutePin(t, envelopeTestSecret, proof)
+		},
+		"wrong owner": func() (string, string) {
+			proof := validVoicePinProof()
+			proof.Subject = "user-43"
+			return signVoiceRoutePin(t, envelopeTestSecret, proof)
+		},
+		"primary not route head": func() (string, string) {
+			proof := validVoicePinProof()
+			proof.Pin.RealtimeRoutes[0].ID = "realtime.xai.grok-voice"
+			return signVoiceRoutePin(t, envelopeTestSecret, proof)
+		},
+		"on-device with hosted legs": func() (string, string) {
+			proof := validVoicePinProof()
+			proof.Pin.Execution = "on_device"
+			return signVoiceRoutePin(t, envelopeTestSecret, proof)
+		},
+		"incomplete hosted path": func() (string, string) {
+			proof := validVoicePinProof()
+			proof.Pin.Realtime = ""
+			proof.Pin.RealtimeRoutes = nil
+			proof.Pin.ASR = "stt.groq.whisper-large-v3-turbo"
+			proof.Pin.ASRRoutes = []VoiceRoutePinRoute{{ID: "stt.groq.whisper-large-v3-turbo", Provider: "groq"}}
+			return signVoiceRoutePin(t, envelopeTestSecret, proof)
+		},
+		"providerless route": func() (string, string) {
+			proof := validVoicePinProof()
+			proof.Pin.RealtimeRoutes[0].Provider = ""
+			return signVoiceRoutePin(t, envelopeTestSecret, proof)
+		},
+		"unknown fallback action": func() (string, string) {
+			proof := validVoicePinProof()
+			proof.Pin.Fallback.Reconnect = "next_allowed_everywhere"
+			return signVoiceRoutePin(t, envelopeTestSecret, proof)
+		},
+	}
+	for name, mutate := range refusals {
+		t.Run(name, func(t *testing.T) {
+			enc, sig := mutate()
+			if _, present, err := verifiedVoiceRoutePinFromRequest(requestWithPin(enc, sig), id, envelopeTestSecret); err == nil || !present {
+				t.Fatalf("invalid pin admitted: present=%v err=%v", present, err)
+			}
+		})
+	}
+	// A composed ASR+TTS pin and a pure on-device pin are complete shapes.
+	for name, mutate := range map[string]func(*voiceRoutePinProof){
+		"composed": func(proof *voiceRoutePinProof) {
+			proof.Pin.Realtime = ""
+			proof.Pin.RealtimeRoutes = nil
+			proof.Pin.ASR = "stt.groq.whisper-large-v3-turbo"
+			proof.Pin.ASRRoutes = []VoiceRoutePinRoute{{ID: "stt.groq.whisper-large-v3-turbo", Provider: "groq"}}
+			proof.Pin.TTS = "tts.openai.gpt-4o-mini-tts"
+			proof.Pin.TTSRoutes = []VoiceRoutePinRoute{{ID: "tts.openai.gpt-4o-mini-tts", Provider: "openai"}}
+		},
+		"on-device": func(proof *voiceRoutePinProof) {
+			proof.Pin.Execution = "on_device"
+			proof.Pin.Realtime = ""
+			proof.Pin.RealtimeRoutes = nil
+		},
+		"catalog reasoning model": func(proof *voiceRoutePinProof) {
+			proof.Pin.ReasoningModel = "cloudflare/@cf/meta/llama-3.1-8b-instruct"
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			proof := validVoicePinProof()
+			mutate(&proof)
+			enc, sig := signVoiceRoutePin(t, envelopeTestSecret, proof)
+			if _, present, err := verifiedVoiceRoutePinFromRequest(requestWithPin(enc, sig), id, envelopeTestSecret); err != nil || !present {
+				t.Fatalf("complete %s pin refused: present=%v err=%v", name, present, err)
+			}
+		})
+	}
+}
+
 func TestVoiceContinuityV4InteroperabilityVector(t *testing.T) {
 	payload := voiceContinuityPayload("primary", "POST", "/api/v1/voiceagent/sessions?locale=de",
 		"auth0|voice-vector", "default", "", "", "dev_vector", "1796889600", "voice-vector-nonce")

@@ -667,3 +667,54 @@ func TestProviderFailoverIsAttemptedOncePerSession(t *testing.T) {
 		t.Fatal("session was not released after the second provider failure")
 	}
 }
+
+// The mint-time voice-route pin (platform-9ph400.1.8) defaults the provider
+// of a session only when neither the start frame nor the person's own model
+// preference named one. Explicit selection always wins, an on-device pin
+// names no hosted provider, and an unconfigured pinned provider is skipped
+// rather than failing the session.
+func TestVoiceRoutePinDefaultsProviderOnlyWhenUnset(t *testing.T) {
+	factory := func() ProviderFactory { return staticProviderFactory{provider: newFakeProvider()} }
+	providers := map[string]ProviderFactory{
+		"openai":   factory(),
+		"xai":      factory(),
+		"cascaded": factory(),
+		"gemini":   factory(),
+	}
+	realtimePin := &VoiceRoutePin{
+		Revision: 7, Mode: "default", Language: "de", DeviceClass: "phone", Execution: "hosted",
+		ReasoningModel: "gpt-5", Realtime: "realtime.openai.gpt-realtime-2",
+		RealtimeRoutes: []VoiceRoutePinRoute{
+			{ID: "realtime.openai.gpt-realtime-2", Provider: "openai"},
+			{ID: "realtime.assemblyai.voice-agent", Provider: "assemblyai"},
+		},
+	}
+	for _, tc := range []struct {
+		name  string
+		pin   *VoiceRoutePin
+		prefs VoicePrefs
+		start StartFrame
+		want  string
+	}{
+		{"pin defaults the provider", realtimePin, VoicePrefs{}, StartFrame{}, "openai"},
+		{"explicit start provider wins over pin", realtimePin, VoicePrefs{}, StartFrame{Provider: "gemini"}, "gemini"},
+		{"own model preference wins over pin", realtimePin, VoicePrefs{VAModel: "realtime.xai.grok-voice"}, StartFrame{}, "xai"},
+		{"composed pin defaults cascaded", &VoiceRoutePin{
+			Execution: "hosted", ASR: "stt.groq.whisper-large-v3-turbo", TTS: "tts.openai.gpt-4o-mini-tts",
+		}, VoicePrefs{}, StartFrame{}, "cascaded"},
+		{"on-device pin defaults nothing", &VoiceRoutePin{Execution: "on_device"}, VoicePrefs{}, StartFrame{}, ""},
+		{"unconfigured pinned provider skipped", &VoiceRoutePin{
+			Execution: "hosted", Realtime: "realtime.deepgram.voice-agent",
+		}, VoicePrefs{}, StartFrame{}, ""},
+		{"no pin keeps previous behaviour", nil, VoicePrefs{}, StartFrame{}, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			session := &ManagedSession{ID: "voice-pin-test", VoicePrefs: tc.prefs, VoiceRoutePin: tc.pin}
+			adapter := &Adapter{Session: session, Providers: providers}
+			adapter.applyVoicePrefDefaults(&tc.start)
+			if tc.start.Provider != tc.want {
+				t.Fatalf("provider = %q, want %q", tc.start.Provider, tc.want)
+			}
+		})
+	}
+}

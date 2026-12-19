@@ -344,6 +344,13 @@ func (h *Handler) createSession(w http.ResponseWriter, r *http.Request) {
 		// so the session record is the only carrier. Used by the adapter as
 		// defaults when the start frame omits provider or persona_id.
 		session.VoicePrefs = wssession.VoicePrefs(middleware.VoicePrefsFromContext(r.Context()))
+		// The mint-time voice-route pin (verified in middleware, beside the
+		// mode binding): stored immutably on the session. A renewal carries
+		// no pin and never replaces it, so rolling the policy revision back
+		// preserves this session's ongoing turns.
+		if pin := middleware.VoiceRoutePinFromContext(r.Context()); pin != nil {
+			session.VoiceRoutePin = sessionVoiceRoutePin(pin)
+		}
 		session.VoiceAgentBinding = wssession.VoiceAgentBinding(binding)
 		// Only a delegation signed for its chat is renewable; one without (an edge that does not sign the chat yet)
 		// keeps its mint delegation and deadline exactly as before.
@@ -378,6 +385,7 @@ func (h *Handler) createSession(w http.ResponseWriter, r *http.Request) {
 		if h.anonymous {
 			session.DelegatedCredential = ""
 			session.VoicePrefs = wssession.VoicePrefs{}
+			session.VoiceRoutePin = nil
 			session.VoiceAgentBinding = wssession.VoiceAgentBinding{}
 		}
 	}

@@ -50,6 +50,25 @@ func (a *Adapter) applyVoicePrefDefaults(start *StartFrame) (personaFromPref boo
 			}
 		}
 	}
+	// The mint-time voice-route pin (platform-9ph400.1.8) defaults the
+	// provider only when neither the start frame nor the person's own
+	// model preference named one: explicit selection always wins above.
+	// A pinned provider this server does not configure is skipped like a
+	// preferred one, never a failed session; an on-device pin names no
+	// hosted provider and defaults nothing.
+	if a.Provider == nil && strings.TrimSpace(start.Provider) == "" && a.Session.VoiceRoutePin != nil {
+		if pref := pinProviderName(a.Session.VoiceRoutePin); pref != "" {
+			if _, ok := a.Providers[pref]; ok {
+				start.Provider = pref
+			} else {
+				slog.Info("voiceagent: pinned voice route provider not configured on this server; using default",
+					"pinned_provider", pref,
+					"pin_revision", a.Session.VoiceRoutePin.Revision,
+					"session_id", a.Session.ID,
+				)
+			}
+		}
+	}
 	if strings.TrimSpace(start.PersonaID) == "" {
 		if pref := strings.TrimSpace(prefs.VAPersona); pref != "" {
 			start.PersonaID = pref
