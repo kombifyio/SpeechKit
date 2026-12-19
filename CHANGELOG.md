@@ -211,6 +211,12 @@ Experimental integrations use a separate module. Voice agents now recognize
 their adapter names when resolving supported options. Command-line and MCP
 behavior is unchanged.
 
+## 0.83.17 (2026-12-19)
+
+### Bug Fixes
+
+* **speechkit-release:** wait long enough for the Android sibling before staging OSS assets
+
 ## 0.83.16 (2026-12-19)
 
 ### Bug Fixes

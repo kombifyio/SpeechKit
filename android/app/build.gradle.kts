@@ -33,8 +33,8 @@ android {
         applicationId = "io.kombify.speechkit"
         minSdk = 26
         targetSdk = 36
-        versionCode = 8316
-        versionName = "0.83.16"
+        versionCode = 8317
+        versionName = "0.83.17"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         val hybridEnabled = !speechKitBuildValue("speechkitHybridEnabled", "SPEECHKIT_HYBRID_ENABLED").equals("false", ignoreCase = true)
         val firebaseCloud = speechKitBuildValue("speechkitFirebaseAllowCloud", "SPEECHKIT_FIREBASE_ALLOW_CLOUD").equals("true", ignoreCase = true)
