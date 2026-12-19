@@ -6,7 +6,6 @@
     <string name="speechkit_ime_mic_start">开始听写</string>
     <string name="speechkit_ime_mic_stop">停止听写</string>
     <string name="speechkit_ime_status_idle">点按麦克风开始听写</string>
-    <string name="speechkit_ime_status_connecting">正在连接…</string>
     <string name="speechkit_ime_status_listening">正在聆听…</string>
     <string name="speechkit_ime_status_finishing">正在完成…</string>
     <string name="speechkit_ime_status_committed">已插入</string>

@@ -6,7 +6,6 @@
     <string name="speechkit_ime_mic_start">بدء الإملاء</string>
     <string name="speechkit_ime_mic_stop">إيقاف الإملاء</string>
     <string name="speechkit_ime_status_idle">اضغط على الميكروفون للإملاء</string>
-    <string name="speechkit_ime_status_connecting">جارٍ الاتصال…</string>
     <string name="speechkit_ime_status_listening">جارٍ الاستماع…</string>
     <string name="speechkit_ime_status_finishing">جارٍ الإنهاء…</string>
     <string name="speechkit_ime_status_committed">تم الإدراج</string>

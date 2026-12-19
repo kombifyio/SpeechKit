@@ -211,6 +211,12 @@ Experimental integrations use a separate module. Voice agents now recognize
 their adapter names when resolving supported options. Command-line and MCP
 behavior is unchanged.
 
+## 0.83.16 (2026-12-19)
+
+### Bug Fixes
+
+* **speechkit-android:** record from the mic tap, finish a stop while connecting
+
 ## 0.83.15 (2026-12-19)
 
 ### Features

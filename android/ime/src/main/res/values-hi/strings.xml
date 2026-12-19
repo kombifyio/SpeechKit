@@ -6,7 +6,6 @@
     <string name="speechkit_ime_mic_start">डिक्टेशन शुरू करें</string>
     <string name="speechkit_ime_mic_stop">डिक्टेशन रोकें</string>
     <string name="speechkit_ime_status_idle">डिक्टेट करने के लिए माइक्रोफ़ोन पर टैप करें</string>
-    <string name="speechkit_ime_status_connecting">कनेक्ट हो रहा है…</string>
     <string name="speechkit_ime_status_listening">सुन रहा है…</string>
     <string name="speechkit_ime_status_finishing">पूरा हो रहा है…</string>
     <string name="speechkit_ime_status_committed">डाला गया</string>

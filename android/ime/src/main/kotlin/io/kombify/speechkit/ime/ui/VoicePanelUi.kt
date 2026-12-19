@@ -138,8 +138,9 @@ private fun MicButton(
     state: VoicePanelState,
     onMicToggle: () -> Unit,
 ) {
-    val listening = state is VoicePanelState.Listening
-    val busy = state is VoicePanelState.Connecting || state is VoicePanelState.Finishing
+    // Recording runs from the press: while the session opens the button already stops it.
+    val listening = state is VoicePanelState.Listening || state is VoicePanelState.Connecting
+    val busy = state is VoicePanelState.Finishing
     val blocked = state is VoicePanelState.Blocked
 
     FilledIconButton(
@@ -242,7 +243,7 @@ private fun StatusArea(
                 StatusLabel(stringResource(R.string.speechkit_ime_status_needs_permission))
 
             is VoicePanelState.Connecting ->
-                StatusLabel(stringResource(R.string.speechkit_ime_status_connecting))
+                StatusLabel(stringResource(R.string.speechkit_ime_status_listening))
 
             is VoicePanelState.Finishing ->
                 StatusLabel(stringResource(R.string.speechkit_ime_status_finishing))

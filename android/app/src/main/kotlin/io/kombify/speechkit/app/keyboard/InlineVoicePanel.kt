@@ -687,8 +687,18 @@ class InlineVoicePanel(
                 agentController?.endTurn()
             } else {
                 val c = controller
-                if (c?.state?.value is io.kombify.speechkit.ime.VoicePanelState.Listening) c.toggleMic()
-                else { micRequest = null; resumeAfterGrant = null; hidePanel() }
+                // The press recorded from its start: released while the session still
+                // opens, it finishes like a live segment; one already finishing keeps the
+                // panel until it commits. Only a panel with nothing in flight closes.
+                when (c?.state?.value) {
+                    is io.kombify.speechkit.ime.VoicePanelState.Listening,
+                    is io.kombify.speechkit.ime.VoicePanelState.Connecting,
+                    -> c.confirmDone()
+                    is io.kombify.speechkit.ime.VoicePanelState.Finishing,
+                    is io.kombify.speechkit.ime.VoicePanelState.Committed,
+                    -> Unit
+                    else -> { micRequest = null; resumeAfterGrant = null; hidePanel() }
+                }
             }
             val retained = heldShortcutView
             heldShortcutView = null

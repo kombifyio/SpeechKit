@@ -117,8 +117,10 @@ private fun CompactDictation(
     onConfirmDone: () -> Unit,
     onSwitchKeyboard: () -> Unit,
 ) {
-    val listening = state is VoicePanelState.Listening
-    val active = listening || state is VoicePanelState.Connecting || state is VoicePanelState.Finishing
+    // The microphone records from the press, also while the session opens:
+    // Connecting looks and acts like Listening, so the person speaks at once.
+    val listening = state is VoicePanelState.Listening || state is VoicePanelState.Connecting
+    val active = listening || state is VoicePanelState.Finishing
     val micLabel = stringResource(if (listening) R.string.speechkit_ime_mic_stop else R.string.speechkit_ime_mic_start)
     val doneLabel = stringResource(R.string.speechkit_ime_dictation_done)
     val liveLevel by inputLevelFlow.collectAsState()
@@ -252,9 +254,9 @@ private fun ExpandedDictation(
     onSwitchKeyboard: () -> Unit,
     onStartAgent: (() -> Unit)?,
 ) {
-    val listening = state is VoicePanelState.Listening
+    val listening = state is VoicePanelState.Listening || state is VoicePanelState.Connecting
     val blocked = state is VoicePanelState.Blocked
-    val busy = state is VoicePanelState.Connecting || state is VoicePanelState.Finishing
+    val busy = state is VoicePanelState.Finishing
     val active = listening || busy
     val auraState = state.toOpalState()
     val tapLabel = stringResource(if (listening) R.string.speechkit_ime_mic_stop else R.string.speechkit_ime_mic_start)
@@ -436,7 +438,7 @@ private fun DictationStatusBody(
 
 private fun VoicePanelState.toOpalState(): VoiceAuraState = when (this) {
     is VoicePanelState.Idle, is VoicePanelState.Blocked, is VoicePanelState.NeedsMicPermission -> VoiceAuraState.INACTIVE
-    is VoicePanelState.Connecting -> VoiceAuraState.CONNECTING
+    is VoicePanelState.Connecting -> VoiceAuraState.LISTENING
     is VoicePanelState.Listening -> VoiceAuraState.LISTENING
     is VoicePanelState.Finishing -> VoiceAuraState.PROCESSING
     is VoicePanelState.Committed -> VoiceAuraState.SETTLING
@@ -448,7 +450,7 @@ private fun dictationStatusText(state: VoicePanelState): String = when (state) {
     is VoicePanelState.Idle -> stringResource(R.string.speechkit_ime_status_idle)
     is VoicePanelState.Blocked -> stringResource(R.string.speechkit_ime_status_blocked)
     is VoicePanelState.NeedsMicPermission -> stringResource(R.string.speechkit_ime_status_needs_permission)
-    is VoicePanelState.Connecting -> stringResource(R.string.speechkit_ime_status_connecting)
+    is VoicePanelState.Connecting -> stringResource(R.string.speechkit_ime_status_listening)
     is VoicePanelState.Listening -> stringResource(R.string.speechkit_ime_status_listening)
     is VoicePanelState.Finishing -> stringResource(R.string.speechkit_ime_status_finishing)
     is VoicePanelState.Committed -> stringResource(R.string.speechkit_ime_status_committed)

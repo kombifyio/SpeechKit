@@ -7,7 +7,6 @@
     <string name="speechkit_ime_mic_start">Diktat starten</string>
     <string name="speechkit_ime_mic_stop">Diktat beenden</string>
     <string name="speechkit_ime_status_idle">Bereit</string>
-    <string name="speechkit_ime_status_connecting">Verbinde…</string>
     <string name="speechkit_ime_status_listening">Höre zu…</string>
     <string name="speechkit_ime_status_finishing">Wird abgeschlossen…</string>
     <string name="speechkit_ime_status_committed">Eingefügt</string>

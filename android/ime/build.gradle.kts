@@ -25,6 +25,11 @@ android {
         targetCompatibility = JavaVersion.VERSION_17
     }
 
+    // The keyboard screen catalog renders the panels on the JVM for a local
+    // look (`mise run android:screens:serve`). It records pictures and
+    // asserts nothing, so it lives apart from tests.
+    sourceSets.getByName("test").kotlin.srcDir("src/screenCatalog/kotlin")
+    testOptions.unitTests.isIncludeAndroidResources = true
 }
 
 dependencies {
@@ -50,6 +55,27 @@ dependencies {
     ksp(libs.hilt.compiler)
     implementation(libs.timber)
 
+    testImplementation(platform(libs.compose.bom))
+    testImplementation(libs.compose.ui.test.junit4)
+    testImplementation(libs.compose.ui.test.manifest)
+    testImplementation(libs.robolectric)
+    testImplementation(libs.roborazzi)
+    testImplementation(libs.junit4)
+}
+
+// Renders only when asked: -PscreenCatalogDir=<dir> [-PscreenCatalogOnly=<id,...>].
+val screenCatalogDir = providers.gradleProperty("screenCatalogDir")
+val screenCatalogOnly = providers.gradleProperty("screenCatalogOnly").orElse("")
+tasks.withType<Test>().configureEach {
+    onlyIf { screenCatalogDir.isPresent }
+    if (screenCatalogDir.isPresent) {
+        filter.includeTestsMatching("io.kombify.speechkit.ime.catalog.*")
+        systemProperty("screenCatalog.dir", file(screenCatalogDir.get()).absolutePath)
+        systemProperty("screenCatalog.only", screenCatalogOnly.get())
+        systemProperty("roborazzi.test.record", "true")
+        systemProperty("robolectric.pixelCopyRenderMode", "hardware")
+        outputs.upToDateWhen { false }
+    }
 }
 
 // Kotlin 2.4 turned the kotlinOptions DSL from deprecated into an error.

@@ -126,6 +126,7 @@ class VoicePanelController(
     private var openingJob: Job? = null
     private var policyListener: java.io.Closeable? = null
     private var hasSpokenInSegment = false
+    private var finishWhenOpen = false
     private var lastActivityAtMs = 0L
     private var lastDraftText = ""
     private var editorDraftText = ""
@@ -181,10 +182,13 @@ class VoicePanelController(
 
             is VoicePanelState.Listening -> finishDictation()
 
+            // The microphone has recorded since the press: a tap while the
+            // session still opens ends the segment, it never drops it.
+            is VoicePanelState.Connecting -> finishWhileConnecting()
+
             // Blocked stays blocked; transient states debounce the tap.
             is VoicePanelState.Blocked,
             is VoicePanelState.NeedsMicPermission,
-            is VoicePanelState.Connecting,
             is VoicePanelState.Finishing,
             -> Unit
         }
@@ -194,10 +198,7 @@ class VoicePanelController(
     fun confirmDone() {
         when (state.value) {
             is VoicePanelState.Listening -> finishDictation()
-            is VoicePanelState.Connecting -> {
-                abandonActiveSegment()
-                _state.value = VoicePanelState.Idle
-            }
+            is VoicePanelState.Connecting -> finishWhileConnecting()
             else -> Unit
         }
     }
@@ -246,6 +247,8 @@ class VoicePanelController(
     /** Terminal teardown from the service's onDestroy. */
     fun shutdown() {
         policyListener?.close(); policyListener = null
+        openingJob?.cancel()
+        openingJob = null
         silenceWatchJob?.cancel()
         silenceWatchJob = null
         levelJob?.cancel()
@@ -276,7 +279,9 @@ class VoicePanelController(
         // press, and its frames wait until the session that takes them has
         // started, also while a bearer is renewed or the hosted mint answers.
         hasSpokenInSegment = false
+        finishWhenOpen = false
         lastActivityAtMs = SystemClock.elapsedRealtime()
+        openingJob?.cancel()
         val held = startHeldCapture()
         val capture = captureJob
         openingJob = scope.launch {
@@ -294,6 +299,9 @@ class VoicePanelController(
                 }
                 .getOrElse { error ->
                     if (error is CancellationException) throw error
+                    // A press that was abandoned meanwhile keeps its new state.
+                    ensureActive()
+                    finishWhenOpen = false
                     stopHeldCapture(capture, held)
                     VoiceLog.w(VoiceLog.DICTATION, "voice panel session open failed", error)
                     // A plan denial is not a hiccup: retrying cannot change it.
@@ -320,10 +328,21 @@ class VoicePanelController(
 
             // The system recognizer records the microphone itself and takes no
             // PCM: release ours before it starts (the held frames cannot reach it).
-            if (open.capturesOwnAudio && captureJob === capture) {
+            if (open.capturesOwnAudio) {
                 capture?.cancelAndJoin()
-                captureJob = null
+                if (captureJob === capture) captureJob = null
                 VoiceLog.i(VoiceLog.AUDIO, "voice panel released ${held.release()} to the system recognizer")
+                if (finishWhenOpen) {
+                    // The person stopped before the recognizer could listen, and it
+                    // takes no recorded audio: say so instead of an empty result.
+                    finishWhenOpen = false
+                    _state.value = VoicePanelState.Error(
+                        code = ERROR_AUDIO_CAPTURE,
+                        message = "stopped before the system recognizer listened",
+                        retryable = true,
+                    )
+                    return@launch
+                }
             }
             // Sequence startSegment -> held frames -> live frames: the session
             // never gets PCM before its start frame (same rule as the dev
@@ -333,6 +352,8 @@ class VoicePanelController(
             } catch (error: CancellationException) {
                 throw error
             } catch (error: Exception) {
+                ensureActive()
+                finishWhenOpen = false
                 VoiceLog.w(VoiceLog.DICTATION, "voice panel segment start failed", error)
                 stopHeldCapture(capture, held)
                 if (session === open) releaseSession()
@@ -350,16 +371,51 @@ class VoicePanelController(
                 return@launch
             }
             currentCoroutineContext().ensureActive()
+            lastDraftText = ""
+            editorDraftText = ""
+            editorLeadingSpace = null
+            // The person already stopped while the session opened: the held
+            // frames are the whole segment. Send them, then finish it.
+            if (finishWhenOpen && state.value is VoicePanelState.Finishing) {
+                finishOpenedSegment(open, capture, held)
+                return@launch
+            }
             // A recognizer can report an open/start failure as an event before
             // startSegment returns. Keep that host error instead of replacing
             // it with Listening.
             if (state.value !is VoicePanelState.Connecting) {
+                finishWhenOpen = false
                 stopHeldCapture(capture, held)
                 return@launch
             }
-            lastDraftText = ""
-            editorDraftText = ""
-            editorLeadingSpace = null
+            if (!open.capturesOwnAudio) {
+                // Replay what was said while the session opened before the panel
+                // turns to Listening: a stop during the replay still finishes after
+                // the last held frame.
+                try {
+                    attachHeldCapture(held, open)
+                } catch (error: CancellationException) {
+                    throw error
+                } catch (error: Exception) {
+                    ensureActive()
+                    failOpenedSegment(open, capture, held, error)
+                    return@launch
+                }
+                if (finishWhenOpen && state.value is VoicePanelState.Finishing) {
+                    finishOpenedSegment(open, capture, held)
+                    return@launch
+                }
+                if (state.value !is VoicePanelState.Connecting) {
+                    // A result or failure arrived during the replay: this press is over.
+                    finishWhenOpen = false
+                    capture?.cancel()
+                    if (captureJob === capture) {
+                        captureJob = null
+                        _inputLevel.value = 0f
+                    }
+                    return@launch
+                }
+            }
             lastActivityAtMs = SystemClock.elapsedRealtime()
             _state.value = VoicePanelState.Listening()
             startSilenceWatchdog()
@@ -380,9 +436,66 @@ class VoicePanelController(
                         }
                     }
                 }
-                return@launch
             }
-            attachHeldCapture(held, open)
+        }
+    }
+
+    /**
+     * Finishes a segment the person stopped before its session opened: the
+     * recording has ended, its held frames go out (unless the replay already
+     * sent them), then the segment ends. A failure here is an error the person
+     * can retry, never a panel stuck in Finishing.
+     */
+    private suspend fun finishOpenedSegment(open: StreamingSttSession, capture: Job?, held: HeldCapture) {
+        capture?.cancelAndJoin()
+        if (captureJob === capture) captureJob = null
+        try {
+            if (!stillFinishing(open)) return
+            if (!open.capturesOwnAudio && held.sink == null) {
+                attachHeldCapture(held, open)
+                if (!stillFinishing(open)) return
+            }
+            finishWhenOpen = false
+            open.finishSegment()
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: Exception) {
+            currentCoroutineContext().ensureActive()
+            failOpenedSegment(open, null, held, error)
+        }
+    }
+
+    /**
+     * Whether a segment stopped while connecting still waits for its finish on
+     * [open]; a result, failure or close that arrived meanwhile ended it.
+     */
+    private fun stillFinishing(open: StreamingSttSession): Boolean {
+        if (state.value is VoicePanelState.Finishing && session === open) return true
+        finishWhenOpen = false
+        return false
+    }
+
+    /** Ends a press whose held frames could not reach [open]: a retryable error, the session released. */
+    private suspend fun failOpenedSegment(open: StreamingSttSession, capture: Job?, held: HeldCapture, error: Exception) {
+        finishWhenOpen = false
+        stopHeldCapture(capture, held)
+        VoiceLog.w(VoiceLog.DICTATION, "voice panel could not send the segment spoken while connecting", error)
+        // A Final that landed before the failure is in the field: the panel
+        // goes Idle like after its SegmentDone, which the released session
+        // can no longer deliver.
+        if (state.value is VoicePanelState.Committed) {
+            if (session === open) releaseSession()
+            _state.value = VoicePanelState.Idle
+            return
+        }
+        abandonComposingText()
+        if (session === open) releaseSession()
+        if (state.value is VoicePanelState.Connecting || state.value is VoicePanelState.Finishing) {
+            _state.value = VoicePanelState.Error(
+                code = ERROR_SESSION_CLOSED,
+                message = error.message ?: "segment send failed",
+                retryable = true,
+            )
         }
     }
 
@@ -458,11 +571,28 @@ class VoicePanelController(
 
     /** Ends a capture whose session never started; a newer press keeps its own. */
     private suspend fun stopHeldCapture(capture: Job?, held: HeldCapture) {
-        if (capture == null || captureJob !== capture) return
+        if (capture == null) return
         capture.cancel()
-        captureJob = null
-        _inputLevel.value = 0f
+        if (captureJob === capture) {
+            captureJob = null
+            _inputLevel.value = 0f
+        }
         VoiceLog.i(VoiceLog.AUDIO, "voice panel dropped ${held.release()}: the segment never started")
+    }
+
+    /**
+     * The person stopped (a mic tap, done, or the end of a held press) before the
+     * session opened. Recording ends now; what it held stays and becomes the
+     * whole segment once the session has started (golden rule 1: a slow
+     * connection never costs the words spoken into it).
+     */
+    private fun finishWhileConnecting() {
+        if (finishWhenOpen) return
+        finishWhenOpen = true
+        _state.value = VoicePanelState.Finishing
+        _inputLevel.value = 0f
+        captureJob?.cancel()
+        captureJob = null
     }
 
     private fun startSilenceWatchdog() {
@@ -532,6 +662,9 @@ class VoicePanelController(
                 }
 
                 is TranscriptEvent.SegmentDone -> {
+                    // A segment stopped before its session opened is not sent yet:
+                    // a SegmentDone now belongs to the one before it.
+                    if (finishWhenOpen && state.value is VoicePanelState.Finishing) return@collect
                     if (state.value is VoicePanelState.Committed ||
                         state.value is VoicePanelState.Finishing
                     ) {
@@ -597,6 +730,7 @@ class VoicePanelController(
         val active = state.value is VoicePanelState.Connecting ||
             state.value is VoicePanelState.Listening ||
             state.value is VoicePanelState.Finishing
+        finishWhenOpen = false
         _inputLevel.value = 0f
         silenceWatchJob?.cancel()
         silenceWatchJob = null

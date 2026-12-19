@@ -6,7 +6,6 @@
     <string name="speechkit_ime_mic_start">Iniciar dictado</string>
     <string name="speechkit_ime_mic_stop">Detener dictado</string>
     <string name="speechkit_ime_status_idle">Toca el micrófono para dictar</string>
-    <string name="speechkit_ime_status_connecting">Conectando…</string>
     <string name="speechkit_ime_status_listening">Escuchando…</string>
     <string name="speechkit_ime_status_finishing">Finalizando…</string>
     <string name="speechkit_ime_status_committed">Insertado</string>
