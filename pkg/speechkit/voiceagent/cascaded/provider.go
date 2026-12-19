@@ -27,6 +27,7 @@ var (
 type Provider struct {
 	stt             STT
 	recognizer      RecognitionStreamer
+	complete        func(text, locale string) bool
 	onSpeechStart   func()
 	liveTurn        *liveTurn
 	agent           Agent
@@ -92,6 +93,12 @@ type Deps struct {
 	// still speaking and the turn ends as soon as the recogniser hears the
 	// speaker stop; STT stays the fallback for every turn the stream cannot serve.
 	Recognizer RecognitionStreamer
+	// CompleteUtterance is optional and needs Recognizer. When the user pauses, the provider asks a recognition that
+	// can ([RecognitionFlusher]) for the words so far and CompleteUtterance is asked about them, on the recognition's
+	// goroutine (locale is the turn's language); it must answer at once, without I/O. Words it calls complete (a
+	// spoken command that needs nothing more) end the turn after the short silence that follows the recogniser's own
+	// end of an utterance, instead of the longer silence timer. Every other turn waits as before.
+	CompleteUtterance func(text, locale string) bool
 	// OnSpeechStart is optional. It runs, on its own goroutine, when a user starts speaking after a pause (the first
 	// voiced chunk after at least a second of silence), so a host can prepare the agent leg that follows the turn.
 	OnSpeechStart   func()
@@ -111,6 +118,7 @@ func NewProvider(deps Deps) *Provider {
 	return &Provider{
 		stt:             deps.STT,
 		recognizer:      deps.Recognizer,
+		complete:        deps.CompleteUtterance,
 		onSpeechStart:   deps.OnSpeechStart,
 		agent:           deps.Agent,
 		tts:             deps.TTS,

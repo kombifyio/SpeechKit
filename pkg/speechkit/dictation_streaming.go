@@ -150,12 +150,16 @@ type DictationStreamEvent struct {
 	ProviderItemID string
 	Text           string
 	IsFinal        bool
-	Language       string
-	Provider       string
-	Model          string
-	Confidence     float64
-	Words          []WordConfidence
-	Speakers       *speaker.DiarizationResult
+	// Flushed marks a stream's answer to a flush (a request to recognise the audio received so far without ending,
+	// such as Deepgram's Finalize): Text holds the words of the current utterance so far and IsFinal is false,
+	// because later audio continues the utterance. Streams that cannot flush never set it.
+	Flushed    bool
+	Language   string
+	Provider   string
+	Model      string
+	Confidence float64
+	Words      []WordConfidence
+	Speakers   *speaker.DiarizationResult
 }
 
 // Transcript converts the event into a [Transcript] with the same text,

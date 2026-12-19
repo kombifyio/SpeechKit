@@ -149,30 +149,32 @@ func (c *homeDirectoryCache) evictOldestLocked() {
 	}
 }
 
+// current returns the device list held for key when it was read within maxAge. It never reads the home.
+func (c *homeDirectoryCache) current(key string, maxAge time.Duration) ([]homeDevice, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	entry := c.entries[key]
+	if entry == nil || entry.read.IsZero() || time.Since(entry.read) > maxAge {
+		return nil, false
+	}
+	return entry.devices, true
+}
+
 // devices returns a device list read within maxAge, waiting up to wait for a read under way.
 func (c *homeDirectoryCache) devices(ctx context.Context, key string, maxAge, wait time.Duration,
 	read func(context.Context) ([]homeDevice, error)) ([]homeDevice, bool) {
-	current := func() ([]homeDevice, bool) {
-		c.mu.Lock()
-		defer c.mu.Unlock()
-		entry := c.entries[key]
-		if entry == nil || entry.read.IsZero() || time.Since(entry.read) > maxAge {
-			return nil, false
-		}
-		return entry.devices, true
-	}
-	if devices, ok := current(); ok {
+	if devices, ok := c.current(key, maxAge); ok {
 		return devices, true
 	}
 	loading := c.refresh(key, maxAge, read)
 	if loading == nil {
-		return current()
+		return c.current(key, maxAge)
 	}
 	timer := time.NewTimer(wait)
 	defer timer.Stop()
 	select {
 	case <-loading:
-		return current()
+		return c.current(key, maxAge)
 	case <-timer.C:
 	case <-ctx.Done():
 	}
@@ -255,6 +257,57 @@ func (h *homeDirect) oneShot() bool {
 	return h.cfg.Conversation != nil && h.cfg.Conversation.Snapshot().Mode == "oneshot"
 }
 
+// homeOpenEnd are words a spoken command does not end on: an article, a preposition or a conjunction leaves the
+// sentence open ("Licht an im ...", "turn on the ..."). "ein" is not one: "Schalte das Licht ein" ends on it.
+var homeOpenEnd = map[string]bool{"das": true, "die": true, "der": true, "den": true, "dem": true, "des": true,
+	"im": true, "in": true, "ins": true, "am": true, "vom": true, "von": true, "beim": true, "bei": true, "fuer": true,
+	"eine": true, "einen": true, "und": true, "oder": true, "the": true, "a": true, "of": true, "to": true,
+	"and": true, "or": true, "my": true, "our": true}
+
+// homeLanguage reports whether this path serves a turn's language, and whether it answers in German.
+func homeLanguage(locale string) (german, ok bool) {
+	locale = strings.ToLower(locale)
+	german = strings.HasPrefix(locale, "de")
+	return german, german || strings.HasPrefix(locale, "en")
+}
+
+// homeListMaxAge is how old a device list may be for an intent: "heller" and "dunkler" step from the current level.
+func homeListMaxAge(intent homeIntent) time.Duration {
+	if intent.verb == homeVerbBrighter || intent.verb == homeVerbDimmer {
+		return homeLevelTTL
+	}
+	return homeDirectoryTTL
+}
+
+// complete reports whether the words of an Assist turn heard so far are a home command this path would run as they
+// stand: it parses, and the device list already held resolves it to commands, not to a question. When the person
+// pauses, the turn asks the recogniser for the words so far and asks complete about them, so a complete command ends
+// the turn after a short silence instead of the full end-of-speech wait (recognition_router.go). It never reads the
+// home and never waits; whatever it calls complete still goes through answer on the turn's final transcript.
+func (h *homeDirect) complete(utterance, locale string) bool {
+	if h == nil || !h.oneShot() {
+		return false
+	}
+	if _, ok := homeLanguage(locale); !ok {
+		return false
+	}
+	// "Licht an im" parses as "Licht an" (the parser skips such words), but the person is still naming the room.
+	words := homeWords(utterance)
+	if len(words) == 0 || homeOpenEnd[words[len(words)-1]] {
+		return false
+	}
+	intent, ok := parseHomeIntent(utterance)
+	if !ok {
+		return false
+	}
+	devices, ok := homeDirectories.current(h.key, homeListMaxAge(intent))
+	if !ok || len(devices) == 0 {
+		return false
+	}
+	resolution, ok := resolveHomeIntent(intent, devices)
+	return ok && resolution.plan != nil && len(resolution.question) == 0
+}
+
 // answer runs a spoken home command; handled is false when the turn belongs to the agent. say speaks a sentence
 // ahead of the answer (nil when the caller cannot). err ends a handled turn that was cancelled or overtaken before it
 // acted.
@@ -278,8 +331,8 @@ func (h *homeDirect) answer(ctx context.Context, utterance, locale string, say f
 	if !h.oneShot() {
 		return "", false, nil
 	}
-	german := strings.HasPrefix(strings.ToLower(locale), "de")
-	if !german && !strings.HasPrefix(strings.ToLower(locale), "en") {
+	german, ok := homeLanguage(locale)
+	if !ok {
 		return "", false, nil
 	}
 
@@ -295,11 +348,7 @@ func (h *homeDirect) answer(ctx context.Context, utterance, locale string, say f
 	if !ok {
 		return "", false, nil
 	}
-	maxAge := homeDirectoryTTL
-	if intent.verb == homeVerbBrighter || intent.verb == homeVerbDimmer {
-		maxAge = homeLevelTTL
-	}
-	devices, ok := homeDirectories.devices(ctx, h.key, maxAge, homeDirectoryWait, h.readDevices)
+	devices, ok := homeDirectories.devices(ctx, h.key, homeListMaxAge(intent), homeDirectoryWait, h.readDevices)
 	timing["home_directory_ms"] = time.Since(start).Milliseconds()
 	if err := ctx.Err(); err != nil {
 		return "", true, err

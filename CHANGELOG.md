@@ -211,6 +211,12 @@ Experimental integrations use a separate module. Voice agents now recognize
 their adapter names when resolving supported options. Command-line and MCP
 behavior is unchanged.
 
+## 0.83.18 (2026-12-19)
+
+### Features
+
+* **speechkit:** Assist home commands end the turn early
+
 ## 0.83.17 (2026-12-19)
 
 ### Bug Fixes

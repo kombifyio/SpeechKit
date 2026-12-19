@@ -26,11 +26,18 @@ type RecognitionOptions struct {
 	// Prompt carries a transcript-style vocabulary hint for prompt-biased
 	// streaming recognizers.
 	Prompt string
+	// Complete is optional and concerns a recognition that can flush
+	// ([RecognitionFlusher]): the recogniser passes it the words of the turn
+	// heard so far each time it answers a flush. What the answer ends is the
+	// provider's business: the recogniser calls onFinal only for utterances it
+	// committed itself, as without Complete. Complete answers at once, without
+	// I/O.
+	Complete func(text string) bool
 }
 
 // Recognition is one live recognition of a single turn. onFinal (given to
 // OpenRecognition) runs, on any goroutine, whenever the recogniser has
-// committed an utterance: it heard the speaker stop on its own, which is the
+// committed an utterance (it heard the speaker stop on its own). That is the
 // signal the provider uses to end a turn before the plain silence timer.
 type Recognition interface {
 	// SendPCM adds 16 kHz mono signed 16-bit little-endian audio.
@@ -40,6 +47,17 @@ type Recognition interface {
 	Finish(ctx context.Context) (string, error)
 	// Close releases the recognition without waiting for a result.
 	Close() error
+}
+
+// RecognitionFlusher is an optional [Recognition] extension. Flush asks the
+// recogniser to recognise the audio it has received so far at once, without
+// ending the recognition: the words go to RecognitionOptions.Complete, and
+// later audio continues the utterance. The
+// provider asks for it when a session judges words (Deps.CompleteUtterance)
+// and the speaker has paused, so a complete command is known well before the
+// recogniser would end the utterance on its own.
+type RecognitionFlusher interface {
+	Flush(ctx context.Context) error
 }
 
 const (
@@ -53,23 +71,49 @@ const (
 	// still connecting or slow; an overflow gives the turn to the batch path.
 	recognitionQueueChunks = 1024
 	// earlyCommitSilenceMs is the silence that, together with the recogniser's own
-	// end-of-utterance signal, ends a turn before the plain silence timer.
+	// end-of-utterance signal or words the session calls complete
+	// (Deps.CompleteUtterance), ends a turn before the plain silence timer.
 	earlyCommitSilenceMs = 300
+	// recognitionFlushSilenceMs is the silence after which a turn whose words the
+	// session judges asks the recogniser for the words so far
+	// ([RecognitionFlusher]): a recogniser answers in about 150 ms, so a complete
+	// command ends the turn soon after earlyCommitSilenceMs.
+	recognitionFlushSilenceMs = 250
 	// speechStartSilence is the silence that must precede a voiced chunk for it to count as the start of speech.
 	speechStartSilence = time.Second
 )
+
+// liveChunk is one item of a live turn's queue: audio, or a request to flush
+// the audio sent before it.
+type liveChunk struct {
+	pcm   []byte
+	flush bool
+}
 
 // liveTurn is the streaming recognition of the turn being spoken. Its chunk
 // queue is written only with Provider.mu held and closed once, by the turn's
 // owner, with the same lock.
 type liveTurn struct {
-	chunks   chan []byte
+	chunks   chan liveChunk
 	worker   chan struct{} // closed when the worker returned
 	cancel   context.CancelFunc
+	judged   bool // the session judges the turn's words (RecognitionOptions.Complete)
 	mu       sync.Mutex
 	rec      Recognition
 	failed   bool
-	endHeard bool // the recogniser committed an utterance after the last voiced chunk
+	endHeard bool // the recogniser committed an utterance, or heard a complete one, after the last voiced chunk
+	flushed  bool // the turn's flush was queued after the last voiced chunk
+	flushes  int  // flushes queued in the turn: at most one
+	// said is the text of a turn that was judged complete on the answer to its flush, with nothing voiced since:
+	// it holds every word of the turn, so the turn ends without waiting for the recogniser to close.
+	said string
+	// For a judged turn: the audio queued so far (bytes), and when the recogniser has caught up with the audio that
+	// was queued while it opened. That backlog reaches it in one burst, and a flush before it has worked through the
+	// burst comes back cut: Deepgram finalises only what it has processed, and the cut words are lost (nova-3,
+	// measured: a flush 260-300 ms after a 550-860 ms burst returned "List" or nothing for "Licht an"; 420 ms or more
+	// after it, the whole utterance). A streaming recogniser works through a burst at least as fast as it lasts.
+	queued   int
+	caughtUp time.Time
 }
 
 func (t *liveTurn) fail() {
@@ -83,11 +127,45 @@ func (t *liveTurn) fail() {
 // that feeds the queued audio once it is open.
 func (p *Provider) startLiveTurnLocked(ctx context.Context, preRoll []byte) {
 	turnCtx, cancel := context.WithCancel(ctx)
-	turn := &liveTurn{chunks: make(chan []byte, recognitionQueueChunks), worker: make(chan struct{}), cancel: cancel}
+	turn := &liveTurn{chunks: make(chan liveChunk, recognitionQueueChunks), worker: make(chan struct{}), cancel: cancel}
 	if len(preRoll) > 0 {
-		turn.chunks <- preRoll
+		turn.chunks <- liveChunk{pcm: preRoll}
+		turn.queued = len(preRoll)
 	}
 	opts := RecognitionOptions{Locale: p.locale, Keyterms: p.keyterms, Prompt: p.prompt}
+	if complete := p.complete; complete != nil {
+		turn.judged = true
+		// The judge sees the words as the turn will (normalised) in the turn's language, and only words recognised
+		// after the speaker paused: words of an earlier pause, before the speaker went on, end nothing.
+		// A turn is flushed once, so every flush answer answers that flush (a recogniser cannot say which request
+		// it answers), and a judgment counts only while nothing was voiced after it. A speaker who goes on after the
+		// pause gets the plain silence timer.
+		locale, normalize := p.locale, p.normalizeTranscript
+		opts.Complete = func(heard string) bool {
+			turn.mu.Lock()
+			flushed := turn.flushed && turn.flushes == 1
+			turn.mu.Unlock()
+			if !flushed {
+				return false
+			}
+			text := heard
+			if normalize != nil {
+				if normalized := strings.TrimSpace(normalize(text)); normalized != "" {
+					text = normalized
+				}
+			}
+			if !complete(text, locale) {
+				return false
+			}
+			turn.mu.Lock()
+			defer turn.mu.Unlock()
+			if !turn.flushed || turn.flushes != 1 {
+				return false
+			}
+			turn.endHeard, turn.said = true, heard
+			return true
+		}
+	}
 	p.liveTurn = turn
 	go func() {
 		defer close(turn.worker)
@@ -104,11 +182,25 @@ func (p *Provider) startLiveTurnLocked(ctx context.Context, preRoll []byte) {
 			}
 			return
 		}
+		flusher, _ := rec.(RecognitionFlusher)
 		turn.mu.Lock()
 		turn.rec = rec
+		if flusher != nil {
+			turn.caughtUp = time.Now().Add(time.Duration(turn.queued/32) * time.Millisecond) // 32 bytes per millisecond
+		}
 		turn.mu.Unlock()
 		for chunk := range turn.chunks {
-			if err := rec.SendPCM(turnCtx, chunk); err != nil {
+			if chunk.flush {
+				if err := flusher.Flush(turnCtx); err != nil {
+					logutil.Resolve(p.logger).Warn("cascaded: streaming recognition flush failed; using batch recognition", "code", turnFailureCode(err))
+					turn.fail()
+					for range turn.chunks {
+					}
+					return
+				}
+				continue
+			}
+			if err := rec.SendPCM(turnCtx, chunk.pcm); err != nil {
 				logutil.Resolve(p.logger).Warn("cascaded: streaming recognition audio failed; using batch recognition", "code", turnFailureCode(err))
 				turn.fail()
 				for range turn.chunks {
@@ -140,15 +232,46 @@ func (p *Provider) feedLiveTurnLocked(ctx context.Context, chunk []byte, voiced 
 		p.startLiveTurnLocked(ctx, append([]byte(nil), p.buffer[start:]...))
 		return
 	}
-	if voiced {
+	if voiced || p.liveTurn.judged {
 		p.liveTurn.mu.Lock()
-		p.liveTurn.endHeard = false
+		if voiced {
+			p.liveTurn.endHeard, p.liveTurn.flushed, p.liveTurn.said = false, false, ""
+		}
+		p.liveTurn.queued += len(chunk) // counted before the worker can take it, for the catch-up time
 		p.liveTurn.mu.Unlock()
 	}
 	select {
-	case p.liveTurn.chunks <- append([]byte(nil), chunk...):
+	case p.liveTurn.chunks <- liveChunk{pcm: append([]byte(nil), chunk...)}:
 	default:
 		p.liveTurn.fail() // the recognition cannot keep up; the turn falls back to batch recognition
+	}
+}
+
+// flushLiveTurnLocked asks the recogniser of a turn whose words the session
+// judges for the words so far, once per turn, after a pause of
+// recognitionFlushSilenceMs and once the recogniser has caught up with the
+// audio it received when it opened. Called with p.mu held.
+func (p *Provider) flushLiveTurnLocked(silentFor int64) {
+	turn := p.liveTurn
+	if turn == nil || !turn.judged || silentFor < recognitionFlushSilenceMs {
+		return
+	}
+	turn.mu.Lock()
+	if turn.flushes > 0 || turn.failed || turn.caughtUp.IsZero() || time.Now().Before(turn.caughtUp) {
+		turn.mu.Unlock()
+		return
+	}
+	turn.flushed = true
+	turn.flushes++
+	turn.mu.Unlock()
+	select {
+	case turn.chunks <- liveChunk{flush: true}:
+	default:
+		// The queue is full: undo, so the next chunk asks again.
+		turn.mu.Lock()
+		turn.flushed = false
+		turn.flushes--
+		turn.mu.Unlock()
 	}
 }
 
@@ -188,13 +311,17 @@ func (t *liveTurn) recognized(ctx context.Context) (text, reason string) {
 		return "", "audio_not_delivered_in_time"
 	}
 	t.mu.Lock()
-	rec, failed := t.rec, t.failed
+	rec, failed, said := t.rec, t.failed, strings.TrimSpace(t.said)
 	t.mu.Unlock()
 	if rec == nil || failed {
 		if rec != nil {
 			_ = rec.Close()
 		}
 		return "", "stream_unavailable"
+	}
+	if said != "" {
+		go func() { _ = rec.Close() }() // the words are known: the turn does not wait for the recogniser to close
+		return said, ""
 	}
 	text, err := rec.Finish(waitCtx)
 	_ = rec.Close()

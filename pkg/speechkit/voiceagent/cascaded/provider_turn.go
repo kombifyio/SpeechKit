@@ -24,6 +24,7 @@ func (p *Provider) maybeTriggerLocked() {
 	}
 	now := time.Now()
 	silentFor := now.Sub(p.lastVoiceAt).Milliseconds()
+	p.flushLiveTurnLocked(silentFor)
 	if silentFor >= int64(p.cfg.SilenceTurnMs) || bufMs >= int64(p.cfg.MaxTurnMs) || p.liveTurnEndedLocked(silentFor) {
 		p.fire()
 	}

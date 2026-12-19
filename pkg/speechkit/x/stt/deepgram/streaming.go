@@ -48,7 +48,14 @@ type deepgramDictationStream struct {
 	openedAt  time.Time
 	sequence  atomic.Int64
 	closeOnce atomic.Bool
+	flushed   atomic.Bool // Flush was asked: Receive marks the answers to Finalize (DictationStreamEvent.Flushed)
 	pending   []speechkit.DictationStreamEvent
+	// ended is set by Receive once Deepgram closed the session. The close frame
+	// can deliver the last utterance (one that never got its speech_final), and
+	// the socket is gone afterwards: the next Receive ends with io.EOF instead
+	// of reading a closed connection, which a voice turn took as a failed
+	// recognition and recognised again in batch.
+	ended bool
 }
 
 // StartSpeakerStream implements [speaker.StreamingProvider] over the Listen
@@ -339,11 +346,25 @@ func (s *deepgramDictationStream) Finalize(ctx context.Context) error {
 	return s.conn.Write(ctx, websocket.MessageText, []byte(`{"type":"CloseStream"}`))
 }
 
+// Flush asks Deepgram to recognise the audio it has received so far (its
+// Finalize message) and keeps the session open: Receive answers with a draft
+// of the current utterance (DictationStreamEvent.Flushed), empty when nothing
+// more was said, and later audio continues the utterance. A voice turn uses it to learn after a short pause
+// whether the words so far are a complete command.
+func (s *deepgramDictationStream) Flush(ctx context.Context) error {
+	s.flushed.Store(true)
+	return s.conn.Write(ctx, websocket.MessageText, []byte(`{"type":"Finalize"}`))
+}
+
 func (s *deepgramDictationStream) Receive(ctx context.Context) (speechkit.DictationStreamEvent, error) {
 	for {
+		if s.ended {
+			return speechkit.DictationStreamEvent{}, io.EOF
+		}
 		typ, payload, err := s.conn.Read(ctx)
 		if err != nil {
 			if stt.IsWebSocketClose(err) {
+				s.ended = true
 				if ev, ok := s.drainPending(); ok {
 					return ev, nil
 				}
@@ -369,15 +390,30 @@ func (s *deepgramDictationStream) Receive(ctx context.Context) (speechkit.Dictat
 			continue
 		}
 		frame := event.dictationEvent(s.provider, s.model, s.language, s.sessionID, s.sequence.Add(1), time.Since(s.openedAt).Milliseconds())
+		// The answer to a Flush never ends the utterance: the speaker only paused, and later audio continues it. A
+		// stream that was never flushed reads every result as before.
+		flushAnswer := event.FromFinalize && s.flushed.Load()
+		speechFinal := event.SpeechFinal && !flushAnswer
 		if frame.Text == "" && len(frame.Words) == 0 {
-			if event.SpeechFinal {
+			if speechFinal {
 				if ev, ok := s.drainPending(); ok {
 					return ev, nil
 				}
 			}
+			if flushAnswer {
+				// A Flush that heard nothing more still answers, with the utterance so far.
+				if len(s.pending) > 0 {
+					draft := s.pendingDraft()
+					draft.Flushed = true
+					return draft, nil
+				}
+				frame.IsFinal = false
+				frame.Flushed = true
+				return frame, nil
+			}
 			continue
 		}
-		if event.SpeechFinal {
+		if speechFinal {
 			s.pushPending(frame)
 			if ev, ok := s.drainPending(); ok {
 				return ev, nil
@@ -386,9 +422,12 @@ func (s *deepgramDictationStream) Receive(ctx context.Context) (speechkit.Dictat
 		}
 		if event.IsFinal {
 			s.pushPending(frame)
-			return s.pendingDraft(), nil
+			draft := s.pendingDraft()
+			draft.Flushed = flushAnswer
+			return draft, nil
 		}
 		frame.IsFinal = false
+		frame.Flushed = flushAnswer
 		frame.Text = pipeline.JoinTranscriptFragments(append(pendingTexts(s.pending), frame.Text)...)
 		return frame, nil
 	}
@@ -440,10 +479,12 @@ func (s *deepgramDictationStream) Close() error {
 }
 
 type deepgramStreamingResponse struct {
-	Type        string          `json:"type"`
-	IsFinal     bool            `json:"is_final"`
-	SpeechFinal bool            `json:"speech_final"`
-	Channel     deepgramChannel `json:"channel"`
+	Type        string `json:"type"`
+	IsFinal     bool   `json:"is_final"`
+	SpeechFinal bool   `json:"speech_final"`
+	// FromFinalize marks the answer to a Finalize message (Flush).
+	FromFinalize bool            `json:"from_finalize"`
+	Channel      deepgramChannel `json:"channel"`
 }
 
 // decodeDeepgramStreamMessage decodes one Listen message. Only Results carry a

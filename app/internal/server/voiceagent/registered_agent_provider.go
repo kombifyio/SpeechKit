@@ -110,8 +110,13 @@ func (p *RegisteredAgentProvider) Connect(ctx context.Context, cfg LiveConfigFra
 		agent.OnDispatchAcknowledged = cfg.TurnReceiptDispatched
 		deps.Agent = &receiptCascadedAgent{agent: agent, sessionID: cfg.VoiceSessionID, start: cfg.TurnReceiptStart, done: cfg.TurnReceiptDone, turns: &companionTurnAgent{}}
 	} else {
-		// An Assist turn that is a spoken home command ("Licht an") runs it directly (home_direct.go).
-		deps.Agent = newHomeDirectAgent(&companionTurnAgent{inner: agent, fallback: fallback}, newHomeDirect(cfg, secret))
+		// An Assist turn that is a spoken home command ("Licht an") runs it directly (home_direct.go), and ends as
+		// soon as its words are a complete command instead of after the full end-of-speech wait.
+		home := newHomeDirect(cfg, secret)
+		deps.Agent = newHomeDirectAgent(&companionTurnAgent{inner: agent, fallback: fallback}, home)
+		if home != nil {
+			deps.CompleteUtterance = home.complete
+		}
 	}
 	if warm := gatewayPolicyWarmer(ctx, cfg.AgentEndpoint, client); warm != nil {
 		// The Gateway reads the agent plugin policy before every turn; asking for that read when the session opens and
