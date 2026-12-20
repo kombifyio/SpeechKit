@@ -1,3 +1,5 @@
+//go:build linux
+
 package wakewordtraining
 
 // A user's own delete of a wake-word clip leaves no record behind once the

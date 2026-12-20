@@ -211,6 +211,12 @@ Experimental integrations use a separate module. Voice agents now recognize
 their adapter names when resolving supported options. Command-line and MCP
 behavior is unchanged.
 
+## 0.84.1 (2026-12-20)
+
+### Bug Fixes
+
+* **speechkit:** isolate Foundry CLI, synchronize loopback receipt and match Linux handler build
+
 ## 0.84.0 (2026-12-20)
 
 ### Features
