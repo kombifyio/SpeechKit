@@ -211,6 +211,45 @@ Experimental integrations use a separate module. Voice agents now recognize
 their adapter names when resolving supported options. Command-line and MCP
 behavior is unchanged.
 
+## 0.84.0 (2026-12-20)
+
+### Features
+
+* **journey-e:** wire real Android voice, SpeechKit consent, and Supply Dock sources
+* **journeys:** Journey E served proof and window coverage, Journey D Agents reader as a window lane
+* **speechkit:** Assist home commands end the turn early
+* **speechkit:** Assist runs spoken home commands directly
+* **speechkit:** consume governed Edge Device remediation channel in cloudlink
+* **speechkit:** report database check on live health endpoint
+* **voice:** admit the Gateway pin caller, consume the session pin in SpeechKit and sample TurnDelivery offline
+* **voice:** link SpeechKit turn delivery, interruptions, and verified outcomes to usage ledger
+
+### Bug Fixes
+
+* **api,agents,speechkit:** add PG replay guards, pinned pagination, unified SSE, remove OpenWiki
+* **ci:** bind website revision, order SDK builds, run headless AppLink checks and update serde
+* **delivery:** restore 100755 executable mode on sub-product mise delivery tasks
+* **delivery:** sync fresh dispatch connections and cause diagnostics
+* **public-beta:** build Workbench workspace dependencies before its typecheck and stop the SpeechKit Windows pnpm install race (, )
+* **public-beta:** use aqua sqlc backend and SpeechKit frontend check script
+* **speechkit-android:** account for the speech held from the mic press
+* **speechkit-android:** record from the mic tap, finish a stop while connecting
+* **speechkit-release:** wait long enough for the Android sibling before staging OSS assets
+* **speechkit:** a Box wake word runs Assist on the Companion route, not the Voice Agent model
+* **speechkit:** compile desktop and Voice UI messages from the locked plugin
+* **speechkit:** fail open budget, limit and authority checks with 60-minute grace
+* **speechkit:** fail over Gemini connect and receive errors to Deepgram in-session
+* **speechkit:** find renamed vendor model families in model freshness discovery
+* **speechkit:** pass the Foundry resource model list credential to the model freshness gate
+* **speechkit:** preflight:release builds the Windows bundle once; health depends on build (, )
+* **speechkit:** resolve the nested voiceagent module without go.work
+* **speechkit:** Windows lint analyses natively and go vet and go test find their packages again
+* **voice:** the Companion answers again, dictation is not cut off, and no provider ends a session
+
+### Release documentation
+
+* **release:** add published SpeechKit 0.83.0 highlights
+
 ## 0.83.19 (2026-12-19)
 
 ### Bug Fixes
