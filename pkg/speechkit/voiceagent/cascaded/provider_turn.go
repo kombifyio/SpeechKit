@@ -50,27 +50,122 @@ func (p *Provider) processorLoop(parent context.Context) {
 	}
 }
 
-func (p *Provider) processOneTurn(ctx context.Context) {
-	if ctx.Err() != nil {
-		return
+type pendingTextTurn struct {
+	seq  uint64
+	text string
+}
+
+func (p *Provider) beginTurnLocked(parent context.Context) (context.Context, uint64, context.CancelFunc) {
+	turnCtx, cancel := context.WithCancel(parent)
+	p.latestSubmittedSeq++
+	seq := p.latestSubmittedSeq
+	if p.activeTurnCancel != nil {
+		p.activeTurnCancel()
 	}
+	p.activeTurnSeq = seq
+	p.activeTurnCancel = cancel
+	p.turnActive = true
+	p.turnOutputting = false
+	p.bargeVoicedMs = 0
+	return turnCtx, seq, cancel
+}
+
+func (p *Provider) beginSubmittedTurnLocked(parent context.Context, seq uint64) (context.Context, uint64, context.CancelFunc, bool) {
+	if seq <= p.cancelledThrough {
+		return nil, 0, nil, false
+	}
+	turnCtx, cancel := context.WithCancel(parent)
+	if p.activeTurnCancel != nil {
+		p.activeTurnCancel()
+	}
+	p.activeTurnSeq = seq
+	p.activeTurnCancel = cancel
+	p.turnActive = true
+	p.turnOutputting = false
+	p.bargeVoicedMs = 0
+	return turnCtx, seq, cancel, true
+}
+
+func (p *Provider) endTurn(seq uint64, cancel context.CancelFunc) {
+	cancel()
 	p.mu.Lock()
-	if len(p.buffer) == 0 {
-		p.mu.Unlock()
+	if p.activeTurnSeq == seq {
+		p.activeTurnCancel = nil
+		p.turnActive = false
+		p.turnOutputting = false
+		if p.pendingAudioChunks == 0 {
+			p.bargeVoicedMs = 0
+		}
+	}
+	p.mu.Unlock()
+}
+
+func (p *Provider) setTurnOutputting(seq uint64, active bool) {
+	p.mu.Lock()
+	if p.activeTurnSeq == seq {
+		p.turnOutputting = active
+		if !active && p.pendingAudioChunks == 0 {
+			p.bargeVoicedMs = 0
+		}
+	}
+	p.mu.Unlock()
+}
+
+func (p *Provider) processOneTurn(parent context.Context) {
+	if parent.Err() != nil {
 		return
 	}
-	pcm := p.buffer
-	p.buffer = nil
-	p.lastVoiceAt = time.Time{}
-	live := p.takeLiveTurnLocked()
-	p.mu.Unlock()
+	// Drain queued SendText turns in submission order before buffered audio,
+	// checking pendingTexts and claiming buffered audio + turnCtx atomically
+	// under p.mu so a concurrent SendText cannot be overtaken by older audio.
+	var (
+		pcm        []byte
+		live       *liveTurn
+		turnCtx    context.Context
+		turnSeq    uint64
+		turnCancel context.CancelFunc
+	)
+	for {
+		if parent.Err() != nil {
+			return
+		}
+		p.mu.Lock()
+		if len(p.pendingTexts) > 0 {
+			nextText := p.pendingTexts[0]
+			p.pendingTexts = p.pendingTexts[1:]
+			tCtx, tSeq, tCancel, ok := p.beginSubmittedTurnLocked(parent, nextText.seq)
+			p.mu.Unlock()
+			if !ok {
+				continue
+			}
+			err := p.runTurn(parent, tCtx, tSeq, nextText.text, false)
+			wasCanceled := tCtx.Err() != nil
+			p.endTurn(tSeq, tCancel)
+			if err != nil && !wasCanceled && parent.Err() == nil {
+				p.emitError(turnFailureCode(err))
+			}
+			continue
+		}
+		if len(p.buffer) == 0 {
+			p.mu.Unlock()
+			return
+		}
+		pcm = p.buffer
+		p.buffer = nil
+		p.lastVoiceAt = time.Time{}
+		live = p.takeLiveTurnLocked()
+		turnCtx, turnSeq, turnCancel = p.beginTurnLocked(parent)
+		p.mu.Unlock()
+		break
+	}
+	defer p.endTurn(turnSeq, turnCancel)
 
 	duration := float64(PCMDurationMs(pcm)) / 1000.0
 	emit := func(m *Message) {
 		select {
 		case p.messages <- m:
 		case <-p.closedCh:
-		case <-ctx.Done():
+		case <-turnCtx.Done():
 		}
 	}
 
@@ -81,7 +176,7 @@ func (p *Provider) processOneTurn(ctx context.Context) {
 	if live != nil {
 		// The recogniser has heard the turn while it was spoken: its transcript is ready or
 		// nearly so. Any turn it cannot serve is recognised from the buffered audio below.
-		text, reason := live.recognized(ctx)
+		text, reason := live.recognized(turnCtx)
 		if reason == "" {
 			sttResult = &stt.Result{Text: text}
 			streamed = true
@@ -90,7 +185,7 @@ func (p *Provider) processOneTurn(ctx context.Context) {
 		}
 	}
 	if sttResult == nil {
-		sttResult, err = p.stt.Route(ctx, pcm, duration, stt.TranscribeOpts{
+		sttResult, err = p.stt.Route(turnCtx, pcm, duration, stt.TranscribeOpts{
 			Language:        p.locale,
 			Keyterms:        p.keyterms,
 			VocabularyHints: customize.RecognitionHints{Prompt: p.prompt, Keyterms: p.keyterms},
@@ -99,12 +194,12 @@ func (p *Provider) processOneTurn(ctx context.Context) {
 	}
 	p.noteSTT(time.Since(sttStarted), streamed)
 	if err != nil {
-		if ctx.Err() == nil {
+		if turnCtx.Err() == nil && parent.Err() == nil {
 			p.emitError("stt_failed")
 		}
 		return
 	}
-	if ctx.Err() != nil {
+	if turnCtx.Err() != nil || parent.Err() != nil {
 		return
 	}
 	if sttResult == nil || strings.TrimSpace(sttResult.Text) == "" {
@@ -118,7 +213,7 @@ func (p *Provider) processOneTurn(ctx context.Context) {
 	}
 	emit(inputTranscriptMessage(sttResult))
 
-	if err := p.runTurn(ctx, sttResult.Text, true); err != nil && ctx.Err() == nil {
+	if err := p.runTurn(parent, turnCtx, turnSeq, sttResult.Text, true); err != nil && turnCtx.Err() == nil && parent.Err() == nil {
 		p.emitError(turnFailureCode(err))
 	}
 }
@@ -166,7 +261,7 @@ func inputTranscriptMessageFromSpeakerFrame(frame *speaker.SpeakerFrame) *Messag
 	return msg
 }
 
-func (p *Provider) runTurn(ctx context.Context, userText string, skipInputTranscript bool) (turnErr error) {
+func (p *Provider) runTurn(parent, ctx context.Context, turnSeq uint64, userText string, skipInputTranscript bool) (turnErr error) {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -179,14 +274,30 @@ func (p *Provider) runTurn(ctx context.Context, userText string, skipInputTransc
 			timing.set("stt_streamed", 0)
 		}
 	}
+	p.setTurnOutputting(turnSeq, true)
 	defer func() {
-		if turnErr != nil || ctx.Err() != nil {
+		p.setTurnOutputting(turnSeq, false)
+		if parent.Err() != nil {
+			return
+		}
+		if ctx.Err() != nil {
+			// Turn was cancelled (CancelResponse / barge-in): emit Done on the
+			// session context so the adapter clears replyActive and advances
+			// its receive epoch for the next utterance.
+			select {
+			case p.messages <- &Message{Done: true}:
+			case <-p.closedCh:
+			case <-parent.Done():
+			}
+			return
+		}
+		if turnErr != nil {
 			return
 		}
 		select {
 		case p.messages <- &Message{Done: true, Metadata: timing.snapshot(p.agent)}:
 		case <-p.closedCh:
-		case <-ctx.Done():
+		case <-parent.Done():
 		}
 	}()
 	if !skipInputTranscript {
@@ -209,7 +320,7 @@ func (p *Provider) runTurn(ctx context.Context, userText string, skipInputTransc
 		SystemPrompt:      systemPrompt,
 	}
 	if streamer, ok := p.agent.(StreamingAgent); ok && p.tts != nil {
-		return p.runStreamedTurn(ctx, streamer, userText, agentInput, locale, voice, timing)
+		return p.runStreamedTurn(ctx, turnSeq, streamer, userText, agentInput, locale, voice, timing)
 	}
 	out, err := p.agent.Run(ctx, agentInput)
 	if err != nil {
@@ -251,12 +362,11 @@ func (p *Provider) runTurn(ctx context.Context, userText string, skipInputTransc
 	if ttsResult != nil && len(ttsResult.Audio) > 0 {
 		timing.mark("first_audio_ms")
 		for _, frag := range ChunkAudio(ttsResult.Audio, 8192) {
-			select {
-			case p.messages <- &Message{Audio: frag}:
-			case <-p.closedCh:
-				return nil
-			case <-ctx.Done():
-				return ctx.Err()
+			if err := p.enqueueAudio(ctx, &Message{Audio: frag, turnSeq: turnSeq}); err != nil {
+				if errors.Is(err, ErrClosed) {
+					return nil
+				}
+				return err
 			}
 		}
 	}

@@ -671,3 +671,43 @@ func TestNativeBackgroundTaskIsCanceledOnClose(t *testing.T) {
 		t.Fatalf("a canceled task must not speak: %v", media.texts())
 	}
 }
+
+func TestStopInterruptAndAuraVoiceSanitization(t *testing.T) {
+	for _, tc := range []struct {
+		text, core string
+		want       bool
+	}{
+		{"Stopp", "kubi", true},
+		{"Stop!", "kubi", true},
+		{"Hey Kubi, stopp bitte", "kubi", true},
+		{"Abbrechen", "kombify", true},
+		{"Sei still", "kubi", true},
+		{"Halt, aufhören!", "kubi", true},
+		{"Stopp die Musik", "kubi", false},
+		{"Stopp?", "kubi", false},
+		{"Danke", "kubi", false},
+	} {
+		if got := isStopInterruptCommand(tc.text, tc.core); got != tc.want {
+			t.Fatalf("isStopInterruptCommand(%q, %q) = %v, want %v", tc.text, tc.core, got, tc.want)
+		}
+	}
+	if got := sanitizeProviderVoice("gemini", "aura-2-thalia-en"); got != "Kore" {
+		t.Fatalf("sanitizeProviderVoice(gemini, aura-2-thalia-en) = %q, want Kore", got)
+	}
+	if got := sanitizeProviderVoice("openai", "aura-2-thalia-en"); got != "" {
+		t.Fatalf("sanitizeProviderVoice(openai, aura-2-thalia-en) = %q, want empty", got)
+	}
+	if got := sanitizeProviderVoice("deepgram", "aura-2-thalia-en"); got != "aura-2-thalia-en" {
+		t.Fatalf("sanitizeProviderVoice(deepgram, aura-2-thalia-en) = %q, want aura-2-thalia-en", got)
+	}
+}
+
+func TestRegisteredAgentProviderImplementsCancelAndPending(t *testing.T) {
+	var p LiveProviderAdapter = NewRegisteredAgentProvider(CascadedDeps{}, nil)
+	if _, ok := p.(LiveResponseCanceller); !ok {
+		t.Fatal("RegisteredAgentProvider must implement LiveResponseCanceller")
+	}
+	if _, ok := p.(LivePendingResponse); !ok {
+		t.Fatal("RegisteredAgentProvider must implement LivePendingResponse")
+	}
+}

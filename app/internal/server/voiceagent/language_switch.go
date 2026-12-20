@@ -95,3 +95,20 @@ func geminiVoiceForAura(voice string) string {
 	}
 	return "Kore"
 }
+
+// sanitizeProviderVoice prevents Deepgram Aura voice IDs (from a Box start
+// frame or a default persona) from reaching realtime providers that reject
+// unknown voice names.
+func sanitizeProviderVoice(provider, voice string) string {
+	if !strings.HasPrefix(strings.ToLower(strings.TrimSpace(voice)), "aura-") {
+		return voice
+	}
+	switch normalizeProviderName(provider) {
+	case "gemini":
+		return geminiVoiceForAura(voice)
+	case "openai", "gpt-live", "foundry-gpt-live", "xai", "assemblyai":
+		return ""
+	default:
+		return voice
+	}
+}

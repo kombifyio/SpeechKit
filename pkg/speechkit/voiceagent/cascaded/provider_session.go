@@ -116,8 +116,15 @@ func (p *Provider) UpdateInstructions(ctx context.Context, cfg SessionConfig) er
 	return nil
 }
 
+const (
+	cascadedBargeInMs     = 200
+	cascadedBargeInMinRMS = 900.0 / 32768.0
+)
+
 // SendAudio appends PCM to the current turn buffer and triggers
-// processing when a silence boundary is reached.
+// processing when a silence boundary is reached. Sustained speech while a
+// reply is outputting cancels the active turn so full-duplex barge-in works
+// on cascaded and registered-agent sessions as well as realtime providers.
 func (p *Provider) SendAudio(chunk []byte) error {
 	ctx, err := p.activeContext()
 	if err != nil {
@@ -134,15 +141,44 @@ func (p *Provider) SendAudio(chunk []byte) error {
 	p.buffer = append(p.buffer, chunk...)
 	voiced := false
 	speechStarted := false
-	if rms := ChunkRMS(chunk); rms > p.cfg.SilenceRMSThreshold {
+	bargeTriggered := false
+	var bargeCancel context.CancelFunc
+	rms := ChunkRMS(chunk)
+	if rms > p.cfg.SilenceRMSThreshold {
 		now := time.Now()
 		speechStarted = p.onSpeechStart != nil && now.Sub(p.lastVoiceAt) >= speechStartSilence
 		p.lastVoiceAt = now
 		voiced = true
 	}
+	if p.turnOutputting || (p.pendingAudioChunks > 0 && p.activeTurnSeq > p.cancelledThrough) {
+		bargeRMS := max(p.cfg.SilenceRMSThreshold*1.8, cascadedBargeInMinRMS)
+		if rms >= bargeRMS {
+			p.bargeVoicedMs += PCMDurationMs(chunk)
+			if p.bargeVoicedMs >= cascadedBargeInMs {
+				bargeTriggered = true
+				p.turnOutputting = false
+				p.bargeVoicedMs = 0
+				p.cancelledThrough = max(p.cancelledThrough, p.activeTurnSeq)
+				bargeCancel = p.activeTurnCancel
+				p.activeTurnCancel = nil
+			}
+		} else {
+			p.bargeVoicedMs = 0
+		}
+	}
 	p.feedLiveTurnLocked(ctx, chunk, voiced)
 	p.maybeTriggerLocked()
 	p.mu.Unlock()
+	if bargeTriggered {
+		if bargeCancel != nil {
+			bargeCancel()
+		}
+		select {
+		case p.messages <- &Message{Interrupted: true}:
+		case <-p.closedCh:
+		case <-ctx.Done():
+		}
+	}
 	if speechStarted {
 		go p.onSpeechStart()
 	}
@@ -153,6 +189,76 @@ func (p *Provider) SendAudio(chunk []byte) error {
 		}
 	}
 	return nil
+}
+
+// CancelResponse aborts any in-flight STT/agent/TTS turn, discards queued
+// SendText submissions, and marks queued downlink audio for discard in Receive.
+func (p *Provider) CancelResponse() error {
+	p.mu.Lock()
+	cancel := p.activeTurnCancel
+	p.activeTurnCancel = nil
+	p.turnOutputting = false
+	p.bargeVoicedMs = 0
+	p.pendingTexts = nil
+	p.cancelledThrough = max(p.cancelledThrough, max(p.activeTurnSeq, p.latestSubmittedSeq))
+	p.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	return nil
+}
+
+// ResponsePending reports whether a cascaded turn is currently executing.
+func (p *Provider) ResponsePending() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.turnActive
+}
+
+func (p *Provider) isCancelledAudio(msg *Message) bool {
+	if msg == nil || msg.turnSeq == 0 {
+		return false
+	}
+	if len(msg.Audio) == 0 || msg.InputTranscript != "" || msg.OutputTranscript != "" || msg.Done || msg.Interrupted || msg.ErrorCode != "" {
+		return false
+	}
+	p.mu.Lock()
+	if p.pendingAudioChunks > 0 {
+		p.pendingAudioChunks--
+	}
+	cancelled := msg.turnSeq <= p.cancelledThrough
+	p.mu.Unlock()
+	return cancelled
+}
+
+func (p *Provider) enqueueAudio(ctx context.Context, msg *Message) error {
+	p.mu.Lock()
+	cancelled := msg.turnSeq > 0 && msg.turnSeq <= p.cancelledThrough
+	if !cancelled {
+		p.pendingAudioChunks++
+	}
+	p.mu.Unlock()
+	if cancelled {
+		return nil
+	}
+	select {
+	case p.messages <- msg:
+		return nil
+	case <-p.closedCh:
+		p.mu.Lock()
+		if p.pendingAudioChunks > 0 {
+			p.pendingAudioChunks--
+		}
+		p.mu.Unlock()
+		return ErrClosed
+	case <-ctx.Done():
+		p.mu.Lock()
+		if p.pendingAudioChunks > 0 {
+			p.pendingAudioChunks--
+		}
+		p.mu.Unlock()
+		return ctx.Err()
+	}
 }
 
 // SendAudioStreamEnd forces the current buffer to be treated as a
@@ -177,8 +283,10 @@ func (p *Provider) SendAudioStreamEnd() error {
 	return nil
 }
 
-// SendText injects a text turn (skipping STT). Useful for testing and
-// for clients that already have a transcript from their own STT.
+// SendText injects a text turn (skipping STT). Submissions are ordered on the
+// single processorLoop so consecutive text calls never overtake each other,
+// older audio buffers never discard a newer text turn, and CancelResponse
+// invalidates queued submissions cleanly.
 func (p *Provider) SendText(text string) error {
 	ctx, err := p.activeContext()
 	if err != nil {
@@ -187,27 +295,48 @@ func (p *Provider) SendText(text string) error {
 	if strings.TrimSpace(text) == "" {
 		return nil
 	}
-	go func() {
-		defer p.recoverGoroutine("runTurn")
-		if err := p.runTurn(ctx, text, false); err != nil && ctx.Err() == nil {
-			p.emitError(turnFailureCode(err))
-		}
-	}()
+	p.mu.Lock()
+	if ctx.Err() != nil {
+		p.mu.Unlock()
+		return ctx.Err()
+	}
+	p.latestSubmittedSeq++
+	submittedSeq := p.latestSubmittedSeq
+	prevCancel := p.activeTurnCancel
+	p.activeTurnCancel = nil
+	p.turnOutputting = false
+	p.bargeVoicedMs = 0
+	if p.activeTurnSeq > p.cancelledThrough {
+		p.cancelledThrough = p.activeTurnSeq
+	}
+	p.pendingTexts = append(p.pendingTexts, pendingTextTurn{seq: submittedSeq, text: text})
+	p.fire()
+	p.mu.Unlock()
+	if prevCancel != nil {
+		prevCancel()
+	}
 	return nil
 }
 
 // Receive blocks until the next message is ready or the provider closes.
+// Audio chunks belonging to a cancelled turn sequence are discarded here by
+// the single consumer while all control and terminal messages stay ordered.
 func (p *Provider) Receive(ctx context.Context) (*Message, error) {
-	select {
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	case <-p.closedCh:
-		return nil, ErrClosed
-	case msg, ok := <-p.messages:
-		if !ok {
+	for {
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-p.closedCh:
 			return nil, ErrClosed
+		case msg, ok := <-p.messages:
+			if !ok {
+				return nil, ErrClosed
+			}
+			if p.isCancelledAudio(msg) {
+				continue
+			}
+			return msg, nil
 		}
-		return msg, nil
 	}
 }
 

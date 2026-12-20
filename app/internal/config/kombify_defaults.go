@@ -6,16 +6,19 @@ import (
 )
 
 // KombifyDeploymentDefaultsEnv opts the Server-Target into the kombify
-// reference deployment defaults (Deepgram-first across all modes). The Device
-// reference build enables the same overlay through the `kombify_reference`
-// build tag instead of this env.
+// reference deployment defaults (OpenAI Realtime Voice Agent with Deepgram
+// STT/TTS and Voice Agent failover, per D-2026-12-18-03). The Device reference
+// build enables the same overlay through the `kombify_reference` build tag
+// instead of this env.
 const KombifyDeploymentDefaultsEnv = "SPEECHKIT_KOMBIFY_DEFAULTS"
 
 // Profile IDs the overlay pins. These mirror entries in
-// pkg/speechkit/catalog.go and the Deepgram TTS / Voice Agent adapters.
+// pkg/speechkit/catalog/ and the OpenAI / Deepgram adapters.
 const (
 	kombifyDeepgramSTTProfileID = "stt.deepgram.nova-3"
 	kombifyDeepgramTTSProfileID = "tts.deepgram.aura-2"
+	kombifyOpenAIVAProfileID    = "realtime.openai.gpt-realtime-2"
+	kombifyOpenAIRealtimeModel  = "gpt-realtime-2.1-mini"
 	kombifyDeepgramVAProfileID  = "realtime.deepgram.voice-agent"
 	kombifyDeepgramSTTModel     = "nova-3"
 	kombifyDeepgramTTSModel     = "aura-2-thalia-en"
@@ -28,73 +31,100 @@ func KombifyDeploymentDefaultsRequested() bool {
 	return parseManagedBool(os.Getenv(KombifyDeploymentDefaultsEnv))
 }
 
-// ApplyKombifyDeploymentDefaults makes Deepgram the first-level provider across
-// all modes for kombify's own deployments — WITHOUT touching the OSS framework
-// default constants. It only takes effect when a Deepgram API key resolves, so
-// external builds that never set DEEPGRAM_API_KEY keep the local-first defaults.
+// ApplyKombifyDeploymentDefaults applies kombify's reference provider defaults
+// (OpenAI Realtime for Voice Agent per D-2026-12-18-03, Deepgram for STT/TTS
+// and Voice Agent failover) — WITHOUT touching the OSS framework default
+// constants. It only enables a provider when its API key resolves, so external
+// builds without kombify keys keep the local-first defaults.
 //
-// The overlay preserves the primary/secondary pattern: Deepgram becomes the
-// primary profile and the previously-selected profile is demoted to the
-// fallback. Returns human-readable notes for startup logging.
+// The overlay preserves the primary/secondary pattern: the reference provider
+// becomes the primary profile and the previously-selected profile is demoted to
+// the fallback. Returns human-readable notes for startup logging.
 func ApplyKombifyDeploymentDefaults(cfg *Config) []string {
 	if cfg == nil {
 		return nil
 	}
-	key, env, _ := ResolveProviderCredentialValue(cfg, "deepgram")
-	if strings.TrimSpace(env) == "" {
-		env = ProviderCredentialEnvName(cfg, "deepgram")
+	dgKey, dgEnv, _ := ResolveProviderCredentialValue(cfg, "deepgram")
+	if strings.TrimSpace(dgEnv) == "" {
+		dgEnv = ProviderCredentialEnvName(cfg, "deepgram")
 	}
-	if strings.TrimSpace(key) == "" {
-		return []string{"kombify defaults: DEEPGRAM_API_KEY not resolved (env=" + env + "); Deepgram-first defaults skipped"}
+	oaiKey, oaiEnv, _ := ResolveProviderCredentialValue(cfg, "openai")
+	if strings.TrimSpace(oaiEnv) == "" {
+		oaiEnv = ProviderCredentialEnvName(cfg, "openai")
+	}
+	hasDeepgram := strings.TrimSpace(dgKey) != ""
+	hasOpenAI := strings.TrimSpace(oaiKey) != ""
+	if !hasDeepgram && !hasOpenAI {
+		return []string{"kombify defaults: neither OPENAI_API_KEY (env=" + oaiEnv + ") nor DEEPGRAM_API_KEY (env=" + dgEnv + ") resolved; reference defaults skipped"}
 	}
 
 	var notes []string
 
-	// ── STT (Dictation + the Assist/Voice-Agent STT leg share this router) ──
-	if !cfg.Providers.Deepgram.Enabled {
-		cfg.Providers.Deepgram.Enabled = true
-		notes = append(notes, "kombify defaults: enabled Deepgram STT provider")
-	}
-	if strings.TrimSpace(cfg.Providers.Deepgram.STTModel) == "" {
-		cfg.Providers.Deepgram.STTModel = kombifyDeepgramSTTModel
-		cfg.Providers.Deepgram.STTSmartFormat = true
-		cfg.Providers.Deepgram.STTNumerals = true
-		cfg.Providers.Deepgram.STTUseVocabularyKeyterms = true
-	}
-	if setModePrimaryWithFallback(&cfg.ModelSelection.Dictate, kombifyDeepgramSTTProfileID, DefaultDictatePrimaryProfileID) {
-		notes = append(notes, "kombify defaults: Dictate primary = "+kombifyDeepgramSTTProfileID)
+	if hasDeepgram {
+		// ── STT (Dictation + the Assist/Voice-Agent STT leg share this router) ──
+		if !cfg.Providers.Deepgram.Enabled {
+			cfg.Providers.Deepgram.Enabled = true
+			notes = append(notes, "kombify defaults: enabled Deepgram STT provider")
+		}
+		if strings.TrimSpace(cfg.Providers.Deepgram.STTModel) == "" {
+			cfg.Providers.Deepgram.STTModel = kombifyDeepgramSTTModel
+			cfg.Providers.Deepgram.STTSmartFormat = true
+			cfg.Providers.Deepgram.STTNumerals = true
+			cfg.Providers.Deepgram.STTUseVocabularyKeyterms = true
+		}
+		if setModePrimaryWithFallback(&cfg.ModelSelection.Dictate, kombifyDeepgramSTTProfileID, DefaultDictatePrimaryProfileID) {
+			notes = append(notes, "kombify defaults: Dictate primary = "+kombifyDeepgramSTTProfileID)
+		}
+
+		// ── TTS (Aura-2 voice output for Assist + Voice Agent) ──
+		if !cfg.TTS.Enabled {
+			cfg.TTS.Enabled = true
+		}
+		if !cfg.TTS.Deepgram.Enabled {
+			cfg.TTS.Deepgram.Enabled = true
+			notes = append(notes, "kombify defaults: enabled Deepgram Aura TTS")
+		}
+		if strings.TrimSpace(cfg.TTS.Deepgram.Model) == "" {
+			cfg.TTS.Deepgram.Model = kombifyDeepgramTTSModel
+		}
+		if setModePrimaryWithFallback(&cfg.ModelSelection.TTS, kombifyDeepgramTTSProfileID, DefaultTTSPrimaryProfileID) {
+			notes = append(notes, "kombify defaults: TTS primary = "+kombifyDeepgramTTSProfileID)
+		}
 	}
 
-	// ── TTS (Aura-2 voice output for Assist + Voice Agent) ──
-	if !cfg.TTS.Enabled {
-		cfg.TTS.Enabled = true
-	}
-	if !cfg.TTS.Deepgram.Enabled {
-		cfg.TTS.Deepgram.Enabled = true
-		notes = append(notes, "kombify defaults: enabled Deepgram Aura TTS")
-	}
-	if strings.TrimSpace(cfg.TTS.Deepgram.Model) == "" {
-		cfg.TTS.Deepgram.Model = kombifyDeepgramTTSModel
-	}
-	if setModePrimaryWithFallback(&cfg.ModelSelection.TTS, kombifyDeepgramTTSProfileID, DefaultTTSPrimaryProfileID) {
-		notes = append(notes, "kombify defaults: TTS primary = "+kombifyDeepgramTTSProfileID)
-	}
-
-	// ── Voice Agent (Deepgram Voice Agent API, audio-to-audio) ──
-	// Kombify's own deployments never serve Gemini Live: Google stays an
-	// opt-in BYOK provider for SpeechKit users, not for Kombify itself.
-	if p := strings.ToLower(strings.TrimSpace(cfg.VoiceAgent.Provider)); p == "" || NormalizeVoiceAgentProviderName(p) == "gemini" {
-		cfg.VoiceAgent.Provider = "deepgram"
-		notes = append(notes, "kombify defaults: Voice Agent provider = deepgram")
-	}
-	// Keep the ModelSelection surface consistent with the provider that will
-	// actually serve default sessions: serving reads cfg.VoiceAgent.Provider
-	// only, and catalog readiness marks Active from the same derivation (see
-	// EffectiveVoiceAgentProfileID). Pin only when Deepgram is the effective
-	// provider so an explicit operator override keeps its own selection.
-	if NormalizeVoiceAgentProviderName(cfg.VoiceAgent.Provider) == "deepgram" {
-		if setModePrimaryWithFallback(&cfg.ModelSelection.VoiceAgent, kombifyDeepgramVAProfileID, DefaultVoiceAgentPrimaryProfileID) {
-			notes = append(notes, "kombify defaults: Voice Agent primary = "+kombifyDeepgramVAProfileID)
+	// ── Voice Agent (OpenAI Realtime default per D-2026-12-18-03, Deepgram failover) ──
+	// Kombify's own deployments never default to Gemini Live: Google stays
+	// selectable per session / account preference, not the deployment default.
+	if hasOpenAI {
+		if !cfg.Providers.OpenAI.Enabled {
+			cfg.Providers.OpenAI.Enabled = true
+			notes = append(notes, "kombify defaults: enabled OpenAI Realtime provider")
+		}
+		if m := strings.TrimSpace(cfg.Providers.OpenAI.RealtimeModel); m == "" || m == "gpt-realtime-2.1" {
+			cfg.Providers.OpenAI.RealtimeModel = kombifyOpenAIRealtimeModel
+		}
+		if p := strings.ToLower(strings.TrimSpace(cfg.VoiceAgent.Provider)); p == "" || NormalizeVoiceAgentProviderName(p) == "gemini" {
+			cfg.VoiceAgent.Provider = "openai"
+			notes = append(notes, "kombify defaults: Voice Agent provider = openai")
+		}
+		if NormalizeVoiceAgentProviderName(cfg.VoiceAgent.Provider) == "openai" {
+			fallback := DefaultVoiceAgentPrimaryProfileID
+			if hasDeepgram {
+				fallback = kombifyDeepgramVAProfileID
+			}
+			if setModePrimaryWithFallback(&cfg.ModelSelection.VoiceAgent, kombifyOpenAIVAProfileID, fallback) {
+				notes = append(notes, "kombify defaults: Voice Agent primary = "+kombifyOpenAIVAProfileID)
+			}
+		}
+	} else if hasDeepgram {
+		if p := strings.ToLower(strings.TrimSpace(cfg.VoiceAgent.Provider)); p == "" || NormalizeVoiceAgentProviderName(p) == "gemini" {
+			cfg.VoiceAgent.Provider = "deepgram"
+			notes = append(notes, "kombify defaults: Voice Agent provider = deepgram (OPENAI_API_KEY not resolved)")
+		}
+		if NormalizeVoiceAgentProviderName(cfg.VoiceAgent.Provider) == "deepgram" {
+			if setModePrimaryWithFallback(&cfg.ModelSelection.VoiceAgent, kombifyDeepgramVAProfileID, DefaultVoiceAgentPrimaryProfileID) {
+				notes = append(notes, "kombify defaults: Voice Agent primary = "+kombifyDeepgramVAProfileID)
+			}
 		}
 	}
 

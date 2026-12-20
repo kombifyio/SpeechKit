@@ -126,7 +126,10 @@ export async function openBrowserSession(
     }
     if (bargeInLatched) return false;
     const micRms = pcm16SamplesRms(pcm16);
-    const threshold = Math.max(0.06, recentPlaybackRms * 0.45);
+    // Browser capture requests WebRTC echoCancellation=true, so residual echo
+    // sits near the noise floor while normal speech is ~0.02-0.08 RMS. Keep a
+    // light floor so quiet echo does not trigger, without suppressing real barge-in.
+    const threshold = Math.max(0.02, recentPlaybackRms * 0.25);
     if (micRms >= threshold) {
       bargeInFrames += 1;
       if (bargeInFrames >= 2) {

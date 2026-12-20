@@ -57,6 +57,12 @@ func (p *LiveProvider) SendAudioStreamEnd() error { return p.inner.SendAudioStre
 // SendText injects a text turn, skipping STT.
 func (p *LiveProvider) SendText(text string) error { return p.inner.SendText(text) }
 
+// CancelResponse aborts any in-flight turn.
+func (p *LiveProvider) CancelResponse() error { return p.inner.CancelResponse() }
+
+// ResponsePending reports whether a turn is currently running.
+func (p *LiveProvider) ResponsePending() bool { return p.inner.ResponsePending() }
+
 // SendToolResponse is a documented no-op. The cascaded path is turn-based
 // and never surfaces tool calls, so there is never a call to answer; hosts
 // that need tool calling use a realtime provider instead.
@@ -82,6 +88,7 @@ func (p *LiveProvider) Receive(ctx context.Context) (*live.LiveMessage, error) {
 		}
 	}
 	return live.NormalizeMessageEvents(&live.LiveMessage{
+		Interrupted:            msg.Interrupted,
 		Done:                   msg.Done,
 		TurnError:              turnErr,
 		Audio:                  msg.Audio,

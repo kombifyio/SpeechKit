@@ -15,13 +15,11 @@ const (
 	outputPCMFragmentBytes  = outputPCMBytesPerSecond / 10 // 100 ms
 	outputPCMLead           = 200 * time.Millisecond
 	// maxPendingOutputAhead is how much audio the pump may hold ahead of the
-	// playhead before it reads no further provider event. Providers synthesize
-	// faster than a device plays and their contract carries no flow-control
-	// event, only a blocking Receive, so the pull sets the pace: a long answer
-	// streams at the playhead instead of waiting whole in this process. The
-	// caps below bound the queue and each individual provider message.
-	maxPendingOutputAhead      = 2 * time.Second
-	maxPendingOutputAheadBytes = int(maxPendingOutputAhead/time.Second) * outputPCMBytesPerSecond
+	// playhead before it pauses reading provider events. Keep it tight (400 ms,
+	// 2x outputPCMLead) so upstream Interrupted/barge-in frames are never held
+	// behind seconds of buffered audio while still smoothing network jitter.
+	maxPendingOutputAhead      = 400 * time.Millisecond
+	maxPendingOutputAheadBytes = int(maxPendingOutputAhead/time.Millisecond) * outputPCMBytesPerSecond / 1000
 	maxPendingOutputBytes      = 4 << 20
 	maxPendingControlBytes     = 128 << 10
 	maxPendingOutputItems      = 512

@@ -42,11 +42,10 @@ object KeyboardAgentPreferences {
 
     fun provider(context: Context): String? = choice(context).provider
 
-    /** The default remains Deepgram; catalog provider aliases are retained for future dispatch. */
-    fun storedOrDefault(stored: String?): String = stored
+    /** Null when unset so the server's configured default provider applies. */
+    fun storedOrDefault(stored: String?): String? = stored
         ?.trim()
         ?.takeIf { PROVIDER_ID.matches(it) }
-        ?: PROVIDER_DEEPGRAM
 
     fun profileId(context: Context): String = choice(context).profileId
 
@@ -91,11 +90,12 @@ object KeyboardAgentPreferences {
     }
 
     fun action(context: Context): KeyboardAction = when (provider(context)) {
+        PROVIDER_DEEPGRAM -> KeyboardAction.AgentDeepgram
         PROVIDER_ASSEMBLYAI, "assembly-ai" -> KeyboardAction.AgentAssemblyAi
         PROVIDER_OPENAI, "gpt-live", "foundry", "foundry-gpt-live", "foundry-voicelive" -> KeyboardAction.AgentOpenAi
         PROVIDER_XAI -> KeyboardAction.AgentXai
         PROVIDER_GEMINI, "google" -> KeyboardAction.AgentGemini
-        else -> KeyboardAction.AgentDeepgram
+        else -> KeyboardAction.SelectedAgent
     }
 
     private val PROVIDER_ID = Regex("[a-z0-9][a-z0-9_-]{0,63}")

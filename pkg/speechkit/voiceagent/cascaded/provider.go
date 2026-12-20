@@ -49,13 +49,22 @@ type Provider struct {
 	sessionCancel       context.CancelFunc
 
 	// Turn state
-	pendingSTT  int64
-	sttStreamed bool
-	sttNoted    bool
-	mu          sync.Mutex
-	buffer      []byte
-	lastVoiceAt time.Time
-	history     []conversationTurn
+	pendingSTT         int64
+	sttStreamed        bool
+	sttNoted           bool
+	mu                 sync.Mutex
+	buffer             []byte
+	pendingTexts       []pendingTextTurn
+	lastVoiceAt        time.Time
+	history            []conversationTurn
+	activeTurnSeq      uint64
+	latestSubmittedSeq uint64
+	cancelledThrough   uint64
+	pendingAudioChunks int
+	activeTurnCancel   context.CancelFunc
+	turnActive         bool
+	turnOutputting     bool
+	bargeVoicedMs      int64
 
 	// Processing channels
 	messages  chan *Message

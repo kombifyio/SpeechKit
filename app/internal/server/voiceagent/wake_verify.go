@@ -465,7 +465,7 @@ func matchWake(id string, rule wakeRule, res *stt.Result) WakeVerdict {
 	}
 	// The phrase sits at the start of the audio, after the pre-roll; a few
 	// leading words of background speech are tolerated.
-	const searchWords, heardWords = 8, 6
+	const searchWords, heardWords = 6, 5
 	for start := 0; start < len(words) && start < searchWords; start++ {
 		var joined strings.Builder
 		spaced := ""
@@ -550,6 +550,7 @@ func (a *Adapter) verifyWake(ctx context.Context, start StartFrame) wakeCheckRes
 	began := time.Now()
 	verdict := WakeVerdict{Phrase: start.Wake.Phrase}
 	var err error
+	checked := false
 	if len(in.pcm) >= wakeVerifyMinBytes {
 		vctx, cancel := context.WithTimeout(ctx, wakeVerifyTimeout)
 		verdict, err = a.WakeVerifier.VerifyWake(vctx, in.pcm, start.Wake.Phrase, start.Locale)
@@ -570,14 +571,22 @@ func (a *Adapter) verifyWake(ctx context.Context, start StartFrame) wakeCheckRes
 		if err != nil {
 			slog.Warn("voiceagent: wake verification unavailable, the turn goes on without cutting the phrase", "phrase", start.Wake.Phrase, "ms", time.Since(began).Milliseconds(), "err", err)
 			verdict = WakeVerdict{}
+		} else {
+			checked = true
 		}
 	}
 	if verdict.Phrase == "" {
 		verdict.Phrase = start.Wake.Phrase
 	}
 	matched := verdict.Heard()
-	// A check that could not run never drops speech.
-	rejected := start.Wake.Silent && !matched && err == nil
+	// Reject unmatched candidates whenever the verifier ran cleanly:
+	// - silent candidates (devices that wait for wake_verified before chiming), and
+	// - non-silent low/mid-confidence candidates (0 < score < 0.85, e.g. older
+	//   firmware or barge-in candidates nominated near 0.50–0.79) once an actual
+	//   verification check ran (checked == true) so unchecked short audio and
+	//   verifier errors still fail open (D-2026-12-09-02).
+	const wakeHighConfidenceScore = 0.85
+	rejected := !matched && err == nil && (start.Wake.Silent || (checked && start.Wake.Score > 0 && start.Wake.Score < wakeHighConfidenceScore))
 	slog.Info("voiceagent: wake candidate", "phrase", verdict.Phrase, "score", start.Wake.Score, "silent", start.Wake.Silent, "matched", matched, "rejected", rejected,
 		"ms", time.Since(began).Milliseconds(), "audio_ms", len(in.pcm)*1000/wakePCMBytesPerSecond, "stage", verdict.Stage)
 	if rejected {

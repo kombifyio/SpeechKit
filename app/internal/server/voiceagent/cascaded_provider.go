@@ -87,6 +87,12 @@ func (p *CascadedProvider) SendAudioStreamEnd() error { return p.inner.SendAudio
 // SendText delegates.
 func (p *CascadedProvider) SendText(text string) error { return p.inner.SendText(text) }
 
+// CancelResponse aborts the current cascaded turn (agent + TTS) and clears queued audio.
+func (p *CascadedProvider) CancelResponse() error { return p.inner.CancelResponse() }
+
+// ResponsePending reports whether a cascaded turn is currently executing.
+func (p *CascadedProvider) ResponsePending() bool { return p.inner.ResponsePending() }
+
 // Receive blocks for the next cascaded.Message and translates it into
 // the server's LiveMessage type.
 func (p *CascadedProvider) Receive(ctx context.Context) (*LiveMessage, error) {
@@ -101,6 +107,7 @@ func (p *CascadedProvider) Receive(ctx context.Context) (*LiveMessage, error) {
 		return &LiveMessage{ErrorCode: msg.ErrorCode, ErrorMessage: msg.ErrorMessage}, nil
 	}
 	out := &LiveMessage{
+		Interrupted:            msg.Interrupted,
 		Done:                   msg.Done,
 		Audio:                  msg.Audio,
 		InputTranscript:        msg.InputTranscript,

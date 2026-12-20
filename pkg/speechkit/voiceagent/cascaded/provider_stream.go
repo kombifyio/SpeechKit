@@ -62,14 +62,14 @@ type segmentAudio struct {
 // runStreamedTurn runs one agent turn with a streaming agent: transcript text
 // leaves per sentence as it is complete, synthesis of the next sentences runs
 // while the previous one plays, and audio frames follow in order.
-func (p *Provider) runStreamedTurn(ctx context.Context, agent StreamingAgent, userText string, input AgentInput, locale, voice string, timing *turnTiming) error {
+func (p *Provider) runStreamedTurn(ctx context.Context, turnSeq uint64, agent StreamingAgent, userText string, input AgentInput, locale, voice string, timing *turnTiming) error {
 	turnCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
 	segments := make(chan *spokenSegment, speechLookahead+1)
 	slots := make(chan struct{}, speechLookahead)
 	played := make(chan error, 1)
-	go func() { played <- p.playSegments(turnCtx, segments, slots, timing) }()
+	go func() { played <- p.playSegments(turnCtx, turnSeq, segments, slots, timing) }()
 
 	var spoken strings.Builder
 	splitter := &sentenceSplitter{}
@@ -223,7 +223,7 @@ func (p *Provider) synthesizeSegment(ctx context.Context, seg *spokenSegment, lo
 // playSegments emits the audio of each segment in order, a streamed segment
 // chunk by chunk as it arrives. It drains the queue after a failure so no
 // submit is left blocked.
-func (p *Provider) playSegments(ctx context.Context, segments <-chan *spokenSegment, slots <-chan struct{}, timing *turnTiming) error {
+func (p *Provider) playSegments(ctx context.Context, turnSeq uint64, segments <-chan *spokenSegment, slots <-chan struct{}, timing *turnTiming) error {
 	var failure error
 	for seg := range segments {
 		if failure != nil {
@@ -259,14 +259,11 @@ func (p *Provider) playSegments(ctx context.Context, segments <-chan *spokenSegm
 					continue
 				}
 				timing.mark("first_audio_ms")
-				select {
-				case p.messages <- &Message{Audio: frag}:
-				case <-p.closedCh:
-					return nil
-				case <-ctx.Done():
-					failure = ctx.Err()
-				}
-				if failure != nil {
+				if err := p.enqueueAudio(ctx, &Message{Audio: frag, turnSeq: turnSeq}); err != nil {
+					if err == ErrClosed {
+						return nil
+					}
+					failure = err
 					break
 				}
 			}

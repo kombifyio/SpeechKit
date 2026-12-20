@@ -559,6 +559,32 @@ func TestBuildGemini4LiveTranslateConnectConfig(t *testing.T) {
 	}
 }
 
+func TestBuildGeminiLiveConnectConfigSanitizesAuraVoiceAndDefaultsHighStartSensitivity(t *testing.T) {
+	t.Parallel()
+	connectCfg := buildGeminiLiveConnectConfig(live.LiveConfig{
+		Model: "gemini-3.8-live",
+		Voice: "aura-2-thalia-en",
+	})
+	if got := connectCfg.SpeechConfig.VoiceConfig.PrebuiltVoiceConfig.VoiceName; got != "Kore" {
+		t.Fatalf("voice name = %q, want Kore for aura-* fallback", got)
+	}
+	if got := connectCfg.RealtimeInputConfig.AutomaticActivityDetection.StartOfSpeechSensitivity; got != genai.StartSensitivityHigh {
+		t.Fatalf("default start sensitivity = %q, want %q", got, genai.StartSensitivityHigh)
+	}
+	lowCfg := buildGeminiLiveConnectConfig(live.LiveConfig{
+		Model: "gemini-3.8-live",
+		Policies: live.LivePolicies{
+			ActivityDetection: live.ActivityDetectionPolicy{
+				Automatic:        true,
+				StartSensitivity: live.StartSensitivityLow,
+			},
+		},
+	})
+	if got := lowCfg.RealtimeInputConfig.AutomaticActivityDetection.StartOfSpeechSensitivity; got != genai.StartSensitivityLow {
+		t.Fatalf("explicit low start sensitivity = %q, want %q", got, genai.StartSensitivityLow)
+	}
+}
+
 func joinContentText(content *genai.Content) string {
 	if content == nil {
 		return ""

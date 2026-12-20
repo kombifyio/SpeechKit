@@ -272,7 +272,7 @@ func defaults() *Config {
 			AutomaticActivityDetection:      true,
 			ActivityHandling:                "start_of_activity_interrupts",
 			TurnCoverage:                    "turn_includes_only_activity",
-			VADStartSensitivity:             "low",
+			VADStartSensitivity:             "medium",
 			VADEndSensitivity:               "low",
 			VADPrefixPaddingMs:              100,
 			VADSilenceDurationMs:            700,

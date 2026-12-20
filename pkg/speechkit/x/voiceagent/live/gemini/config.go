@@ -20,8 +20,8 @@ func buildGeminiLiveConnectConfigForModel(cfg live.LiveConfig, model string) *ge
 	policies := resolveEffectiveLivePolicies(cfg, resolved, model)
 	caps := geminiLiveCapabilities(model)
 	thinkingActive := geminiLiveThinkingActive(caps, policies)
-	voiceName := resolved.Voice
-	if voiceName == "" {
+	voiceName := strings.TrimSpace(resolved.Voice)
+	if voiceName == "" || strings.HasPrefix(strings.ToLower(voiceName), "aura-") {
 		voiceName = "Kore"
 	}
 
@@ -222,7 +222,7 @@ func normalizeLivePolicies(policies live.LivePolicies) live.LivePolicies {
 	}
 
 	if policies.ActivityDetection.StartSensitivity == "" {
-		policies.ActivityDetection.StartSensitivity = live.StartSensitivityLow
+		policies.ActivityDetection.StartSensitivity = live.StartSensitivityHigh
 	}
 	if policies.ActivityDetection.EndSensitivity == "" {
 		policies.ActivityDetection.EndSensitivity = live.EndSensitivityLow
@@ -262,7 +262,7 @@ func defaultLivePolicies() live.LivePolicies {
 		},
 		ActivityDetection: live.ActivityDetectionPolicy{
 			Automatic:         true,
-			StartSensitivity:  live.StartSensitivityLow,
+			StartSensitivity:  live.StartSensitivityHigh,
 			EndSensitivity:    live.EndSensitivityLow,
 			PrefixPaddingMs:   100,
 			SilenceDurationMs: 700,
@@ -505,10 +505,10 @@ func mapToolResponseScheduling(scheduling live.ToolResponseScheduling) genai.Fun
 
 func mapStartSensitivity(level live.StartSensitivity) genai.StartSensitivity {
 	switch level {
-	case live.StartSensitivityHigh:
-		return genai.StartSensitivityHigh
-	default:
+	case live.StartSensitivityLow:
 		return genai.StartSensitivityLow
+	default:
+		return genai.StartSensitivityHigh
 	}
 }
 

@@ -581,6 +581,26 @@ func (p *RegisteredAgentProvider) SendText(value string) error {
 	}
 	return inner.SendText(value)
 }
+
+// CancelResponse aborts any in-flight registered-agent turn (A2A stream + TTS)
+// so barge-in, client cancel, and spoken stop commands halt Assist replies.
+func (p *RegisteredAgentProvider) CancelResponse() error {
+	p.mu.Lock()
+	inner := p.inner
+	p.mu.Unlock()
+	if inner == nil {
+		return nil
+	}
+	return inner.CancelResponse()
+}
+
+// ResponsePending reports whether a registered-agent turn is currently running.
+func (p *RegisteredAgentProvider) ResponsePending() bool {
+	p.mu.Lock()
+	inner := p.inner
+	p.mu.Unlock()
+	return inner != nil && inner.ResponsePending()
+}
 func (p *RegisteredAgentProvider) Receive(ctx context.Context) (*LiveMessage, error) {
 	inner, err := p.current()
 	if err != nil {

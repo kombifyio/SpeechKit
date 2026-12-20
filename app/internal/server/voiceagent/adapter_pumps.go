@@ -194,6 +194,49 @@ func (a *Adapter) handleCancel(ctx context.Context) {
 	}
 }
 
+// handleVoiceStop interrupts an active or imminent reply when the caller speaks
+// a confirmed short stop command ("Stopp", "Stop", "Abbrechen", "Halt", "Aufhören").
+func (a *Adapter) handleVoiceStop(ctx context.Context, pending *providerOutputQueue) {
+	now := time.Now()
+	emitFrame := a.lastVoiceStopAt.IsZero() || now.Sub(a.lastVoiceStopAt) > 500*time.Millisecond
+	a.lastVoiceStopAt = now
+	a.writeMu.Lock()
+	a.settleDuplexReplyLocked(now)
+	active := a.replyActive.get() || pending.receivedReplyActive
+	a.dialog.turnRecords.noteInterruption(active)
+	if pending.receivedReplyActive {
+		muteEpoch := a.receiveEpoch
+		pending.muteThrough(muteEpoch)
+		a.mutedThrough = max(a.mutedThrough, muteEpoch)
+		a.suppressDownlink.set(true)
+	} else if a.replyActive.get() {
+		// Previous reply already received Done (receiveEpoch advanced), so mute
+		// only the still-playing outputEpoch tail — never the next epoch.
+		muteEpoch := a.outputEpoch
+		pending.muteThrough(muteEpoch)
+		a.mutedThrough = max(a.mutedThrough, muteEpoch)
+		a.suppressDownlink.set(true)
+	}
+	a.voiceStopMuteUntil = now.Add(3 * time.Second)
+	if emitFrame {
+		fields := a.eventFrameFields(nil, EventInterrupted)
+		fields.ProviderMetadata = map[string]any{"reason": "voice_stop"}
+		a.writeJSONLocked(ctx, InterruptedFrame{
+			Type:             MsgInterrupted,
+			EventFrameFields: fields,
+		})
+	}
+	a.writeMu.Unlock()
+	if canceller, ok := a.Provider.(LiveResponseCanceller); ok {
+		if err := canceller.CancelResponse(); err != nil {
+			slog.Warn("voiceagent: provider cancel on voice stop failed; suppressing downlink",
+				"session_id", a.logSessionID())
+		}
+	}
+	a.heardEnd = dialogEndsTalk
+	a.closeEndedTalk(ctx)
+}
+
 type providerReceiveResult struct {
 	msg *LiveMessage
 	err error
@@ -325,27 +368,64 @@ func (a *Adapter) admitProviderOutput(ctx context.Context, result providerReceiv
 	if providerConcludesInput(msg) {
 		a.uplink.turnBoundary()
 	}
+	if msg.InputTranscript != "" || msg.InputTranscriptDone {
+		if !msg.InputTranscriptDone {
+			if msg.InputTranscript != "" {
+				a.inputDraft.WriteString(msg.InputTranscript)
+			}
+		} else {
+			fullInput := strings.TrimSpace(msg.InputTranscript)
+			if draft := strings.TrimSpace(a.inputDraft.String()); draft != "" {
+				// Providers like OpenAI emit incremental transcript deltas and
+				// then a final frame carrying either the full text or the last
+				// delta; Gemini can synthesize InputTranscriptDone with empty
+				// text on interruption. Preserve draft before resetting.
+				if fullInput == "" {
+					fullInput = draft
+				} else if !strings.Contains(strings.ToLower(fullInput), strings.ToLower(draft)) {
+					fullInput = strings.TrimSpace(draft + " " + fullInput)
+				}
+			}
+			a.inputDraft.Reset()
+			if fullInput != "" {
+				if a.isStopCommand(fullInput) {
+					a.handleVoiceStop(ctx, pending)
+				} else {
+					a.writeMu.Lock()
+					a.voiceStopMuteUntil = time.Time{}
+					a.writeMu.Unlock()
+				}
+			}
+		}
+	} else if msg.Interrupted {
+		a.inputDraft.Reset()
+	}
+	stopSilenced := false
 	a.writeMu.Lock()
 	if !msg.Interrupted && (len(msg.Audio) > 0 || msg.OutputTranscript != "") {
-		pending.receivedReplyActive = true
-		if a.settleDuplexReplyLocked(time.Now()) {
-			pending.head = time.Time{}
-		}
-		if a.continuousDuplex {
-			a.replyActivityAt = time.Now()
-		}
-		if a.front != nil {
-			a.front.replySeen.Store(true)
-		}
-		if !a.replyActive.get() {
-			// Cancellation also applies before the first admitted fragment is
-			// audible; scheduling must not turn a queued reply into an idle ack.
-			a.replyActive.set(true)
-			a.outputEpoch = a.receiveEpoch
-			// A route_switch went out before this reply started: the device
-			// continues elsewhere, so this reply is muted as it starts.
-			if a.front != nil && a.front.muteNextUntilMs.Swap(0) > time.Now().UnixMilli() {
-				a.mutedThrough = max(a.mutedThrough, a.receiveEpoch)
+		if !a.voiceStopMuteUntil.IsZero() && time.Now().Before(a.voiceStopMuteUntil) {
+			stopSilenced = true
+		} else {
+			pending.receivedReplyActive = true
+			if a.settleDuplexReplyLocked(time.Now()) {
+				pending.head = time.Time{}
+			}
+			if a.continuousDuplex {
+				a.replyActivityAt = time.Now()
+			}
+			if a.front != nil {
+				a.front.replySeen.Store(true)
+			}
+			if !a.replyActive.get() {
+				// Cancellation also applies before the first admitted fragment is
+				// audible; scheduling must not turn a queued reply into an idle ack.
+				a.replyActive.set(true)
+				a.outputEpoch = a.receiveEpoch
+				// A route_switch went out before this reply started: the device
+				// continues elsewhere, so this reply is muted as it starts.
+				if a.front != nil && a.front.muteNextUntilMs.Swap(0) > time.Now().UnixMilli() {
+					a.mutedThrough = max(a.mutedThrough, a.receiveEpoch)
+				}
 			}
 		}
 	}
@@ -398,6 +478,16 @@ func (a *Adapter) admitProviderOutput(ctx context.Context, result providerReceiv
 		interrupted := *msg
 		interrupted.Audio = nil
 		msg = &interrupted
+	}
+	if stopSilenced {
+		if len(msg.Audio) > 0 {
+			suppressed := *msg
+			suppressed.Audio = nil
+			msg = &suppressed
+		}
+		if canceller, ok := a.Provider.(LiveResponseCanceller); ok && !msg.Done {
+			_ = canceller.CancelResponse()
+		}
 	}
 	if len(msg.Audio)%2 != 0 || len(msg.Audio) > maxPendingOutputBytes {
 		a.sendFatalError(ctx, "audio_downstream_failed", "The voice provider returned invalid audio.")

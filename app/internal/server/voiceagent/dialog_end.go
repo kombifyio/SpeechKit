@@ -47,7 +47,45 @@ var (
 		"muchas muchos mil beaucoup cest ça ca tout bien va mas más eso es todo molte tante tutto per ora a dopo muito tudo heel erg dat is alles bardzo to wszystko")
 	// The assistant's names, as in anyNameRE, and the wake word: "Danke, Kubi" closes too.
 	endNames = wordSet("companion kompanion kubi kuby kubie cubi kuebi kombify")
+	// Short stop commands that immediately interrupt an active reply and close
+	// conversation mode without waiting for the agent to finish speaking.
+	stopInterruptWords   = wordSet("stopp stop halt abbrechen aufhoeren schluss ruhe still ruhig cancel abort quiet silence")
+	stopInterruptFillers = wordSet("bitte jetzt mal sofort sei be please now just ok okay hey")
 )
+
+// isStopInterruptCommand reports whether text is a short spoken stop command
+// ("Stopp", "Stop", "Abbrechen", "Halt", "Aufhören", "Sei still", optionally
+// prefixed by the wake word/assistant name). Longer sentences ("Stopp die
+// Musik") and questions ("Stopp?") return false so they reach the agent.
+func isStopInterruptCommand(text, wakeCore string) bool {
+	if strings.HasSuffix(strings.TrimSpace(text), "?") {
+		return false
+	}
+	norm := stripLeadingWake(normalizeIntentText(text), wakeCore)
+	words := strings.Fields(strings.ReplaceAll(norm, ",", " "))
+	if len(words) == 0 || len(words) > 4 {
+		return false
+	}
+	hasStop := false
+	for _, w := range words {
+		switch {
+		case stopInterruptWords[w]:
+			hasStop = true
+		case stopInterruptFillers[w] || endNames[w] || (wakeCore != "" && w == wakeCore):
+		default:
+			return false
+		}
+	}
+	return hasStop
+}
+
+func (a *Adapter) isStopCommand(text string) bool {
+	core := ""
+	if a.front != nil {
+		core = a.front.wakeCore
+	}
+	return isStopInterruptCommand(text, core)
+}
 
 // classifyDialogEnd decides from the caller's whole turn whether the person is
 // done. wakeCore is the distinctive word of the session's wake phrase.

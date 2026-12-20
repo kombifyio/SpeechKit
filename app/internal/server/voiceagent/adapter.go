@@ -156,6 +156,12 @@ type Adapter struct {
 	receiveEpoch uint64 // guarded by writeMu; initialized before pumps start
 	outputEpoch  uint64 // guarded by writeMu; currently relayed reply
 	mutedThrough uint64 // guarded by writeMu; cancelled reply epochs
+	// voiceStopMuteUntil silences any brief provider reply generated to a
+	// spoken "Stopp"/"Stop" interrupt command itself without advancing
+	// mutedThrough when idle; cleared on the next non-stop caller transcript.
+	voiceStopMuteUntil time.Time       // guarded by writeMu
+	lastVoiceStopAt    time.Time       // writePump only; deduplicates stop frames
+	inputDraft         strings.Builder // writePump only; accumulates partial input deltas before final stop check
 
 	// serverTools is the set of server tool names (server_tools.go) of this
 	// session, keyed by name. Written once before the pumps start; read-only
@@ -429,6 +435,9 @@ func (a *Adapter) Run(parent context.Context) {
 				candidate = "cascaded"
 			} else if candidate == "kombify-agent" {
 				candidate = voiceAgentProviderForModel(a.Session.VoicePrefs.VAModel)
+				if candidate == "" && a.Session.VoiceRoutePin != nil {
+					candidate = pinProviderName(a.Session.VoiceRoutePin)
+				}
 				if candidate != "cascaded" {
 					if _, ok := a.Providers[candidate]; !ok || !delegatedNativeProvider(candidate) {
 						candidate = normalizeProviderName(a.DefaultProvider)
@@ -546,23 +555,17 @@ func (a *Adapter) Run(parent context.Context) {
 			return
 		}
 	}
-	// A Box names an Aura voice for its locale. When the account's model
-	// selects another realtime provider, that provider never receives an id it
-	// does not know: Gemini Live speaks with its prebuilt voice of the same
-	// gender, the others with their own default voice.
-	if strings.HasPrefix(strings.ToLower(strings.TrimSpace(start.Voice)), "aura-") {
-		switch normalizeProviderName(start.Provider) {
-		case "gemini":
-			start.Voice = geminiVoiceForAura(start.Voice)
-		case "openai", "gpt-live", "foundry-gpt-live", "xai", "assemblyai":
-			start.Voice = ""
-		}
-	}
+	// A Box or default persona may name an Aura voice. When the session runs
+	// on another realtime provider, that provider must never receive a Deepgram
+	// voice ID it does not know: Gemini Live speaks with its prebuilt voice of
+	// the same gender, the others with their own default voice.
+	start.Voice = sanitizeProviderVoice(start.Provider, start.Voice)
 	cfg, err := a.resolvePersonaConfig(&start, personaFromPref)
 	if err != nil {
 		a.sendFatalError(ctx, "persona_unresolved", "The voice persona could not be resolved.")
 		return
 	}
+	cfg.Voice = sanitizeProviderVoice(start.Provider, cfg.Voice)
 	cfg.TranscriptionMode = start.TranscriptionMode
 	cfg.ThinkMode = thinkMode
 	a.locale = cfg.Locale
@@ -746,6 +749,22 @@ func (a *Adapter) Run(parent context.Context) {
 		return
 	}
 	if err := a.Provider.Connect(ctx, cfg); err != nil {
+		// If a wake candidate check is running alongside Connect, let a
+		// false-activation rejection win before emitting provider_connect_failed
+		// so a Box does not retry and chime on a rejected wake candidate.
+		if wakeDone != nil {
+			select {
+			case wake := <-wakeDone:
+				if !wake.ok {
+					cancel()
+					a.closeProvider()
+					endReason = wake.reason
+					return
+				}
+			case <-time.After(3 * time.Second):
+			case <-ctx.Done():
+			}
+		}
 		a.noteProviderFailure("provider_connect_failed")
 		cancel()
 		a.closeProvider()
