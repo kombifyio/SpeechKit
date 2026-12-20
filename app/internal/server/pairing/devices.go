@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -266,6 +267,11 @@ func (r *DeviceRegistry) persistLocked() error {
 	}
 	if err := os.Rename(tmpName, r.path); err != nil {
 		return err
+	}
+	// Windows has no directory fsync (NTFS journals the rename and
+	// FlushFileBuffers on a directory handle returns ERROR_ACCESS_DENIED).
+	if runtime.GOOS == "windows" {
+		return nil
 	}
 	dir, err := os.Open(filepath.Dir(r.path))
 	if err != nil {

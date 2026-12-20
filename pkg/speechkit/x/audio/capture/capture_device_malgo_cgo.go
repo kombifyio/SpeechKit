@@ -100,7 +100,7 @@ func (s *MalgoSession) Start() error {
 	openDur := time.Since(openStart)
 
 	runStart := time.Now()
-	if err := device.Start(); err != nil && reused {
+	if err = device.Start(); err != nil && reused {
 		// A device kept warm can go stale (endpoint removed, format changed):
 		// open a fresh one once before giving up.
 		s.cfg.log().Warn("warm capture device failed to start; reopening", "err", err)

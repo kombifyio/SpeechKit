@@ -216,38 +216,3 @@ type StreamSessionEndFrame struct {
 type StreamPongFrame struct {
 	Type string `json:"type"` // "pong"
 }
-
-// streamWordsFromKernel converts kernel word confidences to wire words.
-func streamWordsFromKernel(words []speechkit.WordConfidence) []StreamWord {
-	if len(words) == 0 {
-		return nil
-	}
-	out := make([]StreamWord, 0, len(words))
-	for _, w := range words {
-		out = append(out, StreamWord{
-			Text:       w.Text,
-			Confidence: w.Confidence,
-			StartMs:    w.StartMs,
-			EndMs:      w.EndMs,
-		})
-	}
-	return out
-}
-
-// streamTranscriptFromEvent maps a kernel DictationStreamEvent onto the wire
-// frame for the given segment.
-func streamTranscriptFromEvent(segmentID uint64, event speechkit.DictationStreamEvent) StreamTranscriptFrame {
-	return StreamTranscriptFrame{
-		Type:       StreamMsgTranscript,
-		SegmentID:  segmentID,
-		Sequence:   event.Sequence,
-		Text:       event.Text,
-		Done:       event.IsFinal,
-		Language:   event.Language,
-		Confidence: event.Confidence,
-		Provider:   event.Provider,
-		Model:      event.Model,
-		Words:      streamWordsFromKernel(event.Words),
-		Speakers:   event.Speakers,
-	}
-}
