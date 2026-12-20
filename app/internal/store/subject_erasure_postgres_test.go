@@ -410,10 +410,7 @@ func TestPostgresOverlappingErasureKeepsFence(t *testing.T) {
 		VALUES (1, 'transcription', $1, 'local_file', $2, 'audio/wav', 5, 0)`, id, file); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Chmod(dir, 0o500); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
+	unblock := blockFileRemoval(t, dir, file)
 	if _, err := s.DeleteSubject(ctx, "alice"); err == nil {
 		t.Fatal("erasure must stay incomplete")
 	}
@@ -424,9 +421,7 @@ func TestPostgresOverlappingErasureKeepsFence(t *testing.T) {
 	if _, err := writer.ExecContext(ctx, `INSERT INTO transcriptions (text, provider, owner_user_id) VALUES ('w', 'p', 'alice')`); err == nil || !strings.Contains(err.Error(), "subject erasure in progress") {
 		t.Fatalf("writer during the pending cleanup: want the fence, got %v", err)
 	}
-	if err := os.Chmod(dir, 0o700); err != nil {
-		t.Fatal(err)
-	}
+	unblock()
 	if _, err := s.ResumeErasure(ctx, ref); err != nil {
 		t.Fatal(err)
 	}

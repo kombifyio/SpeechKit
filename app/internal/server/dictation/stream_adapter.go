@@ -560,17 +560,21 @@ func (a *StreamAdapter) receiveSegment(ctx context.Context, seg *streamSegment) 
 			a.finishSegment(ctx, seg, StreamErrEmptyTranscript, "No speech was recognized in the complete recording.")
 			return
 		}
-		if event.IsFinal && len(seg.replacements) > 0 {
+		if event.Text != "" && len(seg.replacements) > 0 {
 			if !seg.compiled {
 				seg.applier, seg.applierErr = internalcustomize.CompileApplier(seg.replacements, speechcustomize.Context{Stage: speechcustomize.StagePostSTT})
 				seg.compiled = true
 			}
 			if seg.applierErr != nil {
-				slog.Debug("dictation stream: customization skipped", "err", seg.applierErr)
+				if event.IsFinal {
+					slog.Debug("dictation stream: customization skipped", "err", seg.applierErr)
+				}
 			} else {
 				applied := seg.applier.Apply(event.Text)
 				event.Text = applied.Text
-				a.Customization.recordCustomizationUsage(ctx, seg.replacements, applied.Matches, event.Language)
+				if event.IsFinal {
+					a.Customization.recordCustomizationUsage(ctx, seg.replacements, applied.Matches, event.Language)
+				}
 			}
 		}
 		if event.Text != "" || len(event.Words) > 0 {

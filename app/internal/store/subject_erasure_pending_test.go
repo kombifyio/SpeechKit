@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -14,12 +15,63 @@ import (
 	speechstorage "github.com/kombifyio/SpeechKit/pkg/speechkit/storage"
 )
 
-// A managed audio file that cannot be removed keeps its pending mark after the
-// rows that named it are deleted, and a resumed erasure removes it later.
-func TestDeleteSubjectKeepsManagedFileMarkUntilRemoved(t *testing.T) {
+// blockFileRemoval prevents removing file until the returned unblock function
+// is called (or the test finishes). On POSIX a read-only parent directory
+// refuses unlink; on Windows NTFS ignores directory mode bits, so hold an open
+// handle on the file until unblock.
+func blockFileRemoval(t *testing.T, dir, file string) func() {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		lockFile, err := os.Open(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		closed := false
+		unblock := func() {
+			if closed {
+				return
+			}
+			closed = true
+			if err := lockFile.Close(); err != nil {
+				t.Fatal(err)
+			}
+		}
+		t.Cleanup(func() {
+			if !closed {
+				closed = true
+				_ = lockFile.Close()
+			}
+		})
+		return unblock
+	}
 	if os.Geteuid() == 0 {
 		t.Skip("root ignores directory permissions")
 	}
+	if err := os.Chmod(dir, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	restored := false
+	unblock := func() {
+		if restored {
+			return
+		}
+		restored = true
+		if err := os.Chmod(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Cleanup(func() {
+		if !restored {
+			restored = true
+			_ = os.Chmod(dir, 0o700)
+		}
+	})
+	return unblock
+}
+
+// A managed audio file that cannot be removed keeps its pending mark after the
+// rows that named it are deleted, and a resumed erasure removes it later.
+func TestDeleteSubjectKeepsManagedFileMarkUntilRemoved(t *testing.T) {
 	ctx := context.Background()
 	s, err := NewSQLiteStore(StoreConfig{SQLitePath: filepath.Join(t.TempDir(), "rights.db")})
 	if err != nil {
@@ -44,11 +96,8 @@ func TestDeleteSubjectKeepsManagedFileMarkUntilRemoved(t *testing.T) {
 	}
 	ref := SubjectReference("alice")
 
-	// Removal fails: the directory is read-only.
-	if err := os.Chmod(s.audioDir, 0o500); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.Chmod(s.audioDir, 0o700) })
+	// Removal fails until unblocked.
+	unblock := blockFileRemoval(t, s.audioDir, file)
 	if _, err := s.DeleteSubject(ctx, "alice"); err == nil {
 		t.Fatal("a file that cannot be removed must fail the erasure")
 	}
@@ -63,9 +112,7 @@ func TestDeleteSubjectKeepsManagedFileMarkUntilRemoved(t *testing.T) {
 		t.Fatal("resume must fail while the file still cannot be removed")
 	}
 
-	if err := os.Chmod(s.audioDir, 0o700); err != nil {
-		t.Fatal(err)
-	}
+	unblock()
 	if _, err := s.ResumeErasure(ctx, ref); err != nil {
 		t.Fatalf("resume after the cause is fixed: %v", err)
 	}
@@ -195,6 +242,9 @@ func TestDeleteSubjectConcurrentWriterIsCapturedOrRefused(t *testing.T) {
 // A recorded file whose parent cannot be read is not positively gone: the mark
 // stays, the erasure fails, and the fence cannot be lifted.
 func TestDeleteSubjectUnreadableParentKeepsTheMark(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows NTFS ignores POSIX directory mode 0000")
+	}
 	if os.Geteuid() == 0 {
 		t.Skip("root ignores directory permissions")
 	}
@@ -345,9 +395,6 @@ func TestEveryAccountTableIsFencedSQLite(t *testing.T) {
 // subject still holds rows, no other request can lift the fence, and a writer
 // stays refused.
 func TestFenceIsNotLiftedByAnOverlappingRequest(t *testing.T) {
-	if os.Geteuid() == 0 {
-		t.Skip("root ignores directory permissions")
-	}
 	ctx := context.Background()
 	s, _ := newErasureStore(t)
 	ref := SubjectReference("alice")
@@ -363,10 +410,7 @@ func TestFenceIsNotLiftedByAnOverlappingRequest(t *testing.T) {
 		VALUES (1, 'transcription', ?, 'local_file', ?, 'audio/wav', 5, 0)`, id, file); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Chmod(dir, 0o500); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
+	unblock := blockFileRemoval(t, dir, file)
 	if _, err := s.DeleteSubject(ctx, "alice"); err == nil {
 		t.Fatal("erasure A must stay incomplete while its file cannot be removed")
 	}
@@ -377,9 +421,7 @@ func TestFenceIsNotLiftedByAnOverlappingRequest(t *testing.T) {
 	if _, err := s.db.ExecContext(ctx, `INSERT INTO transcriptions (text, provider, owner_user_id) VALUES ('w', 'p', 'alice')`); err == nil || !strings.Contains(err.Error(), "subject erasure in progress") {
 		t.Fatalf("a writer during the pending cleanup: want the fence, got %v", err)
 	}
-	if err := os.Chmod(dir, 0o700); err != nil {
-		t.Fatal(err)
-	}
+	unblock()
 	if _, err := s.ResumeErasure(ctx, ref); err != nil {
 		t.Fatal(err)
 	}
@@ -714,9 +756,6 @@ func TestReopenKeepsScopedWakewordRecords(t *testing.T) {
 // A retry after a partial failure: the removable file goes and its record is
 // cleared, the other stays recorded until it is proven gone.
 func TestRetryAfterPartialFailure(t *testing.T) {
-	if os.Geteuid() == 0 {
-		t.Skip("root ignores directory permissions")
-	}
 	ctx := context.Background()
 	s, _ := newErasureStore(t)
 	ref := SubjectReference("alice")
@@ -729,10 +768,7 @@ func TestRetryAfterPartialFailure(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if err := os.Chmod(filepath.Dir(held), 0o500); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.Chmod(filepath.Dir(held), 0o700) })
+	unblock := blockFileRemoval(t, filepath.Dir(held), held)
 	if _, err := s.ResumeErasure(ctx, ref); err == nil {
 		t.Fatal("the held file must keep the erasure incomplete")
 	}
@@ -742,9 +778,7 @@ func TestRetryAfterPartialFailure(t *testing.T) {
 	if n := countRows(t, s, `SELECT COUNT(*) FROM subject_erasure_pending_files WHERE path = ?`, held); n != 1 {
 		t.Fatalf("the held file's record must stay: %d", n)
 	}
-	if err := os.Chmod(filepath.Dir(held), 0o700); err != nil {
-		t.Fatal(err)
-	}
+	unblock()
 	if _, err := s.ResumeErasure(ctx, ref); err != nil {
 		t.Fatalf("retry: %v", err)
 	}

@@ -271,9 +271,9 @@ func (p *Provider) deepgramDictationStreamingEndpoint(model, language string, op
 	}
 	// Never leave the parameter out: Listen would fall back to English.
 	q.Set("language", stt.FirstNonEmptyTrimmed(normalizedDeepgramLanguage(language), deepgramCodeSwitchingLanguage()))
-	// Dictionary opt-outs were resolved before opening the stream; explicit
-	// request keyterms still follow the provider's vocabulary switch.
-	p.applyVocabularyBias(q, model, opts.Keyterms, resolved.UseVocabularyKeyterms)
+	// Dictionary opt-outs and vocabulary keyterms were resolved above into
+	// resolved.Keyterms; forward the resolved keyterms rather than raw opts.
+	p.applyVocabularyBias(q, model, resolved.Keyterms, resolved.UseVocabularyKeyterms)
 	applyDeepgramNoStore(q, resolved.NoStore || p.NoStore)
 	u.RawQuery = q.Encode()
 	return u.String(), nil

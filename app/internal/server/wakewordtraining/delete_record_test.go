@@ -13,6 +13,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -96,15 +97,23 @@ func TestUserDeleteLeavesNoRecordOnceTheClipIsGone(t *testing.T) {
 }
 
 func TestUserDeleteWithAClipThatStaysKeepsOnlyTheHandle(t *testing.T) {
-	if os.Geteuid() == 0 {
+	if runtime.GOOS != "windows" && os.Geteuid() == 0 {
 		t.Skip("root ignores directory permissions")
 	}
 	h, _, dbPath, dir := deleteSetup(t)
 	held := filepath.Join(dir, "org-secret", "user-secret")
-	if err := os.Chmod(held, 0o500); err != nil {
-		t.Fatal(err)
+	if runtime.GOOS == "windows" {
+		lockFile, err := os.Open(filepath.Join(held, "act-1.wav"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = lockFile.Close() })
+	} else {
+		if err := os.Chmod(held, 0o500); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(held, 0o700) })
 	}
-	t.Cleanup(func() { _ = os.Chmod(held, 0o700) })
 	if w := deleteAs(h); w.Code != http.StatusNoContent {
 		t.Fatalf("delete: %d", w.Code)
 	}

@@ -40,7 +40,8 @@ type Adapter struct {
 	// provider connects (wake_verify.go). Nil skips the stage.
 	WakeVerifier WakeVerifier
 	// Vocabulary resolves the session's recognition keyterms. Nil sends none.
-	Vocabulary VocabularyResolver
+	Vocabulary          VocabularyResolver
+	normalizeTranscript func(string) string
 	// Provider, when set, is used directly (tests pre-inject a fake). In
 	// production it is nil and the provider is chosen per session from
 	// Providers[StartFrame.Provider || DefaultProvider] after the start frame
@@ -607,6 +608,13 @@ func (a *Adapter) Run(parent context.Context) {
 			cfg.VocabularyPrompt = vocab.Prompt
 			cfg.VocabularyHint = vocab.Hint
 			cfg.NormalizeTranscript = vocab.Normalize
+			// Cascaded providers apply NormalizeTranscript inside cascaded/provider_turn.go;
+			// store it on Adapter only for native providers so replacements run once.
+			if _, isCascaded := a.Provider.(*CascadedProvider); !isCascaded {
+				if _, isRegCascaded := a.Provider.(*RegisteredAgentProvider); !isRegCascaded {
+					a.normalizeTranscript = vocab.Normalize
+				}
+			}
 		}
 		if cfg.DirectEndpoint == nil {
 			if cfg.KnowledgeBriefing != "" {
@@ -728,9 +736,24 @@ func (a *Adapter) Run(parent context.Context) {
 			wakeDone <- a.verifyWake(ctx, start)
 		}()
 	}
+	var budgetDone chan struct{}
 	if a.Session != nil && a.Session.VoiceBudget.Deferred {
-		a.activateVoiceBudget(ctx, budget)
+		// Activate the prepared minute hold concurrently with Provider.Connect
+		// and verifyWake so cold-connect latency never pays two serial RTTs.
+		// activateVoiceBudget fails open to soft grace on error (D-2026-12-09-02).
+		budgetDone = make(chan struct{})
+		go func() {
+			defer close(budgetDone)
+			a.activateVoiceBudget(ctx, budget)
+		}()
 	}
+	waitBudget := func() {
+		if budgetDone != nil {
+			<-budgetDone
+			budgetDone = nil
+		}
+	}
+	defer waitBudget()
 	connectTimeout := a.ConnectTimeout
 	if connectTimeout <= 0 {
 		connectTimeout = 15 * time.Second
@@ -740,6 +763,7 @@ func (a *Adapter) Run(parent context.Context) {
 	connectTimer := time.AfterFunc(connectTimeout, cancel)
 	defer connectTimer.Stop()
 	if ctx.Err() != nil {
+		waitBudget()
 		if budgetEnded() {
 			endReason = "grace_exhausted"
 		} else if authorizationEnded() {
@@ -757,6 +781,7 @@ func (a *Adapter) Run(parent context.Context) {
 			case wake := <-wakeDone:
 				if !wake.ok {
 					cancel()
+					waitBudget()
 					a.closeProvider()
 					endReason = wake.reason
 					return
@@ -767,6 +792,7 @@ func (a *Adapter) Run(parent context.Context) {
 		}
 		a.noteProviderFailure("provider_connect_failed")
 		cancel()
+		waitBudget()
 		a.closeProvider()
 		if budgetEnded() {
 			endReason = "grace_exhausted"
@@ -781,6 +807,7 @@ func (a *Adapter) Run(parent context.Context) {
 		}
 		return
 	}
+	waitBudget()
 	connectedAt = a.now()
 	a.dialog.providerConnected.Store(true)
 	if budget != nil {

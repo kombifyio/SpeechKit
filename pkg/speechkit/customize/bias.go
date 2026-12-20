@@ -50,7 +50,11 @@ func BuildPrompt(words []Word) string {
 	return strings.Join(terms, " ")
 }
 
-// BuildKeyterms returns enabled canonical terms and their pronunciation aliases.
+// BuildKeyterms returns enabled canonical terms for STT keyterm boosting.
+// SoundsLike entries are intentionally excluded: they list mishearings for
+// deterministic post-STT replacements and must never be boosted in STT beam
+// search (which would teach models to output mishearings and exhaust keyterm
+// budgets).
 func BuildKeyterms(words []Word) []string {
 	terms := CanonicalTerms(words)
 	seen := map[string]struct{}{}
@@ -62,19 +66,6 @@ func BuildKeyterms(words []Word) []string {
 		}
 		seen[key] = struct{}{}
 		out = append(out, term)
-	}
-	for _, word := range words {
-		if !word.Enabled {
-			continue
-		}
-		for _, alias := range NormalizeAliasList(word.Term, word.SoundsLike) {
-			key := strings.ToLower(alias)
-			if _, ok := seen[key]; ok {
-				continue
-			}
-			seen[key] = struct{}{}
-			out = append(out, alias)
-		}
 	}
 	if len(out) == 0 {
 		return nil

@@ -211,6 +211,18 @@ Experimental integrations use a separate module. Voice agents now recognize
 their adapter names when resolving supported options. Command-line and MCP
 behavior is unchanged.
 
+## 0.84.5 (2026-12-20)
+
+### Bug Fixes
+
+* **speechkit:** canonical keyterms, deepgram streaming bias, live normalization and parallel connect/tools
+
+## 0.84.4 (2026-12-20)
+
+### Bug Fixes
+
+* **speechkit:** fix Windows erasure tests, offline sherpa DLL PATH and unit timeout
+
 ## 0.84.3 (2026-12-20)
 
 ### Bug Fixes

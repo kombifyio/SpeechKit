@@ -388,6 +388,12 @@ func (a *Adapter) admitProviderOutput(ctx context.Context, result providerReceiv
 			}
 			a.inputDraft.Reset()
 			if fullInput != "" {
+				if a.normalizeTranscript != nil {
+					if normalized := strings.TrimSpace(a.normalizeTranscript(fullInput)); normalized != "" {
+						fullInput = normalized
+						msg.InputTranscript = normalized
+					}
+				}
 				if a.isStopCommand(fullInput) {
 					a.handleVoiceStop(ctx, pending)
 				} else {
