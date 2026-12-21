@@ -2,6 +2,7 @@ package io.kombify.speechkit.ime
 
 import android.os.SystemClock
 import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.ExtractedTextRequest
 import android.view.inputmethod.InputConnection
 import io.kombify.speechkit.audio.AudioCapture
 import io.kombify.speechkit.ime.host.VoiceInputHost
@@ -91,6 +92,12 @@ interface MicPermissionGate {
  *   with automatic leading-space separation when appending to existing text.
  * - Failure -> removes any unverified live draft if still intact at the cursor
  *   and calls `finishComposingText()` defensively.
+ * - Target check -> the field is read when the transcript is about to land, not
+ *   on a timer: a message sent while the segment was still transcribing (the
+ *   field emptied after it held text, or the text before the cursor at the
+ *   press is gone from it) never receives that segment, so a Send can never
+ *   carry the transcript into the next message ([noteTargetText],
+ *   [onTargetSent]).
  *
  * One warm [StreamingSttSession] is reused across mic presses while the
  * panel is shown (the controller-side keepalive lives in `:net`); the session
@@ -134,6 +141,21 @@ class VoicePanelController(
     private var lastCommittedSegmentId = -1L
     private var lastCommittedText: String? = null
 
+    /** Up to [TARGET_ANCHOR_CHARS] of the text before the cursor when the press started. */
+    private var targetAnchor: String? = null
+
+    /** The target field held text at some point of this segment (before it, or our own draft). */
+    private var targetHadText = false
+
+    /** This segment's message was sent (or cleared) before its transcript landed. */
+    private var targetSent = false
+
+    /**
+     * Called on the main thread when the segment's target message was sent
+     * before its transcript landed; the host closes the panel, as after a Send.
+     */
+    var onTargetSent: (() -> Unit)? = null
+
     // ---- VoiceInputHost ----------------------------------------------------
 
     override fun showPanel(inputConnection: InputConnection, editorInfo: EditorInfo) {
@@ -168,6 +190,24 @@ class VoicePanelController(
         inputConnection = null
         releaseSession()
         _state.value = VoicePanelState.Idle
+    }
+
+    /**
+     * The host's observation of the target field's length while a segment is in
+     * flight. A field that held text and is now empty was sent or cleared: the
+     * segment ends without writing into it.
+     */
+    fun noteTargetText(length: Int) {
+        val inFlight = state.value is VoicePanelState.Connecting ||
+            state.value is VoicePanelState.Listening ||
+            state.value is VoicePanelState.Finishing
+        if (!inFlight) return
+        if (length > 0) {
+            targetHadText = true
+        } else if (targetHadText) {
+            targetSent = true
+            endForSentTarget()
+        }
     }
 
     // ---- UI intents --------------------------------------------------------
@@ -274,6 +314,7 @@ class VoicePanelController(
     }
 
     private fun startDictation() {
+        armTarget()
         _state.value = VoicePanelState.Connecting
         // Capture is the primitive (golden rule 1): the microphone opens on the
         // press, and its frames wait until the session that takes them has
@@ -643,6 +684,8 @@ class VoicePanelController(
                             lastActivityAtMs = SystemClock.elapsedRealtime()
                         }
                         applyLiveDraftToEditor(event.text)
+                        // The draft found its message sent: the segment is over.
+                        if (session !== open) return@collect
                         listener?.onDraft(event.text)
                         if (state.value is VoicePanelState.Listening) {
                             _state.value = VoicePanelState.Listening(event.text)
@@ -656,7 +699,10 @@ class VoicePanelController(
                     levelJob?.cancel()
                     levelJob = null
                     _inputLevel.value = 0f
-                    commitFinalToEditor(event.segmentId, event.text)
+                    if (!commitFinalToEditor(event.segmentId, event.text)) {
+                        endForSentTarget()
+                        return@collect
+                    }
                     listener?.onFinal(event.text)
                     _state.value = VoicePanelState.Committed(event.text)
                 }
@@ -668,6 +714,13 @@ class VoicePanelController(
                     if (state.value is VoicePanelState.Committed ||
                         state.value is VoicePanelState.Finishing
                     ) {
+                        // A segment that ended without a stop (a rescue that
+                        // transcribed a full buffer) leaves no microphone open.
+                        captureJob?.cancel()
+                        captureJob = null
+                        silenceWatchJob?.cancel()
+                        silenceWatchJob = null
+                        _inputLevel.value = 0f
                         _state.value = VoicePanelState.Idle
                     }
                     if (state.value is VoicePanelState.Idle &&
@@ -757,24 +810,36 @@ class VoicePanelController(
         // can verify and replace them cleanly; otherwise drafts stay in the SpeechKit strip
         // and Final commits once.
         if (editorDraftText.isEmpty()) {
+            // The first draft write of a segment (or one after the draft was
+            // edited away) goes in only while the message is still the one the
+            // person dictates into.
+            if (targetWasSent(ic)) {
+                endForSentTarget()
+                return
+            }
             val probe = runCatching { ic.getTextBeforeCursor(1, 0) }.getOrNull() ?: return
             editorLeadingSpace = computeLeadingSpace(probe.toString(), rawText)
         }
         val desired = (editorLeadingSpace ?: "") + rawText
         if (desired == editorDraftText) return
         replaceEditorText(ic, desired, isFinal = false)
+        if (editorDraftText.isNotEmpty()) targetHadText = true
     }
 
-    private fun commitFinalToEditor(segmentId: Long, rawText: String) {
+    /** Commits a Final; false when its message was already sent, so nothing was written. */
+    private fun commitFinalToEditor(segmentId: Long, rawText: String): Boolean {
         if (segmentId == lastCommittedSegmentId && rawText == lastCommittedText && editorDraftText.isEmpty()) {
-            return
+            return true
         }
-        val ic = inputConnection ?: return
+        val ic = inputConnection ?: return true
         if (rawText.isEmpty()) {
             clearEditorDraft(ic)
             editorLeadingSpace = null
-            return
+            return true
         }
+        // A live draft still intact at the cursor proves the field is the same
+        // message; without one, the field is checked now, at the commit.
+        if (!draftIntact(ic) && targetWasSent(ic)) return false
         val leading = editorLeadingSpace ?: run {
             val before = runCatching { ic.getTextBeforeCursor(1, 0)?.toString() }.getOrNull().orEmpty()
             computeLeadingSpace(before, rawText)
@@ -785,6 +850,68 @@ class VoicePanelController(
         lastCommittedText = rawText
         editorDraftText = ""
         editorLeadingSpace = null
+        targetHadText = true
+        return true
+    }
+
+    /** Records the target field as the press found it; the commit-time check compares against it. */
+    private fun armTarget() {
+        targetSent = false
+        val ic = inputConnection
+        val before = ic?.let { runCatching { it.getTextBeforeCursor(TARGET_ANCHOR_CHARS, 0)?.toString() }.getOrNull() }
+        val after = ic?.let { runCatching { it.getTextAfterCursor(1, 0)?.toString() }.getOrNull() }
+        targetAnchor = before?.takeIf { it.isNotEmpty() }
+        targetHadText = !before.isNullOrEmpty() || !after.isNullOrEmpty() || ic?.let(::hasSelection) == true
+    }
+
+    private fun draftIntact(ic: InputConnection): Boolean {
+        val draft = editorDraftText
+        if (draft.isEmpty()) return false
+        return runCatching { ic.getTextBeforeCursor(draft.length, 0)?.toString() }.getOrNull() == draft
+    }
+
+    /**
+     * Whether this segment's message was sent (or cleared) since the press: the
+     * field is empty although it held text, or not even the first half of the
+     * text that stood before the cursor at the press is left in it (a send and a
+     * new message start; a moved cursor or a few deleted characters keep it). A
+     * field that cannot be read counts as the same message, as before this check.
+     */
+    private fun targetWasSent(ic: InputConnection): Boolean {
+        if (targetSent) return true
+        val before = runCatching { ic.getTextBeforeCursor(TARGET_ANCHOR_CHARS, 0)?.toString() }.getOrNull() ?: return false
+        val after = runCatching { ic.getTextAfterCursor(1, 0)?.toString() }.getOrNull() ?: return false
+        // A selection (Select All before dictating) is text the cursor reads
+        // around: the field is not empty.
+        val sent = if (before.isEmpty() && after.isEmpty() && !hasSelection(ic)) {
+            targetHadText
+        } else {
+            val anchor = targetAnchor
+            if (anchor == null || before.endsWith(anchor)) {
+                false
+            } else {
+                val field = runCatching { ic.getExtractedText(ExtractedTextRequest(), 0)?.text?.toString() }.getOrNull()
+                field != null && !field.contains(anchor.take(maxOf(1, anchor.length / 2)))
+            }
+        }
+        if (sent) targetSent = true
+        return sent
+    }
+
+    private fun hasSelection(ic: InputConnection): Boolean =
+        !runCatching { ic.getSelectedText(0) }.getOrNull().isNullOrEmpty()
+
+    /**
+     * The segment's message left before its transcript landed: nothing more is
+     * written into the field, the capture and session end, and the host closes
+     * the panel the way a Send does.
+     */
+    private fun endForSentTarget() {
+        VoiceLog.i(VoiceLog.DICTATION, "voice panel target message was sent; the segment does not write into the next one")
+        abandonActiveSegment()
+        releaseSession()
+        _state.value = VoicePanelState.Idle
+        onTargetSent?.invoke()
     }
 
     private fun replaceEditorText(ic: InputConnection, desired: String, isFinal: Boolean) {
@@ -874,6 +1001,9 @@ class VoicePanelController(
 
     companion object {
         private const val SPEECH_LEVEL_THRESHOLD = 0.14f
+
+        /** How much text before the cursor identifies the message a segment dictates into. */
+        private const val TARGET_ANCHOR_CHARS = 32
 
         /** At most one minute of 16 kHz mono PCM16 waits for a session to start. */
         private const val MAX_HELD_BYTES = 16_000 * 2 * 60

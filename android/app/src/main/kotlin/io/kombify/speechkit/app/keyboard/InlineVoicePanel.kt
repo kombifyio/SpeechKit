@@ -1015,6 +1015,8 @@ class InlineVoicePanel(
             micPermission = gate,
             initialLanguage = initialLanguage,
         )
+        // Its message was sent before the transcript landed: back to the keys, as after a Send.
+        panelController.onTargetSent = { hidePanel() }
         val panelAgent = ImeVoiceAgentController(
             scope = panelScope,
             controllerFactory = {
@@ -1182,17 +1184,16 @@ class InlineVoicePanel(
                                 else -> Unit
                             }
                         }
-                        // Stop active dictation immediately if the user presses Send in the host app
-                        // or on the keyboard (clearing the compose field) or switches focus away.
+                        // The controller checks the target field when a transcript is about to
+                        // land, so a Send can never carry it into the next message. This watcher
+                        // only ends a segment promptly once its message was sent (the field
+                        // emptied) or focus left the field, also while the segment still
+                        // transcribes after a stop (Finishing).
                         val dictationLive = state is io.kombify.speechkit.ime.VoicePanelState.Connecting ||
-                            state is io.kombify.speechkit.ime.VoicePanelState.Listening
+                            state is io.kombify.speechkit.ime.VoicePanelState.Listening ||
+                            state is io.kombify.speechkit.ime.VoicePanelState.Finishing
                         LaunchedEffect(dictationLive) {
                             if (!dictationLive) return@LaunchedEffect
-                            var hadText = runCatching {
-                                !service.currentInputConnection
-                                    ?.getExtractedText(ExtractedTextRequest(), 0)
-                                    ?.text.isNullOrEmpty()
-                            }.getOrDefault(false)
                             while (true) {
                                 kotlinx.coroutines.delay(250L)
                                 val currentIc = service.currentInputConnection
@@ -1201,17 +1202,9 @@ class InlineVoicePanel(
                                     hidePanel()
                                     return@LaunchedEffect
                                 }
-                                val currentLen = runCatching {
+                                runCatching {
                                     currentIc.getExtractedText(ExtractedTextRequest(), 0)?.text?.length
-                                }.getOrNull() ?: continue
-                                if (currentLen > 0) {
-                                    hadText = true
-                                } else if (hadText) {
-                                    // Non-empty field was cleared (message sent): stop immediately.
-                                    panelController.cancelAndDiscard()
-                                    hidePanel()
-                                    return@LaunchedEffect
-                                }
+                                }.getOrNull()?.let(panelController::noteTargetText)
                             }
                         }
                         val onConfirmDone: () -> Unit = {

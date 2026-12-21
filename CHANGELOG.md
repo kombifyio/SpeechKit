@@ -211,6 +211,12 @@ Experimental integrations use a separate module. Voice agents now recognize
 their adapter names when resolving supported options. Command-line and MCP
 behavior is unchanged.
 
+## 0.84.9 (2026-12-21)
+
+### Bug Fixes
+
+* **speechkit-android:** mid-stream rescue takeover and finish-while-connecting commit safety
+
 ## 0.84.8 (2026-12-21)
 
 ### Features
