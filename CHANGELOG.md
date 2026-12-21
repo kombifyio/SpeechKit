@@ -211,6 +211,13 @@ Experimental integrations use a separate module. Voice agents now recognize
 their adapter names when resolving supported options. Command-line and MCP
 behavior is unchanged.
 
+## 0.84.8 (2026-12-21)
+
+### Features
+
+* **companion-desktop:** windows wear the person's Stack Identity colour
+* **speechkit:** add ESPHome component, RFC 6716 Opus framing seam, headless pinout, and adaptive SNR floor
+
 ## 0.84.7 (2026-12-21)
 
 ## 0.84.6 (2026-12-21)
