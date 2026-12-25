@@ -160,7 +160,7 @@ jobs:
           anonymous=false
           if [[ "$anonymous_status" == 200 ]]; then anonymous=true; fi
           jq -n --arg tag "$TAG" --arg digest "$DIGEST" --arg revision "$GITHUB_SHA" --argjson anonymous_pull "$anonymous" '{v:1,kind:"speechkit-public-image",tag:$tag,digest:$digest,revision:$revision,anonymous_pull:$anonymous_pull}' > "$RUNNER_TEMP/public-image-receipt.json"
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: public-image-receipt-${{ needs.plan.outputs.tag }}
           path: ${{ runner.temp }}/public-image-receipt.json
@@ -193,7 +193,7 @@ jobs:
         run: node scripts/ci/production-relay.mjs prepare
       - name: Offer encrypted job capability
         if: steps.prepare.outputs.state == 'waiting'
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: production-capability-${{ inputs.production_nonce }}
           path: ${{ runner.temp }}/production-capability.json
@@ -203,7 +203,7 @@ jobs:
         if: steps.prepare.outputs.state == 'waiting'
         run: node scripts/ci/production-relay.mjs wait
       - name: Publish verified registry receipt
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: production-image-receipt-${{ inputs.production_nonce }}
           path: ${{ runner.temp }}/production-image-receipt.json
