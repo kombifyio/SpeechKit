@@ -11,11 +11,35 @@ IDs, source paths, and other maintainer-only vocabulary.
 
 ## Unreleased
 
+### Added
+
+- **kombify for Home Assistant**: choose the Companion as the assistant in Home Assistant. Sign in with a link, a code or
+  a QR code. Home Assistant Voice, ESPHome satellites and converted Echo devices then talk to the Companion, which also reads
+  the home and switches lights, blinds, heating and speakers. Locks, alarms and garage doors stay status only. Works with
+  Home Assistant 2026.9 to 2026.12. On a newer version kombify still shows device states until it has been reviewed.
+
+- **SpeechKit Server installs with one command** on a Linux machine with Docker:
+  `curl -fsSL https://speechkit.cc/install-server.sh | sudo sh`. No account and
+  no key. It sets up local dictation and prints the address where you speak your
+  first sentence. `--assistant` adds answers and speech output on the same
+  machine. The same command updates it and keeps your data, configuration file
+  and values, also on a server installed with the earlier script.
+
 ### Changed
 
 - A tap on the assistant of a Box opens the Voice Agent, which keeps listening
   until you end the conversation. A wake word opens Assist: a quick answer, at
   most three rounds. Say "let's talk" to turn it into a conversation.
+
+- The Compose file for a self-hosted server changed. **Check your settings before
+  you update a server that uses it:**
+  - The server listens on `127.0.0.1` only. Set `SPEECHKIT_BIND_ADDR=0.0.0.0` to
+    reach it from other machines, behind HTTPS.
+  - The built-in configuration is used unless you name your own file with
+    `SPEECHKIT_CONFIG_FILE=./config/config.toml`.
+  - `SPEECHKIT_SERVER_TOKEN` is required; without it the server does not start.
+  - When the image cannot be downloaded, Compose builds the newest public
+    source. `SOURCE_SHA` names another commit.
 
 - Dictation and the Voice Agent know the names of your household: the people,
   rooms, floors and devices you keep in kombify. They are recognised as written
@@ -24,6 +48,13 @@ IDs, source paths, and other maintainer-only vocabulary.
 - The Windows Companion has its own Start menu entry (kombify > Companion), so
   Windows search finds it and starts it without opening a kombify app first.
   Starting it while it already runs brings Kubi to the front.
+
+- On Windows, a shortcut that cannot work says why, with a button that helps: no
+  microphone, microphone not allowed, no speech model, or text that was not
+  inserted. With small feedback the reason shows in the pill, or in the bubble if
+  you chose the dot; with the overlay switched off it is only in the log. If
+  SpeechKit cannot start, it says so instead of closing silently: in a window
+  when you started it, as a Windows notification when it started with Windows.
 
 - Opt-in Gemini voice sessions now use **Gemini Live 1** (`gemini-live-1`),
   Google's newest voice model, which finishes multi-step requests more reliably
@@ -51,6 +82,113 @@ IDs, source paths, and other maintainer-only vocabulary.
   decoration, startup visibility, and polling/animation suspension on hide.
 
 ### Fixed
+
+- After a wake word, what is said in the room goes to a speech provider only once
+  the wake word is confirmed, this device was chosen to answer and the voice
+  minutes were checked. Until then only the short recording needed to confirm the
+  wake word is sent. A request said in one breath with the wake word keeps its
+  first word, and the wake word no longer shows up in front of it.
+
+- What you say to the Voice Agent and what it answers is in your Companion chat
+  afterwards, also when it answered straight away without looking anything up.
+  Such a conversation used to leave an empty chat without a name.
+
+- A self-hosted server that only dictates reports itself as ready. It used to
+  report "not ready" for as long as no answer model was set up.
+
+- The server's setup page lets you speak a sentence and shows the text. Saving
+  the setup keeps the built-in speech model and your token; it used to switch
+  dictation to a cloud provider without a key and replace the token.
+
+- Nobody can save settings on a self-hosted server without its token any more,
+  also before the first setup is finished, and the setup page does not answer
+  other websites. The installer prints an address that already carries the token.
+
+- After a spoken conversation the chat shows every answer whole and under its own question. The first words of an
+  answer could stand at the end of the answer before.
+
+- A summary you ask the Voice Agent for appears in your Companion chat as its
+  answer. Longer conversations no longer end with an English instruction in the
+  chat that looked as if you had written it.
+
+- The Voice Agent of your Companion knows the time and your time zone. Asked for
+  a reminder at ten, it used to ask back for the exact time and the time zone.
+
+- If you chose the dot, answers and hints that used to show nowhere open in the
+  bubble.
+
+- A dictation that shows text while you speak gives one hint when the text could
+  not be inserted, and its button copies the whole text. Every sentence used to
+  show its own hint and keep only itself.
+
+- The Companion's question before it first sends your voice stays while the mouse
+  is on it. It used to go after a few seconds, and a slow click on "Agree" then
+  took a screenshot.
+
+- The Voice Agent hears when you have finished also in a room that is never
+  quiet. A fan, a server or a sensitive microphone used to count as speech: a
+  question was answered after up to 30 seconds, and the answer was then cut off
+  although nobody spoke. SpeechKit now learns how loud the room is during the
+  first second of a conversation. Speaking over an answer interrupts it as
+  before, also in a loud room.
+
+- On Android, SpeechKit explains what the microphone is for before Android asks,
+  in the app and in the keyboard. If you refused it for good, one button opens
+  the app settings. The setup is now translated into Spanish, Chinese, Hindi and
+  Arabic throughout.
+
+- The Voice Agent no longer leaves a question without an answer when it could not
+  make out a word of it. A second speech recogniser listens to it, if one is set
+  up. If that finds nothing either, the Voice Agent says so and listens again.
+  Room noise and a slamming door do not make it speak.
+
+- A question you speak to the Voice Agent appears once in the Companion's
+  conversation, and the answer stays in one piece. It used to appear twice, and
+  the answer was split in the middle of a sentence.
+
+- When voice is not part of your plan, or your voice minutes are used up, the
+  Companion says so. It used to ask you to try again.
+
+- An installed update no longer leaves its setup file of almost 400 MB on the
+  disk. Removing SpeechKit deletes it too, also when you keep your data.
+
+- "Stop the timer" stops the timer that rings and leaves the others running.
+  When several run and none rings, the Voice Agent asks which one you mean.
+
+- The Windows Companion asks right on Kubi's bar when it needs your permission to
+  send speech to kombify. It used to open the settings of another program without
+  a word. A message on the bar now has the bar to itself, so you can read it.
+- Signing out of another kombify app on Windows and in again holds at the
+  first try. The Companion signed every kombify app out again after two
+  seconds, because the sign-out had left the removed entry of the computer
+  behind. It now completes such a sign-out, also on computers that are
+  already in this state. A sign-out still signs out all kombify apps.
+
+- The Windows Companion leaves with the last kombify app that brought it: about
+  two minutes after you uninstall that app, Kubi removes itself. He used to stay
+  and start with Windows for at least another day, and Windows' app list had no
+  entry to remove him. Uninstalling also leaves no empty program folder behind,
+  and no downloaded speech model or update file.
+
+- SpeechKit on Windows finds its updates again. The setup's "Local" choice had
+  switched update checks off, so an installation stopped looking for new
+  versions from its second start. Affected installations need this version once
+  from the download page; after that they update by themselves.
+
+- Dictating with the button on the pill writes into the program you were
+  working in. The text had gone to the pill itself. The pill's panel also
+  shows its first and last button in full.
+
+- The first start tells you the right shortcut (Ctrl+Win, on German keyboards
+  Strg+Win), names only the modes that are on, and keeps its main button in
+  view in every window size.
+
+- The Windows installer speaks your language, starts SpeechKit at the end
+  unless you clear the check, and brings its window to the front.
+
+- Removing SpeechKit on Windows takes a few seconds instead of half a minute,
+  also removes it from the startup apps, and keeps your data unless you say
+  Yes. If you do, everything SpeechKit stored is deleted.
 
 - A voice session no longer ends because one provider fails. Every cloud voice
   has a replacement that takes over in the same conversation and answers what
@@ -210,6 +348,135 @@ Developers can use the stable SDK independently of experimental integrations.
 Experimental integrations use a separate module. Voice agents now recognize
 their adapter names when resolving supported options. Command-line and MCP
 behavior is unchanged.
+
+## 0.84.18 (2026-12-25)
+
+### Features
+
+* **api,speechkit:** refuse a write whose body is not the one the Gateway signed
+* **speechkit:** from the download to the first dictated sentence on a Linux server
+* **speechkit:** the Android app and keyboard explain the microphone before Android asks
+* **speechkit:** the desktop app says why a shortcut or the start did not work
+* **speechkit:** the desktop feed has the sentences of the e-mail card
+
+### Bug Fixes
+
+* **speechkit:** a refused voice start says why, a spoken question shows once, and setup files go
+* **speechkit:** a spoken answer stays whole in the chat, under its own question
+* **speechkit:** Compose starts the server without naming a source commit
+* **speechkit:** every Deepgram customer-content request carries the training opt-out
+* **speechkit:** no room audio leaves before the wake check has decided, and no word of the request is lost
+* **speechkit:** the capability table renders again and the unused no-store flag is gone
+* **speechkit:** the desktop frontend check brings its own pnpm
+* **speechkit:** the Linux installer builds the published source, not the tag of the desktop release
+* **speechkit:** the public source builds again
+
+## 0.84.17 (2026-12-24)
+
+### Bug Fixes
+
+* **connect:** the home host switches no relay that is called a door, gate or lock, in seven languages
+* errors people met in the Companion app, the agents, the Studio and the keyboard
+* **home-assistant:** a switch named as a door, gate or lock is status only in seven languages
+* **home-assistant:** Saunatür, Holztor and more compound names are a door or gate too
+* **speechkit:** a wake turn is heard live and closes on time
+* **speechkit:** Kubi's voice knows the time, and its question waits for the click
+* **speechkit:** the first start says rightly where the test recording goes
+* **speechkit:** the sign-in page names Box, Home Assistant and SpeechKit, not SpeechKit Desktop
+
+### Performance Improvements
+
+* **voice:** every Deepgram request goes to the EU host in Frankfurt
+
+## 0.84.16 (2026-12-24)
+
+### Features
+
+* **speechkit:** SpeechKit and the Companion for Windows can be released again
+
+### Bug Fixes
+
+* **speechkit:** the local gate runs its affected checks again
+* **speechkit:** the public export lists two voice files it needs to compile
+* **speechkit:** wake turns log their phases and the turn commit, so the late turn closing can be pinned
+
+### Performance Improvements
+
+* **speechkit:** the first sentence's audio no longer waits for the speech connection or the full-stop pause
+
+### Reverts
+
+* **speechkit:** the voice session no longer warms the Companion, the warm-up never finished before the answer
+
+## 0.84.15 (2026-12-24)
+
+### Bug Fixes
+
+* **speechkit:** a question nobody could make out gets an answer
+* **speechkit:** a voice conversation leaves no machine instruction in the Companion chat
+* **speechkit:** what is said to the Voice Agent stays in the Companion chat
+
+## 0.84.14 (2026-12-24)
+
+### Features
+
+* **speechkit:** Home Assistant warms up the Companion while the person is still speaking
+* **speechkit:** the Home Assistant integration shows pictures, films and sound on the players of the home
+
+### Bug Fixes
+
+* **speechkit:** a Box wake turn listens while its provider connects, and silence counts on the audio
+* **speechkit:** Google Cast and Sonos find their players in a StackKits-managed Home Assistant
+
+### Performance Improvements
+
+* **speechkit:** a Companion voice session warms the agent run while the person speaks
+
+## 0.84.13 (2026-12-23)
+
+### Bug Fixes
+
+* **speechkit:** a sound never cancels an answer that has not begun
+
+### Performance Improvements
+
+* **speechkit:** a wake turn no longer waits for a recogniser that is seconds behind
+
+## 0.84.12 (2026-12-23)
+
+### Features
+
+* **box:** an empty board is set up from the browser in one go
+* **speechkit:** Home Assistant says when kombify is not connected to the home
+* **speechkit:** kombify for Home Assistant, the Companion as assistant
+
+### Bug Fixes
+
+* **box:** speech no longer waits for the conversation receipt
+* **speechkit,box:** a question ends and a spoken answer plays to its end
+* **speechkit:** Home Assistant shows the sign-in code whole and says what happens next
+* **speechkit:** the Companion answers in Home Assistant with the person's sign-in
+* **speechkit:** the server release applies its pending schema migrations first or refuses to start
+* **speechkit:** Windows customers get updates, a readable setup and a clean removal
+
+## 0.84.11 (2026-12-22)
+
+### Bug Fixes
+
+* **speechkit:** admit only the SpeechKit release commit on main and declare the voice budget kind on /healthz
+
+## 0.84.10 (2026-12-22)
+
+### Features
+
+* **speechkit-android:** add device_capabilities, room context, and VoiceAgentEvent.DeviceAction parity
+* **voice:** meter voice agents in minutes, run device actions in every client and add the Wyoming satellite
+
+### Bug Fixes
+
+* **delivery:** sync the delivery runtime with its dispatch-reconcile helper
+* **speechkit:** feed the Android system recognizer the recording from the mic press
+* **speechkit:** stop the timer that rings before one that runs
 
 ## 0.84.9 (2026-12-21)
 

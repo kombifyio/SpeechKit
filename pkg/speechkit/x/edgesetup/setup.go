@@ -35,6 +35,11 @@ type Plan struct {
 	Release       *Manifest `json:"release,omitempty"`
 	// NeedsBoardChoice is set when the hardware board could not be established.
 	NeedsBoardChoice bool `json:"needs_board_choice,omitempty"`
+	// FirstInstall is set when no application answers that takes an image over
+	// its console: an empty board or one that runs something else. Its whole
+	// flash has to be written through the chip's loader, which this package
+	// does not do; the caller points to a first installer.
+	FirstInstall bool `json:"first_install,omitempty"`
 	// CanLink is false when the device cannot take a link ticket yet.
 	CanLink bool `json:"can_link"`
 }
@@ -146,18 +151,23 @@ func (s *Setup) ChooseBoard(ctx context.Context, board string) (Status, error) {
 
 func (s *Setup) identify(ctx context.Context, p Port) (Identity, error) {
 	l, err := OpenLink(p)
-	if err == nil {
-		id, idErr := Identify(ctx, l)
-		_ = l.Close()
-		if idErr == nil && (id.MAC != "" || id.ImageBoard != "" || id.Board != "") {
-			return id, nil
-		}
-		err = idErr
+	if err != nil {
+		return Identity{}, err
+	}
+	id, err := Identify(ctx, l)
+	_ = l.Close()
+	if err == nil && (id.MAC != "" || id.ImageBoard != "" || id.Board != "") {
+		return id, nil
 	}
 	if p.Mode == ModeSerialJTAG {
-		// No application answered on the built-in port: try the ROM loader.
+		// No application of ours on the built-in port: the ROM loader, or
+		// firmware that does not know this console.
 		if id, romErr := IdentifyROM(ctx, p); romErr == nil {
 			return id, nil
+		}
+		// An empty board restarts again and again and may drop the port meanwhile.
+		if ctx.Err() == nil {
+			return Identity{Match: MatchUnknown}, nil
 		}
 	}
 	if err == nil {
@@ -170,6 +180,8 @@ func (s *Setup) describe(id Identity) {
 	switch {
 	case id.ROMLoader:
 		s.event(StepInspect, "warn", "Only the chip's ROM loader answers (%s, %s): no application is running.", id.Chip, id.MAC)
+	case id.silent():
+		s.event(StepInspect, "warn", "The device is attached, but no known firmware answers.")
 	case id.Match == MatchNo:
 		s.event(StepInspect, "warn", "Hardware %s runs an image built for %s.", id.Board, id.ImageBoard)
 	case id.Board != "":
@@ -188,8 +200,13 @@ func orDash(v string) string {
 
 func (s *Setup) plan(ctx context.Context, id Identity) error {
 	p := Plan{CanLink: id.MAC != "" && !id.ROMLoader && id.Match == MatchYes}
+	if id.ROMLoader || id.silent() {
+		p.FirstInstall = true
+		s.setPlan(p)
+		return nil
+	}
 	if id.Board == "" {
-		p.NeedsBoardChoice = !id.ROMLoader
+		p.NeedsBoardChoice = true
 		s.setPlan(p)
 		return nil
 	}
@@ -203,8 +220,6 @@ func (s *Setup) plan(ctx context.Context, id Identity) error {
 	default:
 		p.Release = &m
 		switch {
-		case id.ROMLoader:
-			p.InstallReason = "no_application"
 		case id.Match == MatchNo || (id.ImageBoard != "" && id.ImageBoard != id.Board):
 			p.Install, p.InstallReason = true, "wrong_board_image"
 		case id.FirmwareVersion == "" || compareVersions(id.FirmwareVersion, m.Version) < 0:

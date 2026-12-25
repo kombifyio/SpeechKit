@@ -71,7 +71,13 @@ func lanScopedURL(raw string) bool {
 	if err != nil || u.Hostname() == "" {
 		return false
 	}
-	host := strings.ToLower(u.Hostname())
+	return LANScopedHost(u.Hostname())
+}
+
+// LANScopedHost reports a private, loopback or link-local address, or a name
+// that no public DNS zone can hold.
+func LANScopedHost(host string) bool {
+	host = strings.ToLower(host)
 	if ip := net.ParseIP(host); ip != nil {
 		return ip.IsPrivate() || ip.IsLoopback() || ip.IsLinkLocalUnicast()
 	}

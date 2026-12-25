@@ -119,6 +119,21 @@ func (v *localWakeVerifier) VerifyWake(ctx context.Context, pcm []byte, phrase, 
 	return verdict, nil
 }
 
+// StripWake removes the verified phrase from a transcript with the cloud
+// verifier's tolerant rule, or with the local spellings without one.
+func (v *localWakeVerifier) StripWake(text, phrase string) string {
+	if s, ok := v.fallback.(wakeStripper); ok {
+		return s.StripWake(text, phrase)
+	}
+	id := strings.ToLower(strings.TrimSpace(phrase))
+	spec, ok := v.phrases[id]
+	if !ok {
+		return text
+	}
+	return stripWakeWords(text, id, wakeRule{cores: spec.Cores, codes: spec.Codes, heard: spec.Heard,
+		codeMinLetters: wakeLocalCodeMinLetters, singleWordCodes: true})
+}
+
 // VerifyWakeCloud runs the cloud verifier on its own window.
 func (v *localWakeVerifier) VerifyWakeCloud(ctx context.Context, pcm []byte, phrase, locale string) (WakeVerdict, error) {
 	if v.fallback == nil {

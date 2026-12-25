@@ -79,7 +79,6 @@ type changesInput struct {
 }
 
 type installPlanInput struct {
-	Channel    string `json:"channel,omitempty" jsonschema:"stable or preview"`
 	InstallDir string `json:"install_dir,omitempty" jsonschema:"default /opt/speechkit"`
 	PublicBind bool   `json:"public_bind,omitempty" jsonschema:"whether to expose port 8080 on all interfaces"`
 }

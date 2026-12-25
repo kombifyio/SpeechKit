@@ -138,6 +138,8 @@ func (f TranscriptionFinalization) WithPersistenceResult(err error) Transcriptio
 
 // TranscriptionFinalizationObserver receives recognition before output and a
 // terminal output result before history I/O, then an optional history update.
+// A part of a live dictation whose output is held until the recording ends
+// gets its output result then, possibly after its history update.
 // Observers must return promptly and support concurrent history updates. Target
 // is opaque and must not be serialized. Notifications are not retry commands.
 type TranscriptionFinalizationObserver interface {

@@ -918,6 +918,58 @@ paths:
               schema: { $ref: '#/components/schemas/CustomizationPack' }
         '404': { $ref: '#/components/responses/NotFound' }
 
+  /v1/account/data-export:
+    get:
+      operationId: exportAccountData
+      summary: Everything the server holds about the signed-in person
+      description: |
+        One JSON document with every row and recorded file of the caller, for
+        the person themselves only. What does not fit into the document is
+        named in it.
+      tags: [storage]
+      responses:
+        '200':
+          description: The person's data.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [schema, created_at, tables, files, not_included, complete]
+                properties:
+                  schema: { type: string, const: kombify.speechkit.account-data/v1 }
+                  created_at: { type: string, format: date-time }
+                  tables:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        table: { type: string }
+                        total: { type: integer }
+                        rows: { type: array, items: { type: object } }
+                  files:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        table: { type: string }
+                        row_id: { type: string }
+                        mime_type: { type: string }
+                        byte_size: { type: integer }
+                        content_base64: { type: string }
+                        not_included: { type: string }
+                  not_included:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        table: { type: string }
+                        rows: { type: integer }
+                        reason: { type: string }
+                  complete: { type: boolean }
+        '401': { $ref: '#/components/responses/Unauthenticated' }
+        '403': { $ref: '#/components/responses/AdminRequired' }
+        '503': { $ref: '#/components/responses/ProviderUnavailable' }
+
   /v1/transcripts:
     get:
       operationId: listTranscripts

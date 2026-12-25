@@ -209,11 +209,17 @@ where a provider accepts one on the request:
   request carries a verified EU data profile. AssemblyAI records every Voice
   Agent session (audio, timeline and metadata), and its documentation does
   not say whether the opt-out covers these recordings.
-- **Deepgram.** SpeechKit adds `mip_opt_out=true`, which keeps a request out
-  of Deepgram's Model Improvement Partnership Program, to the wake-word check
-  and to speech-to-text requests that set the `no_store` provider option.
-  Other Deepgram requests, including Voice Agent sessions and text-to-speech,
-  do not carry it.
+- **Deepgram.** Every Deepgram request that carries customer audio or text —
+  speech-to-text (batch, streaming and Flux, including the wake-word check),
+  text-to-speech, Voice Agent sessions and text summarization — carries
+  Deepgram's training opt-out, `mip_opt_out=true`, as a query parameter (for
+  the Voice Agent API, as a field of its Settings message). The opt-out keeps
+  the request out of Deepgram's Model Improvement Partnership Program and
+  limits retention to the time needed to answer the request. It is always on
+  for Deepgram and is not controlled by the `no_store` provider option.
+  Requests that carry no customer content (account and model listings, token
+  minting, health checks) do not carry it. Opt-out requests are billed at
+  list price, without the programme discount.
 
 ## 4. Local Storage
 

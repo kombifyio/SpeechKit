@@ -427,8 +427,9 @@ fun reduceVoiceAgentState(state: VoiceAgentUiState, event: VoiceAgentEvent): Voi
 
             is VoiceAgentEvent.Closed -> state.copy(phase = VoiceAgentUiState.Phase.Ended)
 
-            // Tool calls are host business, and audio is played by the caller.
-            is VoiceAgentEvent.ToolCall, is VoiceAgentEvent.Audio, is VoiceAgentEvent.TurnReceipt -> state
+            // Tool calls and device actions are host business, and audio is played by the caller.
+            is VoiceAgentEvent.ToolCall, is VoiceAgentEvent.DeviceAction, is VoiceAgentEvent.Audio,
+            is VoiceAgentEvent.TurnReceipt -> state
         }
 
 private fun String.toPhase(current: VoiceAgentUiState.Phase): VoiceAgentUiState.Phase = when (this) {

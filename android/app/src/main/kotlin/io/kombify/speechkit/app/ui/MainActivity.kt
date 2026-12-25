@@ -73,7 +73,6 @@ import io.kombify.speechkit.store.OperationReceipt
 import io.kombify.speechkit.store.QuickNote
 import io.kombify.speechkit.store.RoomStore
 import io.kombify.speechkit.store.Transcription
-import timber.log.Timber
 import androidx.compose.ui.res.stringResource
 import io.kombify.speechkit.BuildConfig
 import io.kombify.speechkit.R
@@ -128,17 +127,12 @@ class MainActivity : ComponentActivity() {
 
     @Inject lateinit var profileSource: ConnectionProfileSource
 
-    private val micPermissionLauncher = registerForActivityResult(
-        ActivityResultContracts.RequestPermission()
-    ) { granted -> Timber.d("RECORD_AUDIO permission: $granted") }
-
     private var pendingConnectCloud by mutableStateOf(false)
     private var connectionSettingsRequest by mutableIntStateOf(0)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
-        if (!intent.getBooleanExtra(EXTRA_OPEN_CONNECTION, false)) requestMicPermissionIfNeeded()
         pendingConnectCloud = ConnectCloudIntent.matches(intent)
         if (intent.getBooleanExtra(EXTRA_OPEN_CONNECTION, false)) connectionSettingsRequest++
         setContent {
@@ -165,14 +159,6 @@ class MainActivity : ComponentActivity() {
 
     companion object {
         const val EXTRA_OPEN_CONNECTION = "io.kombify.speechkit.OPEN_CONNECTION"
-    }
-
-    private fun requestMicPermissionIfNeeded() {
-        if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO)
-            != PackageManager.PERMISSION_GRANTED
-        ) {
-            micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
-        }
     }
 }
 

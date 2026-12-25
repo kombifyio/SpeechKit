@@ -80,15 +80,16 @@ Hi Codex, configure `speechkit-mcp` in docs mode and verify the SpeechKit API be
 ## Server Install
 
 ```sh
-curl -fsSL https://speechkit.cc/install-server.sh | sh
+curl -fsSL https://speechkit.cc/install-server.sh | sudo sh
 ```
 
-The script writes a Docker Compose stack, `config.toml`, and `.env` into
-`/opt/speechkit` by default. It generates a local bearer token when one is not
-provided. The generated Compose stack binds to `127.0.0.1:8080` by default;
+The script writes a Docker Compose stack and `.env` into `/opt/speechkit` by
+default. It generates a local bearer token when one is not provided and keeps
+it on the next run. The generated Compose stack binds to `127.0.0.1:8080` by default;
 use `--public-bind` only behind a TLS reverse proxy. It pulls
-`ghcr.io/kombifyio/speechkit-server:latest`, which tracks the latest stable
-release.
+`ghcr.io/kombifyio/speechkit-server:latest` and builds the image from the
+public source when the registry refuses it. Dictation needs no provider key;
+`--assistant` adds a local language model and speech output.
 
 For browser-facing Docker Compose, set `SPEECHKIT_PUBLIC_URL=http://localhost:8080`.
 The returned Voice Agent `ws_url` uses that public base; otherwise a browser can

@@ -2,6 +2,7 @@ package io.kombify.speechkit.stt.system
 
 import android.content.Context
 import android.content.Intent
+import android.media.AudioFormat
 import android.os.Build
 import android.os.Bundle
 import android.speech.RecognitionListener
@@ -54,6 +55,10 @@ internal class AndroidSpeechRecognizerHandle private constructor(
         }
 
         override fun onResults(results: Bundle?) = callbacks.onResult(firstResult(results))
+
+        override fun onSegmentResults(segmentResults: Bundle) = callbacks.onPhrase(firstResult(segmentResults))
+
+        override fun onEndOfSegmentedSession() = callbacks.onSessionEnd()
 
         override fun onError(error: Int) = callbacks.onError(error)
 
@@ -114,6 +119,14 @@ internal class AndroidSpeechRecognizerHandle private constructor(
                         RecognizerIntent.EXTRA_BIASING_STRINGS,
                         ArrayList(request.biasingStrings.take(MAX_BIASING_STRINGS)),
                     )
+                }
+                val source = request.audioSource
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && source != null) {
+                    putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE, source)
+                    putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_CHANNEL_COUNT, 1)
+                    putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_ENCODING, AudioFormat.ENCODING_PCM_16BIT)
+                    putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_SAMPLING_RATE, SAMPLE_RATE)
+                    putExtra(RecognizerIntent.EXTRA_SEGMENTED_SESSION, RecognizerIntent.EXTRA_AUDIO_SOURCE)
                 }
             }
     }

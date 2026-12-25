@@ -52,6 +52,9 @@ var (
 	ErrInvalidRequest = errors.New("stt: provider rejected request")
 	// ErrProviderUnavailable matches provider errors of [ErrorKindUnavailable].
 	ErrProviderUnavailable = errors.New("stt: provider unavailable")
+	// ErrNoNextProvider is returned by [Router.RouteNext] when the routing
+	// strategy allows no other provider than the one already asked.
+	ErrNoNextProvider = errors.New("stt: no other provider configured")
 )
 
 // maxProviderErrorMessage bounds ProviderError.Message in bytes.

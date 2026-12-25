@@ -45,6 +45,8 @@ const (
 	sentenceIdleFlush = 300 * time.Millisecond
 	// segmentAudioChunks bounds the streamed audio buffered per sentence that is synthesized ahead of playback.
 	segmentAudioChunks = 256
+	// ttsPreconnectTimeout bounds the connection the turn opens to the speech provider while the agent thinks.
+	ttsPreconnectTimeout = 10 * time.Second
 )
 
 // spokenSegment is one sentence on its way to the speaker: its text is already
@@ -66,6 +68,17 @@ func (p *Provider) runStreamedTurn(ctx context.Context, turnSeq uint64, agent St
 	turnCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
+	// The agent thinks for seconds before its first text; the speech provider's connection opens meanwhile, so the
+	// first sentence does not pay TCP and TLS setup (330 to 400 ms to Aura) before its audio.
+	if pre, ok := p.tts.(tts.Preconnector); ok {
+		go func() {
+			defer p.recoverGoroutine("ttsPreconnect")
+			warmCtx, stop := context.WithTimeout(turnCtx, ttsPreconnectTimeout)
+			defer stop()
+			pre.Preconnect(warmCtx)
+		}()
+	}
+
 	segments := make(chan *spokenSegment, speechLookahead+1)
 	slots := make(chan struct{}, speechLookahead)
 	played := make(chan error, 1)
@@ -79,14 +92,47 @@ func (p *Provider) runStreamedTurn(ctx context.Context, turnSeq uint64, agent St
 		idle       *time.Timer
 		generation uint64
 		flushErr   error
+		submitted  bool
+		// spec is the first sentence, synthesized while its full stop waits for the idle flush: its audio is ready
+		// when the sentence is confirmed instead of starting only then. A continuation drops it unplayed.
+		spec       *spokenSegment
+		specStop   context.CancelFunc
+		adoptedEnd context.CancelFunc
 	)
+	defer func() {
+		if specStop != nil {
+			specStop()
+		}
+		if adoptedEnd != nil {
+			adoptedEnd()
+		}
+	}()
+	dropSpeculation := func() {
+		if specStop != nil {
+			specStop()
+		}
+		spec, specStop = nil, nil
+	}
+	speculate := func(text string) {
+		if spec != nil && spec.text == text {
+			return
+		}
+		dropSpeculation()
+		specCtx, stop := context.WithCancel(turnCtx)
+		spec, specStop = &spokenSegment{text: text, audio: make(chan segmentAudio, segmentAudioChunks)}, stop
+		go p.synthesizeSegment(specCtx, spec, locale, voice)
+	}
 	var submit func(text string) error
 	armIdleFlush := func() {
 		if idle != nil {
 			idle.Stop()
 		}
 		if !splitter.EndsWithSentence() {
+			dropSpeculation()
 			return
+		}
+		if !submitted {
+			speculate(splitter.Ended())
 		}
 		armed := generation
 		idle = time.AfterFunc(sentenceIdleFlush, func() {
@@ -111,8 +157,16 @@ func (p *Provider) runStreamedTurn(ctx context.Context, turnSeq uint64, agent St
 			return turnCtx.Err()
 		}
 		timing.mark("agent_first_delta_ms")
-		seg := &spokenSegment{text: text, audio: make(chan segmentAudio, segmentAudioChunks)}
-		go p.synthesizeSegment(turnCtx, seg, locale, voice)
+		var seg *spokenSegment
+		if spec != nil && spec.text == text {
+			seg, adoptedEnd = spec, specStop
+			spec, specStop = nil, nil
+		} else {
+			dropSpeculation()
+			seg = &spokenSegment{text: text, audio: make(chan segmentAudio, segmentAudioChunks)}
+			go p.synthesizeSegment(turnCtx, seg, locale, voice)
+		}
+		submitted = true
 		select {
 		case segments <- seg:
 		case <-turnCtx.Done():
@@ -140,6 +194,9 @@ func (p *Provider) runStreamedTurn(ctx context.Context, turnSeq uint64, agent St
 		if flushErr != nil {
 			return flushErr
 		}
+		if strings.TrimSpace(delta) != "" {
+			timing.mark("first_text_ms")
+		}
 		for _, sentence := range splitter.Push(delta) {
 			if err := submit(sentence); err != nil {
 				return err
@@ -159,6 +216,7 @@ func (p *Provider) runStreamedTurn(ctx context.Context, turnSeq uint64, agent St
 	if agentErr == nil {
 		agentErr = submit(splitter.Flush())
 	}
+	dropSpeculation()
 	mu.Unlock()
 	timing.mark("agent_ms")
 	close(segments)
@@ -307,6 +365,14 @@ func (s *sentenceSplitter) Push(delta string) []string {
 func (s *sentenceSplitter) EndsWithSentence() bool {
 	last := len(s.buf) - 1
 	return last >= 0 && s.buf[last] == '.' && !s.abbreviation(last) && s.speakable(last)
+}
+
+// Ended returns the piece [sentenceSplitter.TakeEnded] would return, without taking it.
+func (s *sentenceSplitter) Ended() string {
+	if !s.EndsWithSentence() {
+		return ""
+	}
+	return strings.TrimSpace(string(s.buf))
 }
 
 // TakeEnded returns the piece [sentenceSplitter.EndsWithSentence] reported, once no delta continued it.

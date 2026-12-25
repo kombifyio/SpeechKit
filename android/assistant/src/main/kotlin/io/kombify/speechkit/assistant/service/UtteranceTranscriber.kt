@@ -42,9 +42,9 @@ data class UtteranceResult(
 
 /**
  * One spoken turn for the system assistant, using the same
- * [StreamingSttSession] factory as the keyboard. On-device sessions own the
- * microphone (`capturesOwnAudio`); server sessions are fed by [audioCapture]
- * until the shared level VAD endpoints.
+ * [StreamingSttSession] factory as the keyboard. [audioCapture] feeds the
+ * session until the shared level VAD endpoints; only a system recognizer that
+ * cannot read the host's recording owns the microphone (`capturesOwnAudio`).
  */
 class UtteranceTranscriber(
     private val sessionFactory: suspend () -> StreamingSttSession,
@@ -120,7 +120,7 @@ class UtteranceTranscriber(
                     }
                 }
             }
-            // The system recognizer records the microphone itself: release ours first.
+            // This recognizer records the microphone itself: release ours first.
             if (session.capturesOwnAudio) {
                 capture.cancelAndJoin()
                 VoiceLog.i(

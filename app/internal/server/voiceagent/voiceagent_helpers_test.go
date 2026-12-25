@@ -3,19 +3,24 @@
 package voiceagent
 
 import (
+	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/coder/websocket"
 	"github.com/kombifyio/SpeechKit/app/internal/server/middleware"
 	"github.com/kombifyio/SpeechKit/app/internal/server/wssession"
+	"github.com/kombifyio/SpeechKit/pkg/speechkit/stt"
+	"github.com/kombifyio/SpeechKit/pkg/speechkit/voiceagent/cascaded"
 	"github.com/kombifyio/SpeechKit/pkg/speechkit/x/voiceagent/responses"
 )
 
@@ -426,6 +431,202 @@ type staticProviderFactory struct {
 	provider LiveProviderAdapter
 }
 
+// gatedConnectProvider blocks Connect until the test releases it, so a test
+// can hold the session's provider connect while the wake turn goes on.
+type gatedConnectProvider struct {
+	*fakeProvider
+	gate chan struct{}
+}
+
+func (p *gatedConnectProvider) Connect(ctx context.Context, cfg LiveConfigFrame) error {
+	select {
+	case <-p.gate:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	return p.fakeProvider.Connect(ctx, cfg)
+}
+
+// acceptingWakeVerifier verifies every wake candidate, on a window small
+// enough that the test's short audio completes the collection.
+type acceptingWakeVerifier struct{}
+
+func (acceptingWakeVerifier) WakeWindowBytes() int { return 32000 } // 1 s of 16 kHz mono
+func (acceptingWakeVerifier) VerifyWake(_ context.Context, _ []byte, phrase, _ string) (WakeVerdict, error) {
+	return WakeVerdict{Accepted: true, Phrase: phrase}, nil
+}
+func (acceptingWakeVerifier) VerifyWakeCloud(_ context.Context, _ []byte, phrase, _ string) (WakeVerdict, error) {
+	return WakeVerdict{Accepted: true, Phrase: phrase}, nil
+}
+
+// TestWakeTurnAcknowledgesListeningWhileTheProviderConnects runs a wake turn
+// against a provider whose connect the test holds: the listening
+// acknowledgement goes out while the connect is still waiting, and the frames
+// the device streams in that window are held and fed to the provider in
+// arrival order behind the verified wake audio, once it is ready.
+func TestWakeTurnAcknowledgesListeningWhileTheProviderConnects(t *testing.T) {
+	provider := newFakeProvider()
+	gate := make(chan struct{})
+	slow := &gatedConnectProvider{fakeProvider: provider, gate: gate}
+	env := &adapterTestEnv{
+		provider: slow,
+		resolver: &fakeResolver{},
+		done:     make(chan struct{}),
+		usage:    make(chan VoiceUsage, 1),
+		idle:     30 * time.Second,
+	}
+	env.srv = httptest.NewServer(middleware.RequestID()(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true})
+		if err != nil {
+			t.Errorf("server accept: %v", err)
+			return
+		}
+		conn.SetReadLimit(1 << 20)
+		adapter := &Adapter{
+			Session:      &ManagedSession{ID: "test-session", Owner: Identity{UserID: "u1"}},
+			Conn:         conn,
+			Provider:     slow,
+			Persona:      env.resolver,
+			IdleTimeout:  env.idle,
+			WakeVerifier: acceptingWakeVerifier{},
+			OnUsage:      func(usage VoiceUsage) { env.usage <- usage },
+			OnClose:      func() { close(env.done) },
+		}
+		adapter.Run(r.Context())
+	})))
+	t.Cleanup(func() { env.srv.Close() })
+
+	wsURL := "ws" + strings.TrimPrefix(env.srv.URL, "http")
+	dialCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	conn, _, err := websocket.Dial(dialCtx, wsURL, nil)
+	if err != nil {
+		t.Fatalf("client dial: %v", err)
+	}
+	t.Cleanup(func() { _ = conn.CloseNow() })
+	env.conn = conn
+
+	sendStart(t, conn, StartFrame{
+		Wake: &WakeCandidate{Phrase: "kombi_frei"},
+	})
+	// The device drains what it held while the session opened: 1 s of audio,
+	// exactly the verifier's window.
+	drain := make([]byte, 640) // 20 ms of 16 kHz mono S16LE
+	var state StateFrame
+	readJSONFrame(t, conn, &state)
+	if state.State != "verifying" {
+		t.Fatalf("first state = %q, want verifying", state.State)
+	}
+	writeCtx, writeCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer writeCancel()
+	for i := 0; i < 50; i++ {
+		if err := conn.Write(writeCtx, websocket.MessageBinary, drain); err != nil {
+			t.Fatalf("write verification audio: %v", err)
+		}
+	}
+	var verdict WakeResultFrame
+	readJSONFrame(t, conn, &verdict)
+	if verdict.Type != MsgWakeVerified {
+		t.Fatalf("wake result = %q, want wake_verified", verdict.Type)
+	}
+	readJSONFrame(t, conn, &state)
+	if state.State != "listening" {
+		t.Fatalf("state after verification = %q, want listening", state.State)
+	}
+	// The acknowledgement is out while the provider connect is still held.
+	provider.mu.Lock()
+	notConnected := provider.connectCfg == nil
+	provider.mu.Unlock()
+	if !notConnected {
+		t.Fatalf("listening arrived after the provider connect completed")
+	}
+
+	// The device keeps streaming while the server listens: the frames join the
+	// hold and must reach the provider only after the wake audio, in order.
+	for i := 0; i < 3; i++ {
+		if err := conn.Write(writeCtx, websocket.MessageBinary, drain); err != nil {
+			t.Fatalf("write live audio: %v", err)
+		}
+	}
+	close(gate)
+
+	// The wake audio is replayed in 3200-byte chunks (50 x 640 B = 10 chunks),
+	// then the three held frames follow in order.
+	want := 10 + 3
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		provider.mu.Lock()
+		sent := len(provider.sentAudio)
+		provider.mu.Unlock()
+		if sent == want {
+			break
+		}
+		if sent > want || time.Now().After(deadline) {
+			t.Fatalf("provider received %d audio sends, want %d", sent, want)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	provider.mu.Lock()
+	heldInOrder := len(provider.sentAudio[10]) == len(drain) && len(provider.sentAudio[12]) == len(drain)
+	replayChunks := true
+	for i := 0; i < 10; i++ {
+		if len(provider.sentAudio[i]) != 3200 {
+			replayChunks = false
+		}
+	}
+	provider.mu.Unlock()
+	if !heldInOrder {
+		t.Fatalf("held frames reached the provider out of order: %d, %d, %d bytes",
+			len(provider.sentAudio[10]), len(provider.sentAudio[11]), len(provider.sentAudio[12]))
+	}
+	if !replayChunks {
+		t.Fatalf("the wake audio was not replayed in 3200-byte chunks")
+	}
+
+	// The turn ends with the device's audio_end, forwarded after the held audio.
+	endCtx, endCancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer endCancel()
+	if err := conn.Write(endCtx, websocket.MessageText, []byte(`{"type":"audio_end"}`)); err != nil {
+		t.Fatalf("write audio_end: %v", err)
+	}
+	deadline = time.Now().Add(5 * time.Second)
+	for {
+		provider.mu.Lock()
+		calls := provider.streamEndCalls
+		provider.mu.Unlock()
+		if calls > 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("audio_end was not forwarded to the provider")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// The session still answers and ends cleanly on the client's stop.
+	provider.push(&LiveMessage{OutputTranscript: "Hallo!", OutputTranscriptDone: true, Done: true})
+	var transcript TranscriptFrame
+	readJSONFrame(t, conn, &transcript)
+	if transcript.Text != "Hallo!" {
+		t.Fatalf("reply transcript = %q, want Hallo!", transcript.Text)
+	}
+	stopCtx, stopCancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer stopCancel()
+	if err := conn.Write(stopCtx, websocket.MessageText, []byte(`{"type":"stop"}`)); err != nil {
+		t.Fatalf("write stop: %v", err)
+	}
+	var end SessionEndFrame
+	readJSONFrame(t, conn, &end)
+	if end.Reason != "client" {
+		t.Fatalf("session end reason = %q, want client", end.Reason)
+	}
+	select {
+	case <-env.done:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("session did not end after the client stop")
+	}
+}
+
 func (f staticProviderFactory) NewProvider() LiveProviderAdapter {
 	return f.provider
 }
@@ -580,4 +781,389 @@ func mustManager(t *testing.T, opts Options) *SessionManager {
 		t.Fatalf("NewSessionManager: %v", err)
 	}
 	return m
+}
+
+// recordingWakeProvider records every byte a wake turn hands to its provider:
+// audio, and the phrase's audio beside it (wakeStarter).
+type recordingWakeProvider struct {
+	*fakeProvider
+	lead    []byte
+	refuses bool
+	onAudio func() // runs after each chunk
+}
+
+func (p *recordingWakeProvider) SendAudio(b []byte) error {
+	defer p.onAudio()
+	return p.fakeProvider.SendAudio(b)
+}
+
+func (p *recordingWakeProvider) StartWake(start cascaded.WakeStart) bool {
+	if p.refuses {
+		return false
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.lead = append(p.lead, start.Lead...)
+	return true
+}
+
+func (p *recordingWakeProvider) got() (lead, audio []byte, closed bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return bytes.Clone(p.lead), bytes.Join(p.sentAudio, nil), p.closed
+}
+
+// gatedWakeVerifier decides on a 1 s window when the test says so, and keeps
+// what it was given. It ignores its context, as a stuck one does.
+type gatedWakeVerifier struct {
+	gate   chan struct{}
+	accept bool
+	heard  chan []byte
+}
+
+func (v gatedWakeVerifier) WakeWindowBytes() int { return 32000 }
+func (v gatedWakeVerifier) VerifyWake(_ context.Context, pcm []byte, phrase, _ string) (WakeVerdict, error) {
+	v.heard <- bytes.Clone(pcm)
+	<-v.gate
+	return WakeVerdict{Accepted: v.accept, Phrase: phrase, PhraseBytes: 16000, TrimBytes: 25600, Stage: wakeStageCloud}, nil
+}
+func (v gatedWakeVerifier) VerifyWakeCloud(ctx context.Context, pcm []byte, phrase, locale string) (WakeVerdict, error) {
+	return v.VerifyWake(ctx, pcm, phrase, locale)
+}
+
+// TestNoWakeAudioLeavesBeforeItsVerdict: the verifier gets the candidate
+// window and nobody gets another byte until the wake is verified, its
+// arbitration won and the budget authority has answered. Then the provider
+// gets everything from the end of the phrase on, in order, without a gap.
+func TestNoWakeAudioLeavesBeforeItsVerdict(t *testing.T) {
+	const reject, lost, refused, gone, stop, stuck, accept = "reject", "arbitration lost", "budget refused", "disconnect", "stop", "verifier stuck", "accept"
+	const stopLater, goneLater, declined = "stop during the replay", "disconnect during the replay", "provider takes no turn"
+	for _, name := range []string{reject, lost, refused, gone, stop, stuck, accept, stopLater, goneLater, declined} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			provider := &recordingWakeProvider{fakeProvider: newFakeProvider(), refuses: name == declined, onAudio: func() {}}
+			var adapter *Adapter
+			var conn *websocket.Conn
+			if name == stopLater || name == goneLater {
+				provider.onAudio = sync.OnceFunc(func() { // the client leaves while the first chunk is on its way
+					if name == goneLater {
+						_ = conn.CloseNow()
+					} else {
+						_ = conn.Write(context.Background(), websocket.MessageText, []byte(`{"type":"stop"}`))
+					}
+					<-adapter.uplinkHold.gone
+				})
+			}
+			verifier := gatedWakeVerifier{gate: make(chan struct{}), accept: name != reject, heard: make(chan []byte, 2)}
+			openGate := sync.OnceFunc(func() { close(verifier.gate) })
+			defer openGate()
+			budgetGate := make(chan struct{})
+			openBudget := sync.OnceFunc(func() { close(budgetGate) })
+			defer openBudget()
+			owner := Identity{UserID: "wake-" + name}
+			done := make(chan bool, 1)
+			srv := httptest.NewServer(middleware.RequestID()(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				server, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true})
+				if err != nil {
+					t.Errorf("server accept: %v", err)
+					return
+				}
+				server.SetReadLimit(1 << 20)
+				adapter = &Adapter{
+					Session: &ManagedSession{ID: "wake-" + name, Owner: owner, VoiceBudget: wssession.VoiceBudget{Deferred: true}},
+					Conn:    server, Provider: provider, Persona: &fakeResolver{}, IdleTimeout: 30 * time.Second, WakeVerifier: verifier,
+					ActivateVoiceBudget: func(context.Context, wssession.Identity, wssession.VoiceBudget) (VoiceBudgetGrant, error) {
+						<-budgetGate
+						return VoiceBudgetGrant{}, ErrVoiceActivationExhausted
+					},
+				}
+				adapter.Run(r.Context())
+				adapter.uplinkHold.mu.Lock()
+				defer adapter.uplinkHold.mu.Unlock()
+				done <- adapter.uplinkHold.readerDone
+			})))
+			defer srv.Close()
+			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel()
+			dialed, _, err := websocket.Dial(ctx, "ws"+strings.TrimPrefix(srv.URL, "http"), nil)
+			if err != nil {
+				t.Fatalf("client dial: %v", err)
+			}
+			conn = dialed
+			defer conn.CloseNow() //nolint:errcheck // best effort
+			loudness := -30.0
+			sendStart(t, conn, StartFrame{DeviceID: "box-far", AreaID: "kitchen",
+				Wake: &WakeCandidate{Phrase: "kombi_frei", Silent: true, PrerollMs: 500, RMSDB: &loudness}})
+			var state StateFrame
+			readJSONFrame(t, conn, &state)
+			if state.State != "verifying" {
+				t.Fatalf("first state = %q, want verifying", state.State)
+			}
+			// 2 s in frames that each carry their own number: the first 1 s is the
+			// window, the rest is said while the check runs.
+			var spoken []byte
+			for i := range 100 {
+				frame := bytes.Repeat([]byte{byte(i + 1), 0}, 320)
+				spoken = append(spoken, frame...)
+				if err := conn.Write(ctx, websocket.MessageBinary, frame); err != nil {
+					t.Fatalf("write audio: %v", err)
+				}
+			}
+			silent := func(when string) {
+				t.Helper()
+				time.Sleep(150 * time.Millisecond)
+				if lead, audio, _ := provider.got(); len(lead)+len(audio) != 0 {
+					t.Fatalf("%s: the provider already has %d bytes", when, len(lead)+len(audio))
+				}
+			}
+			if window := <-verifier.heard; !bytes.Equal(window, spoken[:32000]) {
+				t.Fatalf("the verifier got %d bytes, want the 32000 of the candidate window", len(window))
+			}
+			silent("during the check")
+
+			var verdict WakeResultFrame
+			switch name {
+			case gone:
+				_ = conn.CloseNow()
+			case stop:
+				_ = conn.Write(ctx, websocket.MessageText, []byte(`{"type":"stop"}`))
+			case lost:
+				louder := -10.0
+				globalWakeArbiter.Arbitrate(ctx, owner.UserID, "", "box-near", "kitchen", "kombi_frei", 0.9, &louder, nil)
+				openGate()
+			case stuck: // the verifier never answers: its time runs out
+			default:
+				openGate()
+			}
+			switch name {
+			case gone, stop:
+			case reject, lost:
+				if readJSONFrame(t, conn, &verdict); verdict.Type != MsgWakeRejected {
+					t.Fatalf("wake result = %q, want wake_rejected", verdict.Type)
+				}
+			default:
+				if name == stuck {
+					time.Sleep(wakeVerifyTimeout - time.Second) // longer than readJSONFrame waits
+					silent("while the verifier is stuck")
+				}
+				if readJSONFrame(t, conn, &verdict); verdict.Type != MsgWakeVerified {
+					t.Fatalf("wake result = %q, want wake_verified", verdict.Type)
+				}
+				silent("before the budget authority answered")
+			}
+			openBudget()
+			if name == refused || name == stuck || name == accept {
+				trim, leadFrom := 25600, 16000-wakeLeadMarginBytes
+				if name == stuck {
+					trim, leadFrom = 0, 0 // nobody knows where the phrase ends
+				}
+				deadline := time.Now().Add(5 * time.Second)
+				for {
+					lead, audio, _ := provider.got()
+					if bytes.Equal(audio, spoken[trim:]) && bytes.Equal(lead, spoken[leadFrom:trim]) {
+						break
+					}
+					if time.Now().After(deadline) {
+						t.Fatalf("after the verdict: lead %d and %d bytes of audio, want %d and %d in order", len(lead), len(audio), trim-leadFrom, len(spoken)-trim)
+					}
+					time.Sleep(5 * time.Millisecond)
+				}
+				_ = conn.Write(ctx, websocket.MessageText, []byte(`{"type":"stop"}`))
+			}
+			// The verifier of a session that ended early is still stuck here.
+			select {
+			case readerDone := <-done:
+				if !readerDone {
+					t.Fatal("the session ended before its read pump")
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("the session did not end")
+			}
+			lead, audio, closed := provider.got()
+			if !closed {
+				t.Fatal("the provider was left open")
+			}
+			if name == stopLater || name == goneLater {
+				if !bytes.Equal(audio, spoken[25600:25600+3200]) {
+					t.Fatalf("the provider got %d bytes, want the one chunk before the client left", len(audio))
+				}
+				return
+			}
+			if name != refused && name != stuck && name != accept && len(lead)+len(audio) != 0 {
+				t.Fatalf("the provider got %d bytes of a turn that never was one", len(lead)+len(audio))
+			}
+		})
+	}
+}
+
+// wakeTurnSTT is a batch recogniser that keeps what it was given.
+type wakeTurnSTT struct {
+	mu     sync.Mutex
+	audios [][]byte
+	answer func(audio []byte) *stt.Result
+}
+
+func (s *wakeTurnSTT) Route(_ context.Context, audio []byte, _ float64, _ stt.TranscribeOpts) (*stt.Result, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.audios = append(s.audios, bytes.Clone(audio))
+	return s.answer(audio), nil
+}
+
+type echoAgent struct{}
+
+func (echoAgent) Run(_ context.Context, in cascaded.AgentInput) (cascaded.AgentOutput, error) {
+	return cascaded.AgentOutput{Text: in.Utterance}, nil
+}
+
+// noLiveRecognition fails a wake turn that is given to a live recogniser.
+type noLiveRecognition struct{ t *testing.T }
+
+func (n noLiveRecognition) OpenRecognition(context.Context, cascaded.RecognitionOptions, func()) (cascaded.Recognition, error) {
+	n.t.Error("a wake turn opened a live recognition")
+	return nil, errors.New("no live recognition")
+}
+
+// squareWave is ms of a 400 Hz sound at level, 16 kHz S16LE.
+func squareWave(ms int, level int16) []byte {
+	pcm := make([]byte, 0, ms*32)
+	for i := range ms * 16 {
+		v := level
+		if i/20%2 == 0 {
+			v = -level
+		}
+		pcm = binary.LittleEndian.AppendUint16(pcm, uint16(v)) //nolint:gosec // the bits of a sample
+	}
+	return pcm
+}
+
+// TestWakeTurnKeepsItsWordsAndLosesItsPhrase: a verified wake turn is
+// recognised whole, with the phrase it was said in one breath with, and the
+// agent gets the request without the phrase and with every word.
+func TestWakeTurnKeepsItsWordsAndLosesItsPhrase(t *testing.T) {
+	room, voice := func(ms int) []byte { return squareWave(ms, 60) }, func(ms int) []byte { return squareWave(ms, 6000) }
+	join := func(parts ...[]byte) []byte { return bytes.Join(parts, nil) }
+	lead := voice(500)
+	verifier := NewSTTWakeVerifier(&wakeTranscriberStub{}, map[string]WakePhrase{
+		"kombi_frei": {Cores: []string{"kombify"}, Heard: CompileWakeHeard("kombi_frei", []string{"kombi (?:frei|fi)"})},
+	}, nil).(wakeStripper)
+	strip := func(text string) string { return verifier.StripWake(text, "kombi_frei") }
+	said := func(text string) func([]byte) *stt.Result {
+		return func([]byte) *stt.Result { return &stt.Result{Text: text} }
+	}
+	for _, tc := range []struct {
+		name     string
+		lead     []byte
+		audio    []byte
+		answer   func([]byte) *stt.Result
+		complete bool
+		want     string // "": no turn
+		withLead bool
+	}{
+		{"one breath", lead, join(voice(900), room(1500)), said("Kombi frei, Licht an."), false, "Licht an.", true},
+		{"a complete command", lead, join(voice(900), room(600)), said("Kombi frei, Licht an."), true, "Licht an.", true},
+		{"no word times", nil, join(lead, voice(900), room(1500)), said("Kombi frei Licht an."), false, "Licht an.", false},
+		{"an unknown spelling of the phrase", lead, join(voice(900), room(1500)), func([]byte) *stt.Result {
+			return &stt.Result{Text: "Kombinat Licht an.", Words: []stt.WordConfidence{{Text: "Kombinat", EndMs: 480}, {Text: "Licht", StartMs: 480, EndMs: 900}, {Text: "an.", StartMs: 900, EndMs: 1300}}}
+		}, false, "Licht an.", true},
+		{"the phrase was not heard again", lead, join(voice(900), room(1500)), said("Mach das Licht an."), false, "Mach das Licht an.", true},
+		{"a pause, then the product by name", lead, join(room(1500), voice(900), room(1500)), said("Kombify ist was?"), false, "Kombify ist was?", false},
+		{"the phrase alone", nil, join(lead, room(1500)), said("Kombi frei."), false, "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			batch := &wakeTurnSTT{answer: tc.answer}
+			provider := NewCascadedProvider(CascadedDeps{STT: batch, Agent: echoAgent{}, Recognizer: noLiveRecognition{t},
+				CompleteUtterance: func(text, _ string) bool { return tc.complete && text == "Licht an." }})
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			if err := provider.Connect(ctx, LiveConfigFrame{Locale: "de"}); err != nil {
+				t.Fatal(err)
+			}
+			defer provider.Close() //nolint:errcheck // best effort
+			if !provider.StartWake(cascaded.WakeStart{Lead: tc.lead, Strip: strip}) {
+				t.Fatal("the provider took no wake turn")
+			}
+			for off := 0; off < len(tc.audio); off += 640 {
+				if err := provider.SendAudio(tc.audio[off:min(off+640, len(tc.audio))]); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.want == "" {
+				waitCtx, stop := context.WithTimeout(ctx, 300*time.Millisecond)
+				defer stop()
+				if msg, err := provider.Receive(waitCtx); err == nil {
+					t.Fatalf("the phrase alone became a turn: %+v", msg)
+				}
+				return
+			}
+			msg, err := provider.Receive(ctx)
+			if err != nil || msg.InputTranscript != tc.want {
+				t.Fatalf("the agent was asked %+v (%v), want %q", msg, err, tc.want)
+			}
+			batch.mu.Lock()
+			defer batch.mu.Unlock()
+			for _, heard := range batch.audios {
+				want := tc.audio
+				if tc.withLead {
+					want = join(tc.lead, tc.audio)
+				}
+				if !bytes.HasPrefix(want, heard) || len(heard) < len(want)-len(room(1500)) {
+					t.Fatalf("a recognition got %d bytes that are not the whole turn so far", len(heard))
+				}
+			}
+		})
+	}
+}
+
+// stallingSTT never answers its first recognition, also when it is cancelled.
+type stallingSTT struct {
+	asked   atomic.Int32
+	release chan struct{}
+}
+
+func (s *stallingSTT) Route(context.Context, []byte, float64, stt.TranscribeOpts) (*stt.Result, error) {
+	if s.asked.Add(1) == 1 {
+		<-s.release
+		return nil, errors.New("stalled")
+	}
+	return &stt.Result{Text: "Licht an."}, nil
+}
+
+// TestStalledEarlyRecognitionDoesNotHoldTheTurn: a wake turn whose early
+// recognition never answers is recognised anew at its end.
+func TestStalledEarlyRecognitionDoesNotHoldTheTurn(t *testing.T) {
+	t.Parallel()
+	batch := &stallingSTT{release: make(chan struct{})}
+	defer close(batch.release)
+	provider := NewCascadedProvider(CascadedDeps{STT: batch, Agent: echoAgent{}})
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := provider.Connect(ctx, LiveConfigFrame{Locale: "de"}); err != nil {
+		t.Fatal(err)
+	}
+	defer provider.Close() //nolint:errcheck // best effort
+	if !provider.StartWake(cascaded.WakeStart{}) {
+		t.Fatal("the provider took no wake turn")
+	}
+	for _, audio := range [][]byte{squareWave(900, 6000), squareWave(1500, 60)} {
+		for off := 0; off < len(audio); off += 640 {
+			if err := provider.SendAudio(audio[off : off+640]); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if msg, err := provider.Receive(ctx); err != nil || msg.InputTranscript != "Licht an." {
+		t.Fatalf("the stalled turn became %+v (%v)", msg, err)
+	}
+	if asked := batch.asked.Load(); asked != 2 {
+		t.Fatalf("%d recognitions, want the stalled one and one for the whole turn", asked)
+	}
+}
+
+// wakeTranscriberStub only makes a verifier; StripWake recognises nothing.
+type wakeTranscriberStub struct{}
+
+func (*wakeTranscriberStub) Transcribe(context.Context, []byte, stt.TranscribeOpts) (*stt.Result, error) {
+	return nil, errors.New("not asked")
 }

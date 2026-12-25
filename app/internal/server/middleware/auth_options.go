@@ -76,9 +76,13 @@ type AuthOptions struct {
 	// the middleware attaches a Source="smoke", Plan="demo" identity so
 	// handlers and the rate-limiter can treat demo traffic accordingly.
 	SmokeTokenProvider func() string
-	// Bootstrap routes are public only while BootstrapAllowed returns true.
-	// The server uses this for the first settings write when bearer auth is
-	// configured but no bearer token exists yet.
+	// OptionalIdentityRoutes answer anonymous callers too, but a caller with
+	// valid credentials keeps its identity: the settings snapshot shows more
+	// to an admin than to a page that has not signed in yet.
+	OptionalIdentityRoutes []PublicRoute
+	// Bootstrap paths and routes are public only while BootstrapAllowed
+	// returns true. The server uses this for the setup page itself, which
+	// holds no secret; no write is ever a bootstrap route.
 	AllowBootstrapPaths  []string
 	AllowBootstrapRoutes []PublicRoute
 	BootstrapAllowed     func(*http.Request) bool

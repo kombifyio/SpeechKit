@@ -56,6 +56,15 @@ type Provider struct {
 	buffer             []byte
 	pendingTexts       []pendingTextTurn
 	lastVoiceAt        time.Time
+	lastSoundAt        time.Time // like lastVoiceAt, also for sounds too quiet for a voice; zero: the buffer holds only the room
+	heardFrom          int       // where in the buffer the first sound begins, while lastSoundAt is set
+	voicedUntil        int       // where in the buffer the last voiced chunk ended, while lastVoiceAt is set
+	soundedUntil       int       // where in the buffer the last audible chunk ended, while lastSoundAt is set
+	liveFrom           int       // where in the buffer the live turn begins, while there is one
+	endRequested       bool      // the client ended the audio: the buffer is a turn whatever it holds
+	wake               *wakeTurn // the wake turn being spoken (StartWake)
+	wakePreroll        int       // bytes of the device's pre-roll still to arrive: they join the buffer, never the room
+	room               roomLevel
 	history            []conversationTurn
 	activeTurnSeq      uint64
 	latestSubmittedSeq uint64
@@ -63,8 +72,14 @@ type Provider struct {
 	pendingAudioChunks int
 	activeTurnCancel   context.CancelFunc
 	turnActive         bool
-	turnOutputting     bool
+	turnOutputting     bool // the agent works on the active turn or speaks its reply
+	replyBegan         bool // the active turn's reply can be heard (its first sound left)
 	bargeVoicedMs      int64
+	notUnderstood      int // turns in a row answered with "not understood"; processor loop only
+	// For the turn-commit log line: when the first chunk of the turn being buffered arrived, and how many chunks it
+	// took. Diagnostics only; they decide nothing.
+	turnFirstChunkAt time.Time
+	turnChunks       int
 
 	// Processing channels
 	messages  chan *Message

@@ -47,6 +47,7 @@ host: feed the session raw PCM 16 kHz S16LE mono via
 ```bash
 # Terminal 1 — server.
 SPEECHKIT_SERVER_TOKEN=devtoken \
+IMAGE_TAG=v0.84.16              \
 ASSEMBLYAI_API_KEY=...          \
 docker compose -f deploy/docker/docker-compose.oss.yml up -d
 

@@ -146,6 +146,47 @@ data class VoiceAgentSpeakerOptions(
     val allowProviderMapping: Boolean? = null,
 )
 
+/** One audio direction's codec and PCM parameters, as advertised in [VoiceAgentDeviceCapabilities]. */
+@JsonClass(generateAdapter = true)
+data class VoiceAgentDeviceAudioFormat(
+    /** `pcm16` or `opus`. */
+    val codec: String = VoiceAgentDeviceCapabilities.CODEC_PCM16,
+    @Json(name = "sample_rate") val sampleRate: Int = VoiceAgentAudio.CLIENT_SAMPLE_RATE,
+    val channels: Int = 1,
+)
+
+/**
+ * What the connected device can do locally. The server adapts negotiation to
+ * it and only emits a `device_action` for an action family listed in
+ * [actions]; a client that advertises nothing never receives one. The
+ * defaults describe this SDK's own socket: PCM16 mono up at
+ * [VoiceAgentAudio.CLIENT_SAMPLE_RATE] and down at
+ * [VoiceAgentAudio.SERVER_SAMPLE_RATE].
+ */
+@JsonClass(generateAdapter = true)
+data class VoiceAgentDeviceCapabilities(
+    @Json(name = "audio_in") val audioIn: VoiceAgentDeviceAudioFormat? = VoiceAgentDeviceAudioFormat(),
+    @Json(name = "audio_out") val audioOut: VoiceAgentDeviceAudioFormat? =
+        VoiceAgentDeviceAudioFormat(sampleRate = VoiceAgentAudio.SERVER_SAMPLE_RATE),
+    /** `full_aec`, `full_energy` or `half_duplex`. */
+    val duplex: String = DUPLEX_FULL_AEC,
+    /** Local `device_action` families this device handles, e.g. [ACTION_TIMER]. */
+    val actions: List<String> = emptyList(),
+    /** Local timer capacity; 0 leaves the server's own limit. */
+    @Json(name = "max_local_timers") val maxLocalTimers: Int = 0,
+) {
+    companion object {
+        const val CODEC_PCM16 = "pcm16"
+        const val CODEC_OPUS = "opus"
+        const val DUPLEX_FULL_AEC = "full_aec"
+        const val DUPLEX_FULL_ENERGY = "full_energy"
+        const val DUPLEX_HALF = "half_duplex"
+        const val ACTION_TIMER = "timer"
+        const val ACTION_VOLUME = "volume"
+        const val ACTION_MUTE = "mute"
+    }
+}
+
 /**
  * Mandatory first client frame. Every field is optional: the server falls
  * back to its configured defaults, and an unknown provider is rejected at
@@ -171,6 +212,14 @@ data class VoiceAgentStartFrame(
     @Json(name = "system_prompt_override") val systemPromptOverride: String? = null,
     /** AssemblyAI native input profile: balanced, min_latency or max_accuracy; null retains provider defaults. */
     @Json(name = "transcription_mode") val transcriptionMode: String? = null,
+    /** Local device capabilities; null omits the key and receives no `device_action`. */
+    @Json(name = "device_capabilities") val deviceCapabilities: VoiceAgentDeviceCapabilities? = null,
+    /** Speaking device for multi-device wake arbitration; blank is omitted. */
+    @Json(name = "device_id") val deviceId: String? = null,
+    /** Room or area slug where the device sits, e.g. "kitchen"; blank is omitted. */
+    @Json(name = "area_id") val areaId: String? = null,
+    /** Human-readable room name where the device sits; blank is omitted. */
+    @Json(name = "room_name") val roomName: String? = null,
 ) : VoiceAgentClientFrame
 
 /**
@@ -304,11 +353,23 @@ data class VoiceTurnReceiptList(
     val turns: List<VoiceTurnReceipt>,
 )
 
+/**
+ * A local action the device runs itself (start a timer, change volume, mute),
+ * sent only for an action family the client listed in
+ * [VoiceAgentDeviceCapabilities.actions].
+ */
+@JsonClass(generateAdapter = true)
+data class VoiceAgentDeviceActionReceipt(
+    val action: String = "",
+    val payload: Map<String, Any?>? = null,
+)
+
 /** Provider event without a more specific v1 mapping. */
 @JsonClass(generateAdapter = true)
 data class VoiceAgentEventFrame(
     val type: String = VoiceAgentMsg.EVENT,
     val turn: VoiceTurnReceipt? = null,
+    @Json(name = "device_action") val deviceAction: VoiceAgentDeviceActionReceipt? = null,
     @Json(name = "event_type") override val eventType: String? = null,
     @Json(name = "event_types") override val eventTypes: List<String>? = null,
     @Json(name = "provider_metadata") override val providerMetadata: Map<String, Any?>? = null,
@@ -403,7 +464,17 @@ class VoiceAgentCodec(moshi: Moshi = defaultMoshi()) {
     private val pongAdapter = moshi.adapter(VoiceAgentPongFrame::class.java)
 
     fun encodeStart(frame: VoiceAgentStartFrame): String =
-        startAdapter.toJson(frame.copy(type = VoiceAgentMsg.START))
+        startAdapter.toJson(
+            frame.copy(
+                type = VoiceAgentMsg.START,
+                deviceId = frame.deviceId.roomContext(),
+                areaId = frame.areaId.roomContext(),
+                roomName = frame.roomName.roomContext(),
+            ),
+        )
+
+    // Blank room context is omitted; values are trimmed and capped at 64 characters like the other clients.
+    private fun String?.roomContext(): String? = this?.trim()?.takeIf { it.isNotEmpty() }?.take(64)
 
     fun encodeText(text: String): String =
         textAdapter.toJson(VoiceAgentTextFrame(text = text))

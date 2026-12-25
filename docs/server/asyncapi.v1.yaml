@@ -700,6 +700,9 @@ components:
         state:
           type: string
           enum: [connecting, verifying, listening, processing, speaking, recovering, deactivating, inactive]
+          description: |
+            `processing` right after a finished reply: the agent still works
+            on something it announced, and another reply follows.
         provider:
           type: string
           description: |

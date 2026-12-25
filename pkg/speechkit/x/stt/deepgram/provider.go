@@ -31,7 +31,12 @@ import (
 )
 
 const (
-	deepgramBaseURL          = "https://api.deepgram.com"
+	// deepgramBaseURL is Deepgram's EU host (Frankfurt, beside the hosted server): every account's
+	// audio goes there, which saves the round trip to the United States on each recognition.
+	deepgramBaseURL = "https://api.eu.deepgram.com"
+	// deepgramGlobalURL serves what the EU host does not: the account API (/v1/projects, a health
+	// check without audio) and the Whisper models.
+	deepgramGlobalURL        = "https://api.deepgram.com"
 	deepgramMaxResponseBytes = 16 << 20
 	// deepgramMaxKeyterms mirrors provideropts.DeepgramKeytermLimits, whose
 	// token budget keeps every request below Listen's 500-token keyterm limit.
@@ -68,13 +73,8 @@ type Provider struct {
 	DetectLanguage        bool
 	LanguageOverride      string
 	UseVocabularyKeyterms bool
-	// NoStore opts every request out of Deepgram's Model Improvement
-	// Partnership Program, so audio and transcript are kept only for as long
-	// as answering takes. Set by the host from its retention policy; the batch
-	// path also honours the per-request option.
-	NoStore       bool
-	Keyterms      []string
-	EndpointingMs int
+	Keyterms              []string
+	EndpointingMs         int
 	// Logger receives this provider's diagnostics. Nil falls back to
 	// slog.Default() at log time.
 	Logger *slog.Logger
@@ -94,7 +94,7 @@ func (p *Provider) forRequest(ctx context.Context) (*Provider, error) {
 		return p, nil
 	}
 	regional := *p
-	regional.BaseURL = "https://api.eu.deepgram.com"
+	regional.BaseURL = deepgramBaseURL
 	regional.client = netsec.EUVoiceClient(p.client)
 	if p.uploadClient != nil {
 		regional.uploadClient = netsec.EUVoiceClient(p.uploadClient)
@@ -277,7 +277,11 @@ func (p *Provider) Health(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	endpoint, err := netsec.BuildEndpoint(stt.FirstNonEmptyTrimmed(p.BaseURL, deepgramBaseURL), "v1/projects", p.Validation)
+	base := stt.FirstNonEmptyTrimmed(p.BaseURL, deepgramBaseURL)
+	if base == deepgramBaseURL {
+		base = deepgramGlobalURL // the EU host has no account API
+	}
+	endpoint, err := netsec.BuildEndpoint(base, "v1/projects", p.Validation)
 	if err != nil {
 		return fmt.Errorf("deepgram endpoint: %w", err)
 	}
@@ -301,7 +305,13 @@ func (p *Provider) Health(ctx context.Context) error {
 // deepgramListenEndpoint builds the Listen REST URL. raw describes a
 // headerless PCM body; nil means the body carries its own container (WAV).
 func (p *Provider) deepgramListenEndpoint(model string, resolved stt.ResolvedTranscribeOptions, raw *speaker.AudioFormat) (string, error) {
-	endpoint, err := netsec.BuildEndpoint(stt.FirstNonEmptyTrimmed(p.BaseURL, deepgramBaseURL), "v1/listen", p.Validation)
+	base := stt.FirstNonEmptyTrimmed(p.BaseURL, deepgramBaseURL)
+	if base == deepgramBaseURL && strings.Contains(strings.ToLower(model), "whisper") {
+		// The EU host serves no Whisper model. Under the EU data profile validateEUModel
+		// refused the request before, so only other accounts get here.
+		base = deepgramGlobalURL
+	}
+	endpoint, err := netsec.BuildEndpoint(base, "v1/listen", p.Validation)
 	if err != nil {
 		return "", fmt.Errorf("deepgram endpoint: %w", err)
 	}
@@ -328,7 +338,7 @@ func (p *Provider) deepgramListenEndpoint(model string, resolved stt.ResolvedTra
 		q.Set("numerals", "true")
 	}
 	q.Set("language", deepgramResolvedLanguage(resolved))
-	applyDeepgramNoStore(q, resolved.NoStore || p.NoStore)
+	applyDeepgramMIPOptOut(q)
 	p.applyVocabularyBias(q, model, resolved.Keyterms, resolved.UseVocabularyKeyterms)
 	if resolved.Speaker.WantsDiarization() {
 		q.Set("utterances", "true")
@@ -412,15 +422,17 @@ func deepgramLanguageSource(resolved stt.ResolvedTranscribeOptions) string {
 	return string(option.Source)
 }
 
-// applyDeepgramNoStore opts the request out of Deepgram's Model Improvement
+// applyDeepgramMIPOptOut opts the request out of Deepgram's Model Improvement
 // Partnership Program, which is what keeps the audio and transcript from being
-// retained past the request and used for training. Deepgram charges a
-// participation discount rather than a penalty for opting out, so the choice is
-// the caller's policy, not a capability question.
-func applyDeepgramNoStore(q url.Values, noStore bool) {
-	if noStore {
-		q.Set("mip_opt_out", "true")
-	}
+// retained past the request and used for training. Deepgram documents
+// mip_opt_out as a query parameter of all API requests
+// (https://developers.deepgram.com/docs/the-deepgram-model-improvement-partnership-program),
+// and kombify's terms promise customer content is never used for training, so
+// every request carrying customer audio or text sends it unconditionally; the
+// no_store provider option can no longer turn it off. Opted-out requests are
+// billed at list price without the programme discount.
+func applyDeepgramMIPOptOut(q url.Values) {
+	q.Set("mip_opt_out", "true")
 }
 
 func (p *Provider) applyVocabularyBias(q url.Values, model string, requestTerms []string, useVocabulary bool) {

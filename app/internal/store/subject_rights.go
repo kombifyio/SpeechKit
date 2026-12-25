@@ -4,7 +4,6 @@ import (
 	"context"
 	"database/sql"
 	"database/sql/driver"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -14,7 +13,6 @@ import (
 
 	"github.com/jackc/pgx/v5/stdlib"
 	"github.com/kombifyio/SpeechKit/app/internal/safepath"
-	speechstorage "github.com/kombifyio/SpeechKit/pkg/speechkit/storage"
 )
 
 // SubjectRightsEffect is emitted only after an acknowledged store operation.
@@ -75,7 +73,8 @@ func (s *sqlStore) SubjectRightsBinding(ctx context.Context) (string, []string, 
 type SubjectRightsStore interface {
 	// SubjectIDs lists every non-empty account subject the store holds data for.
 	SubjectIDs(ctx context.Context) ([]string, error)
-	// CountSubject reports the rows held per table for the subject.
+	// CountSubject reports the rows held per table for the subject, by owner
+	// column and by storage scope: the rows ExportSubject reads.
 	CountSubject(ctx context.Context, subject string) (map[string]int64, error)
 	// DeleteSubject removes every row of the subject and returns the file paths
 	// the rows referenced. Managed audio and snapshot files are removed here;
@@ -229,64 +228,18 @@ func (s *sqlStore) SubjectIDs(ctx context.Context) ([]string, error) {
 	return out, nil
 }
 
-// subjectScopes returns every storage scope keyed to the subject's user id.
-func (s *sqlStore) subjectScopes(ctx context.Context, subject string) ([]speechstorage.Scope, error) {
-	rows, err := s.db.QueryContext(ctx, s.dialect.rebind(
-		`SELECT install_id, device_id, user_id, tenant_id, labels_json FROM storage_scopes WHERE user_id = ?`), subject)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close() //nolint:errcheck // read-only cursor
-	var scopes []speechstorage.Scope
-	for rows.Next() {
-		var sc speechstorage.Scope
-		var labels string
-		if err := rows.Scan(&sc.InstallID, &sc.DeviceID, &sc.UserID, &sc.TenantID, &labels); err != nil {
-			return nil, err
-		}
-		if strings.TrimSpace(labels) != "" && labels != "{}" {
-			if err := json.Unmarshal([]byte(labels), &sc.Labels); err != nil {
-				return nil, fmt.Errorf("scope labels: %w", err)
-			}
-		}
-		scopes = append(scopes, sc)
-	}
-	return scopes, rows.Err()
-}
-
 func (s *sqlStore) CountSubject(ctx context.Context, subject string) (map[string]int64, error) {
 	if err := s.unhandledVoiceTurnSubjects(ctx); err != nil {
 		return nil, err
 	}
 	counts := map[string]int64{}
-	for _, t := range subjectTables {
-		if s.dialect == dialectPostgres && t.name == "voice_turn_receipts" {
-			continue
-		}
-		var n int64
-		q := `SELECT COUNT(*) FROM ` + t.name + ` WHERE ` + t.where
-		if err := s.db.QueryRowContext(ctx, s.dialect.rebind(q), repeatArg(subject, countPlaceholders(t.where))...).Scan(&n); err != nil {
-			return nil, err
-		}
-		confirmSubjectRightsEffect(ctx, SubjectRightsRead)
-		counts[t.name] += n
-	}
-	scopes, err := s.subjectScopes(ctx, subject)
-	if err != nil {
-		return nil, err
-	}
-	for _, sc := range scopes {
-		export, err := s.ExportScope(ctx, sc)
+	for _, t := range s.heldTables() {
+		n, err := s.countHeld(ctx, s.db, t, subject)
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("count %s: %w", t.name, err)
 		}
 		confirmSubjectRightsEffect(ctx, SubjectRightsRead)
-		counts["scoped_transcriptions"] += int64(len(export.Transcriptions))
-		counts["scoped_quick_notes"] += int64(len(export.QuickNotes))
-		counts["scoped_voice_agent_sessions"] += int64(len(export.VoiceAgentSessions))
-		counts["scoped_recording_sessions"] += int64(len(export.RecordingSessions))
-		counts["scoped_notebooks"] += int64(len(export.Notebooks))
-		counts["scoped_dictionary_entries"] += int64(len(export.DictionaryEntries))
+		counts[t.name] = n
 	}
 	return counts, nil
 }

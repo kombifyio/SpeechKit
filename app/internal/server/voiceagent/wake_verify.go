@@ -26,6 +26,7 @@ import (
 	"github.com/coder/websocket"
 
 	"github.com/kombifyio/SpeechKit/pkg/speechkit/stt"
+	"github.com/kombifyio/SpeechKit/pkg/speechkit/voiceagent/cascaded"
 )
 
 const (
@@ -38,6 +39,10 @@ const (
 	wakeVerifyMinBytes   = wakePCMBytesPerSecond / 2
 	wakeCollectTimeout   = 6 * time.Second
 	wakeVerifyTimeout    = 4 * time.Second
+	// wakeLeadMarginBytes is the audio kept before the phrase when it is
+	// recognised with the request (cascaded.WakeStart.Lead): word times are good
+	// to about 100 ms.
+	wakeLeadMarginBytes = 3 * wakePCMBytesPerSecond / 10
 )
 
 // WakeVerifier decides whether pcm (16 kHz S16LE mono) starts with the
@@ -54,6 +59,8 @@ type WakeVerdict struct {
 	// TrimBytes is the audio up to the end of the phrase. It is not replayed
 	// to the provider, so the agent hears the request, not the wake word.
 	TrimBytes int
+	// PhraseBytes is where the phrase begins, when TrimBytes is set.
+	PhraseBytes int
 	// Stage names the verifier that decided ("local" or "cloud"); empty for
 	// a verifier that does not say.
 	Stage string
@@ -64,6 +71,47 @@ type WakeVerdict struct {
 	// Undecided asks the adapter to collect the full window and call the
 	// verifier's VerifyWakeCloud: the first pass could not decide.
 	Undecided bool
+	// through counts the transcript's words up to the end of the matched
+	// phrase (stripWakeWords).
+	through int
+}
+
+// wakeStripper is a WakeVerifier that removes the phrase it verified from a
+// transcript: a request is recognised with the phrase in front, and the agent
+// gets it without.
+type wakeStripper interface {
+	StripWake(text, phrase string) string
+}
+
+// wakeStripLeadWords bounds where the phrase may begin in a transcript: its
+// audio starts shortly before the phrase, so the phrase leads it, and a later
+// word that only resembles it stays in the request.
+const wakeStripLeadWords = 2
+
+// stripWakeWords removes the words up to the end of the phrase rule matches
+// near the start of text; text without the phrase comes back unchanged.
+func stripWakeWords(text, id string, rule wakeRule) string {
+	rule.leadWords = wakeStripLeadWords
+	match := matchWake(id, rule, &stt.Result{Text: text})
+	if !match.Accepted || match.through <= 0 {
+		return text
+	}
+	fields := strings.Fields(text)
+	if match.through >= len(fields) {
+		return ""
+	}
+	return strings.TrimLeftFunc(strings.Join(fields[match.through:], " "), func(r rune) bool {
+		return unicode.IsPunct(r) || unicode.IsSpace(r)
+	})
+}
+
+// StripWake removes the verified phrase from a transcript (wakeStripper).
+func (v *sttWakeVerifier) StripWake(text, phrase string) string {
+	id, spec := v.phraseFor(phrase)
+	if len(spec.Cores) == 0 {
+		return text
+	}
+	return stripWakeWords(text, id, wakeRule{cores: spec.Cores, heard: spec.Heard, fuzzy: true})
 }
 
 // Heard reports a decided match.
@@ -92,7 +140,7 @@ type sttWakeVerifier struct {
 
 // NewSTTWakeVerifier verifies wake candidates with batch transcriptions of
 // the first seconds and a tolerant phrase match. The transcriber must not
-// retain audio (Deepgram: NoStore). keyterms bias the recognition towards
+// retain audio (Deepgram: the training opt-out on every request). keyterms bias the recognition towards
 // the deployment's wake words.
 func NewSTTWakeVerifier(t wakeTranscriber, phrases map[string]WakePhrase, keyterms []string) WakeVerifier {
 	if t == nil {
@@ -423,6 +471,8 @@ type wakeRule struct {
 	cores, codes, weak []string
 	heard              []*regexp.Regexp
 	fuzzy              bool
+	// leadWords bounds where the phrase may begin (0: the first six words).
+	leadWords int
 	// codeMinLetters is the shortest word a code may match. The local rule sets
 	// 6: "Kampf" has the same Cologne code (4613) as "kombify".
 	codeMinLetters int
@@ -441,31 +491,41 @@ func wakeHeardMatches(words string, patterns []*regexp.Regexp) bool {
 	return false
 }
 
+// wakePCMBytes is the audio up to ms, 0 for a word without times.
+func wakePCMBytes(ms int64) int {
+	return int(max(0, ms)*wakePCMBytesPerSecond/1000) &^ 1
+}
+
 // matchWake looks for one of the rule's cores among the first words of the
 // transcript, also split over up to three words.
 func matchWake(id string, rule wakeRule, res *stt.Result) WakeVerdict {
 	cores, codes, weak := rule.cores, rule.codes, rule.weak
 	type word struct {
-		text  string
-		endMs int64
+		text           string
+		startMs, endMs int64
+		field          int // index of the word in res.Words or in the fields of res.Text
 	}
 	var words []word
 	if len(res.Words) > 0 {
-		for _, w := range res.Words {
+		for i, w := range res.Words {
 			if t := normalizeWakeWord(w.Text); t != "" {
-				words = append(words, word{text: t, endMs: w.EndMs})
+				words = append(words, word{text: t, startMs: w.StartMs, endMs: w.EndMs, field: i})
 			}
 		}
 	} else {
-		for _, f := range strings.Fields(res.Text) {
+		for i, f := range strings.Fields(res.Text) {
 			if t := normalizeWakeWord(f); t != "" {
-				words = append(words, word{text: t, endMs: -1})
+				words = append(words, word{text: t, endMs: -1, field: i})
 			}
 		}
 	}
 	// The phrase sits at the start of the audio, after the pre-roll; a few
 	// leading words of background speech are tolerated.
-	const searchWords, heardWords = 6, 5
+	const heardWords = 5
+	searchWords := 6
+	if rule.leadWords > 0 {
+		searchWords = rule.leadWords
+	}
 	for start := 0; start < len(words) && start < searchWords; start++ {
 		var joined strings.Builder
 		spaced := ""
@@ -478,12 +538,7 @@ func matchWake(id string, rule wakeRule, res *stt.Result) WakeVerdict {
 				(start >= heardWords || !wakeHeardMatches(spaced, rule.heard)) {
 				continue
 			}
-			trim := 0
-			if end := words[start+n-1].endMs; end > 0 {
-				trim = int(end * wakePCMBytesPerSecond / 1000)
-				trim -= trim % 2
-			}
-			return WakeVerdict{Accepted: true, Phrase: id, TrimBytes: trim}
+			return WakeVerdict{Accepted: true, Phrase: id, TrimBytes: wakePCMBytes(words[start+n-1].endMs), PhraseBytes: wakePCMBytes(words[start].startMs), through: words[start+n-1].field + 1}
 		}
 	}
 	if len(words) > 0 {
@@ -491,41 +546,51 @@ func matchWake(id string, rule wakeRule, res *stt.Result) WakeVerdict {
 			if words[0].text != w {
 				continue
 			}
-			trim := 0
-			if end := words[0].endMs; end > 0 {
-				trim = int(end * wakePCMBytesPerSecond / 1000)
-				trim -= trim % 2
-			}
-			return WakeVerdict{Accepted: true, Phrase: id, TrimBytes: trim, Weak: true}
+			return WakeVerdict{Accepted: true, Phrase: id, TrimBytes: wakePCMBytes(words[0].endMs), PhraseBytes: wakePCMBytes(words[0].startMs), Weak: true, through: words[0].field + 1}
 		}
 	}
 	return WakeVerdict{Phrase: id}
 }
 
-// wakeUplink is the device audio the check has read so far. ended is set once
-// the device committed the utterance: no more audio follows, and the provider
-// must be told after the replay. stopped means the client ended the session.
+// wakeStarter is a provider that takes a verified wake turn as one: with the
+// phrase's audio beside it and the device's pre-roll told apart (cascaded
+// StartWake).
+type wakeStarter interface {
+	StartWake(start cascaded.WakeStart) bool
+}
+
+// wakeUplink is the candidate's audio: what the check has taken from the
+// session's hold. It never leaves the server before the verdict except to the
+// verifier. ended is set once the device committed the utterance: no more
+// audio follows, and the provider must be told after the replay. stopped means
+// the client ended the session.
 type wakeUplink struct {
 	pcm            []byte
 	ended, stopped bool
 }
 
-// collectWakeAudio reads uplink audio until it holds target bytes or the
-// device committed or ended the turn.
+// window is the first n bytes of the candidate.
+func (in *wakeUplink) window(n int) []byte { return in.pcm[:min(n, len(in.pcm))] }
+
+// collectWakeAudio takes uplink frames from the session's hold until it has
+// target bytes or the device committed or ended the turn.
 func (a *Adapter) collectWakeAudio(ctx context.Context, in *wakeUplink, target int) error {
 	ctx, cancel := context.WithTimeout(ctx, wakeCollectTimeout)
 	defer cancel()
 	for len(in.pcm) < target && !in.ended && !in.stopped {
-		typ, data, err := a.Conn.Read(ctx)
-		if err != nil {
-			return err
+		frame, ok := a.uplinkHold.take(ctx)
+		if !ok {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			return errWakeUplinkClosed
 		}
-		if typ == websocket.MessageBinary {
-			in.pcm = append(in.pcm, data...)
+		if frame.typ == websocket.MessageBinary {
+			in.pcm = append(in.pcm, frame.data...)
 			continue
 		}
 		var env envelope
-		if json.Unmarshal(data, &env) == nil {
+		if json.Unmarshal(frame.data, &env) == nil {
 			in.ended = env.Type == MsgAudioEnd
 			in.stopped = env.Type == MsgStop
 		}
@@ -533,17 +598,46 @@ func (a *Adapter) collectWakeAudio(ctx context.Context, in *wakeUplink, target i
 	return nil
 }
 
+var errWakeTurnRefused = errors.New("voiceagent: the provider did not take the wake turn")
+
+var errWakeUplinkClosed = errors.New("voiceagent: the device ended the session during the wake check")
+
+// decideWake runs one verifier pass. It returns when the verifier's time is up
+// or the device is gone, also when the verifier ignores its context: the
+// session goes on without the pass and drops its late answer.
+func (a *Adapter) decideWake(ctx context.Context, pcm []byte, decide func(context.Context, []byte) (WakeVerdict, error)) (WakeVerdict, error) {
+	ctx, cancel := context.WithTimeout(ctx, wakeVerifyTimeout)
+	defer cancel()
+	type outcome struct {
+		verdict WakeVerdict
+		err     error
+	}
+	got := make(chan outcome, 1)
+	go func() {
+		verdict, err := decide(ctx, pcm)
+		got <- outcome{verdict, err}
+	}()
+	select {
+	case o := <-got:
+		return o.verdict, o.err
+	case <-ctx.Done():
+		return WakeVerdict{}, ctx.Err()
+	case <-a.uplinkHold.gone:
+		return WakeVerdict{}, errWakeUplinkClosed
+	}
+}
+
 // verifyWake runs the second stage and returns the audio to replay to the
 // provider after Connect. ok is false when the session must end: the client
 // stopped, its socket broke, or a silent candidate does not carry the phrase.
 func (a *Adapter) verifyWake(ctx context.Context, start StartFrame) wakeCheckResult {
+	in := &wakeUplink{pcm: make([]byte, 0, wakeVerifyAudioBytes+4096)}
 	a.sendJSON(ctx, StateFrame{Type: MsgState, State: "verifying"})
 	window := wakeVerifyAudioBytes
 	staged, hasStages := a.WakeVerifier.(wakeStaged)
 	if hasStages && staged.WakeWindowBytes() > 0 {
 		window = staged.WakeWindowBytes()
 	}
-	in := &wakeUplink{pcm: make([]byte, 0, wakeVerifyAudioBytes+4096)}
 	if err := a.collectWakeAudio(ctx, in, window); err != nil || in.stopped {
 		return wakeCheckResult{reason: "client"}
 	}
@@ -551,22 +645,26 @@ func (a *Adapter) verifyWake(ctx context.Context, start StartFrame) wakeCheckRes
 	verdict := WakeVerdict{Phrase: start.Wake.Phrase}
 	var err error
 	checked := false
-	if len(in.pcm) >= wakeVerifyMinBytes {
-		vctx, cancel := context.WithTimeout(ctx, wakeVerifyTimeout)
-		verdict, err = a.WakeVerifier.VerifyWake(vctx, in.pcm, start.Wake.Phrase, start.Locale)
-		cancel()
+	if first := in.window(window); len(first) >= wakeVerifyMinBytes {
+		verdict, err = a.decideWake(ctx, first, func(ctx context.Context, pcm []byte) (WakeVerdict, error) {
+			return a.WakeVerifier.VerifyWake(ctx, pcm, start.Wake.Phrase, start.Locale)
+		})
 		if err == nil && verdict.Undecided && hasStages {
 			// The first look could not decide: the last one gets the full
 			// window. The same recognition on the same audio says the same.
-			seen := len(in.pcm)
 			if readErr := a.collectWakeAudio(ctx, in, wakeVerifyAudioBytes); readErr != nil || in.stopped {
 				return wakeCheckResult{reason: "client"}
 			}
-			if len(in.pcm) > seen || verdict.Stage != wakeStageCloud {
-				cctx, ccancel := context.WithTimeout(ctx, wakeVerifyTimeout)
-				verdict, err = staged.VerifyWakeCloud(cctx, in.pcm, start.Wake.Phrase, start.Locale)
-				ccancel()
+			if last := in.window(wakeVerifyAudioBytes); len(last) > len(first) || verdict.Stage != wakeStageCloud {
+				verdict, err = a.decideWake(ctx, last, func(ctx context.Context, pcm []byte) (WakeVerdict, error) {
+					return staged.VerifyWakeCloud(ctx, pcm, start.Wake.Phrase, start.Locale)
+				})
 			}
+		}
+		if ctx.Err() != nil || a.uplinkHold.clientGone() {
+			// Nobody is left to answer: the candidate ends here, never on the
+			// verifier's fail-open path.
+			return wakeCheckResult{reason: "client"}
 		}
 		if err != nil {
 			slog.Warn("voiceagent: wake verification unavailable, the turn goes on without cutting the phrase", "phrase", start.Wake.Phrase, "ms", time.Since(began).Milliseconds(), "err", err)
@@ -593,11 +691,54 @@ func (a *Adapter) verifyWake(ctx context.Context, start StartFrame) wakeCheckRes
 		a.sendJSON(ctx, WakeResultFrame{Type: MsgWakeRejected, Phrase: verdict.Phrase})
 		return wakeCheckResult{reason: "wake_rejected"}
 	}
-	a.sendJSON(ctx, WakeResultFrame{Type: MsgWakeVerified, Phrase: verdict.Phrase, Matched: &matched})
-	if matched && verdict.TrimBytes > 0 && verdict.TrimBytes < len(in.pcm) {
-		in.pcm = in.pcm[verdict.TrimBytes:]
+	// Multi-device wake arbitration: prefer the edge-signed session DeviceID
+	// when present, falling back to client-reported device_id.
+	deviceID := ""
+	if a.Session != nil {
+		deviceID = strings.TrimSpace(a.Session.Owner.DeviceID)
 	}
-	return wakeCheckResult{audio: in.pcm, ended: in.ended, ok: true}
+	if deviceID == "" {
+		deviceID = strings.TrimSpace(start.DeviceID)
+	}
+	if deviceID == "" && start.Wake != nil {
+		deviceID = strings.TrimSpace(start.Wake.DeviceID)
+	}
+	areaID := firstNonBlank(sanitizeDeviceLabel(start.AreaID), sanitizeDeviceLabel(start.RoomName))
+	if a.Session != nil && deviceID != "" {
+		won := globalWakeArbiter.Arbitrate(
+			ctx,
+			a.Session.Owner.UserID,
+			a.Session.Owner.OrgID,
+			deviceID,
+			areaID,
+			verdict.Phrase,
+			start.Wake.Score,
+			start.Wake.RMSDB,
+			start.Wake.SNRDB,
+		)
+		if !won {
+			slog.Info("voiceagent: wake candidate arbitrated to closer device", "phrase", verdict.Phrase, "device_id", deviceID)
+			a.sendJSON(ctx, WakeResultFrame{
+				Type:   MsgWakeRejected,
+				Phrase: verdict.Phrase,
+				Reason: "arbitrated_to_closer_device",
+			})
+			return wakeCheckResult{reason: "wake_arbitrated"}
+		}
+	}
+	a.sendJSON(ctx, WakeResultFrame{Type: MsgWakeVerified, Phrase: verdict.Phrase, Matched: &matched})
+	result := wakeCheckResult{audio: in.pcm, ended: in.ended, ok: true}
+	result.start.PrerollBytes = (max(0, start.Wake.PrerollMs) * wakePCMBytesPerSecond / 1000) &^ 1
+	if trim := verdict.TrimBytes; matched && trim > 0 && trim < len(in.pcm) {
+		result.audio = in.pcm[trim:]
+		result.start.Lead = in.pcm[max(0, min(verdict.PhraseBytes, trim)-wakeLeadMarginBytes):trim]
+		result.start.PrerollBytes = max(0, result.start.PrerollBytes-trim)
+	}
+	if stripper, ok := a.WakeVerifier.(wakeStripper); ok {
+		phrase := verdict.Phrase
+		result.start.Strip = func(text string) string { return stripper.StripWake(text, phrase) }
+	}
+	return result
 }
 
 // wakeCheckResult is what verifyWake returned, handed from its goroutine to
@@ -608,4 +749,8 @@ type wakeCheckResult struct {
 	ended  bool
 	ok     bool
 	reason string
+	// start describes audio to a provider that knows wake turns (wakeStarter):
+	// the phrase before it, the pre-roll in it and how to take the phrase out
+	// of a transcript.
+	start cascaded.WakeStart
 }

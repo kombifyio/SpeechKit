@@ -81,6 +81,9 @@ func (p *CascadedProvider) UpdateInstructions(ctx context.Context, cfg LiveConfi
 // SendAudio delegates.
 func (p *CascadedProvider) SendAudio(chunk []byte) error { return p.inner.SendAudio(chunk) }
 
+// StartWake delegates (wakeStarter).
+func (p *CascadedProvider) StartWake(start cascaded.WakeStart) bool { return p.inner.StartWake(start) }
+
 // SendAudioStreamEnd delegates.
 func (p *CascadedProvider) SendAudioStreamEnd() error { return p.inner.SendAudioStreamEnd() }
 
@@ -109,6 +112,7 @@ func (p *CascadedProvider) Receive(ctx context.Context) (*LiveMessage, error) {
 	out := &LiveMessage{
 		Interrupted:            msg.Interrupted,
 		Done:                   msg.Done,
+		NotUnderstood:          msg.NotUnderstood,
 		Audio:                  msg.Audio,
 		InputTranscript:        msg.InputTranscript,
 		InputTranscriptDone:    msg.InputTranscriptDone,

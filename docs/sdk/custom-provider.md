@@ -251,6 +251,12 @@ res, err := router.Route(ctx, wav, seconds, stt.TranscribeOpts{
 })
 ```
 
+`Router.RouteNext` asks for a second opinion: another configured provider than
+the one whose `Result.Provider` you pass. The cascaded Voice Agent uses it when
+somebody clearly spoke and the first provider found no words. Set
+`Result.Confidence` if your provider reports one: below 0.65 the Voice Agent
+takes a second opinion for a guess and asks the person to say it again.
+
 `Router.OnProviderSelected` gives you per-instance audit of which provider
 answered; `stt.AsTranscriber(router)` bridges it to
 `speechkit.Transcriber` for `dictation.NewRuntime`.

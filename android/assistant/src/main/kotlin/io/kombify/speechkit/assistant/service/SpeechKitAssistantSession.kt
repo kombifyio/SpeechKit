@@ -186,7 +186,7 @@ class SpeechKitVoiceSession(
                 val outcome = AssistantListenTurn(
                     // A rejected bearer is renewed once inside the API; any hosted
                     // failure after that listens with the on-device model.
-                    sessionFactory = { DictationController(profile, context = context).openSession() },
+                    sessionFactory = { DictationController(profile, context = context, hostRecords = true).openSession() },
                     audioCapture = MicAudioCapture(),
                     intentRouter = intentRouter,
                     executeIntent = { intent -> intentRouter.execute(context, intent) },

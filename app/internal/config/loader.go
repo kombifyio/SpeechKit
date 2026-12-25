@@ -192,6 +192,7 @@ func Load(path string) (*Config, error) {
 	backfillVoiceAgentPromptLayers(cfg)
 	normalizeSpeechDefaults(cfg, meta.IsDefined("speech"), meta.IsDefined("speech", "language"), meta.IsDefined("general", "language"))
 	migrateSeededSpeechLanguage(cfg)
+	migrateSetupUpdateOptOut(cfg)
 	NormalizeCustomizationDefaults(cfg)
 	NormalizeHandsFreeConfig(cfg, meta.IsDefined("hands_free"))
 	NormalizeOutputConfig(cfg)
@@ -490,6 +491,22 @@ const (
 // wrote into [general] and [speech] before fresh installs became
 // multilingual (#1013). It is an implicit default, not a user choice.
 const legacySeededSpeechLanguage = "de"
+
+// migrateSetupUpdateOptOut gives an install its updates back. Until 0.84.9 the
+// setup's "on this device" choice wrote the air-gapped enterprise profile's
+// [update] enabled = false and [telemetry] update_check = false into a personal
+// config, so SpeechKit stopped looking for new versions from its second start
+// on, and no setting showed it. The enterprise profile itself also restricts
+// the network scope and stays as it is. To switch updates off, [update]
+// enabled = false alone is enough and is never rewritten.
+func migrateSetupUpdateOptOut(cfg *Config) {
+	if cfg == nil || cfg.Update.Enabled || cfg.Telemetry.UpdateCheck || cfg.ConfiguredNetworkScope().Restricted() {
+		return
+	}
+	cfg.Update.Enabled = true
+	cfg.Telemetry.UpdateCheck = true
+	slog.Info("update checks switched back on: the setup had switched them off")
+}
 
 // migrateSeededSpeechLanguage moves a config that still carries the
 // installer-seeded German pin onto multilingual dictation (ADR 0006,

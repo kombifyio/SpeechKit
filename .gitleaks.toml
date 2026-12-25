@@ -38,6 +38,28 @@ regexTarget = "match"
 regexes = ['''^[A-Z][A-Z0-9_]*=\s''']
 
 [[allowlists]]
+description = """
+Published SHA-256 file pins. A model catalog names the checksum of its token
+table (tokensSha256, TOKENS_SHA256) and the data profile records the checksum
+of a source file (edgeauth.go); the generic-api-key rule reads both as a key
+beside a name.
+"""
+condition = "AND"
+regexTarget = "match"
+paths = [
+  '''(^|.*/)NeuralVoices\.kt$''',
+  '''(^|.*/)ParakeetModels\.kt$''',
+  '''(^|.*/)internal/dataprofilev1/projection\.json$''',
+]
+regexes = ['''(?i)(tokens_?sha256\s*=|edgeauth\.go":)\s*"[0-9a-f]{64}''']
+
+[[allowlists]]
+description = "Forged Voice Agent instance header in its rejection test"
+condition = "AND"
+paths = ['''(^|.*/)middleware/voiceagentbinding_test\.go$''']
+regexes = ['''v1\.neighbor\.signature''']
+
+[[allowlists]]
 description = "This gitleaks config documents the exact fake fixtures it allows"
 paths = ['''(^|.*/)\.gitleaks\.toml$''']
 regexes = [

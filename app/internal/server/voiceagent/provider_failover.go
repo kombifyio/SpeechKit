@@ -580,6 +580,14 @@ func (f *providerFailover) ResponsePending() bool {
 	return false
 }
 
+func (f *providerFailover) working() bool {
+	f.mu.Lock()
+	live := f.current
+	f.mu.Unlock()
+	worker, ok := live.(interface{ working() bool })
+	return ok && worker.working()
+}
+
 func (f *providerFailover) ContinuousDuplex() bool {
 	f.mu.Lock()
 	live := f.current

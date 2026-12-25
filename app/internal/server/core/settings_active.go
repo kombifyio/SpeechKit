@@ -4,6 +4,7 @@ package core
 
 import (
 	"os"
+	"path/filepath"
 	"strings"
 
 	"github.com/kombifyio/SpeechKit/app/internal/config"
@@ -145,6 +146,11 @@ func activeServerModeSettings(cfg *config.Config) config.ServerModeProviderSetti
 
 func activeDictationModeSetting(cfg *config.Config) config.ServerModeSetting {
 	switch {
+	case !cfg.VPS.Enabled && cfg.Local.Enabled && strings.TrimSpace(cfg.Local.ModelPath) != "":
+		// The server's own model (the image's bundled Phonon-2.5). Without this
+		// case the setup page offered a cloud provider as the current choice and
+		// saving it switched a working local install off.
+		return serverModeSettingFromProvider("local", framework.ModeDictation, filepath.Base(cfg.Local.ModelPath))
 	case cfg.VPS.Enabled:
 		return serverModeSettingFromProvider("local", framework.ModeDictation, firstNonEmpty(cfg.VPS.Model, "whisper-1"))
 	case cfg.HuggingFace.Enabled:

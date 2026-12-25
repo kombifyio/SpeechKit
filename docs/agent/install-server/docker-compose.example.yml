@@ -10,7 +10,16 @@
 #
 services:
   speechkit-server:
-    image: ghcr.io/kombifyio/speechkit-server:latest
+    image: ghcr.io/kombifyio/speechkit-server:${IMAGE_TAG:-latest}
+    # Built from the public source when the registry refuses it: its newest
+    # commit, or the one you name in SOURCE_SHA.
+    pull_policy: missing
+    build:
+      context: https://github.com/kombifyio/SpeechKit.git#${SOURCE_SHA:-main}
+      dockerfile: deploy/docker/Dockerfile.server
+      target: speechkit-server-selfhosted
+      args:
+        SOURCE_SHA: ${SOURCE_SHA:-}
     environment:
       SPEECHKIT_SERVER_TOKEN: ${SPEECHKIT_SERVER_TOKEN:?set SPEECHKIT_SERVER_TOKEN}
       SPEECHKIT_PUBLIC_URL: ${SPEECHKIT_PUBLIC_URL:-http://localhost:8080}

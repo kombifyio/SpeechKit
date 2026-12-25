@@ -1,6 +1,6 @@
 {
   "schema": "speechkit.provider_option_matrix.v1",
-  "audited_at": "2026-09-30",
+  "audited_at": "2026-12-25",
   "source_of_truth": "pkg/speechkit/provideropts",
   "option_ids": [
     "language",
@@ -82,7 +82,7 @@
         "reasoning_effort": "unsupported",
         "translation": "unsupported",
         "transcription_only": "unsupported",
-        "no_store": "unsupported"
+        "no_store": "native"
       }
     },
     {
@@ -381,7 +381,7 @@
         "audio_format": "native",
         "language": "derived",
         "speed": "unsupported",
-        "no_store": "unsupported"
+        "no_store": "native"
       }
     },
     {

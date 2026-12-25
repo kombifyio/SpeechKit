@@ -14,6 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -281,6 +282,43 @@ func (r *Router) Route(ctx context.Context, audio []byte, audioDurationSecs floa
 	default:
 		return r.transcribeDynamic(ctx, audio, audioDurationSecs, opts)
 	}
+}
+
+// RouteNext transcribes audio with the next provider the routing strategy
+// allows besides asked, the provider that has already answered it
+// ([Result.Provider]): for a caller that got an empty transcript for audio
+// somebody clearly spoke in. The rules of [Router.Route] stay in force (an
+// [ExplicitOnlyProvider] and a provider outside the EU data profile are never
+// asked), and a local-only router never leaves the device: its
+// LocalFallbackProfileID is for a local engine that fails. It returns
+// [ErrNoNextProvider] when there is no other provider.
+func (r *Router) RouteNext(ctx context.Context, asked string, audio []byte, opts TranscribeOpts) (*Result, error) {
+	local, cloud := r.snapshot()
+	if r.Strategy == StrategyLocalOnly {
+		cloud = nil
+	}
+	if r.Strategy == StrategyCloudOnly || netsec.DataProfileEU(ctx) {
+		local = nil
+	}
+	candidates := PrioritizeProviderProfile(withoutUnrequestedExplicitOnly(cloud, opts.ProviderProfileID), opts.ProviderProfileID)
+	if len(candidates) > 0 {
+		var err error
+		if candidates, err = euDictationCandidates(ctx, candidates, opts.ProviderProfileID, opts.Model); err != nil {
+			return nil, err
+		}
+	}
+	if local != nil {
+		candidates = append(slices.Clip(candidates), local)
+	}
+	candidates = slices.DeleteFunc(slices.Clone(candidates), func(p STTProvider) bool { return strings.EqualFold(p.Name(), asked) })
+	result, answered, errs := r.transcribeInOrder(ctx, candidates, audio, opts)
+	if answered {
+		return result, nil
+	}
+	if len(errs) > 0 {
+		return nil, noProviderError(errs)
+	}
+	return nil, ErrNoNextProvider
 }
 
 // StartSpeakerStream selects the first configured provider that can perform
@@ -592,27 +630,32 @@ func (r *Router) transcribeCloud(ctx context.Context, audio []byte, opts Transcr
 	if err != nil {
 		return nil, err
 	}
+	result, answered, errs := r.transcribeInOrder(ctx, cloud, audio, opts)
+	if answered {
+		return result, nil
+	}
+	if len(errs) > 0 {
+		return nil, fmt.Errorf("no cloud provider available: %w", errors.Join(errs...))
+	}
+	return nil, fmt.Errorf("no cloud provider available")
+}
 
-	var errs []error
-	for _, p := range cloud {
+// transcribeInOrder returns the result of the first provider that answers, or why each of them did not.
+func (r *Router) transcribeInOrder(ctx context.Context, providers []STTProvider, audio []byte, opts TranscribeOpts) (result *Result, answered bool, errs []error) {
+	for _, p := range providers {
 		if ctx.Err() != nil {
-			errs = append(errs, ctx.Err())
-			break
+			return nil, false, append(errs, ctx.Err())
 		}
 		result, err := p.Transcribe(ctx, audio, opts.ForProvider(p.Name()))
 		if err == nil {
 			r.emitProviderSelected(ctx, p.Name(), r.Strategy)
-			return result, nil
+			return result, true, nil
 		}
 		err = netsec.RedactURLError(err)
 		r.log().Warn("provider transcribe failed", "provider", p.Name(), "err", err)
 		errs = append(errs, fmt.Errorf("%s: %w", p.Name(), err))
 	}
-
-	if len(errs) > 0 {
-		return nil, fmt.Errorf("no cloud provider available: %w", errors.Join(errs...))
-	}
-	return nil, fmt.Errorf("no cloud provider available")
+	return nil, false, errs
 }
 
 func (r *Router) transcribeLocal(ctx context.Context, audio []byte, opts TranscribeOpts) (*Result, error) {

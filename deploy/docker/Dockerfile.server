@@ -48,7 +48,8 @@ RUN go mod download
 
 # Static-ish build with stripped symbols. CGO is enabled because the Framework
 # kernel pulls in the Silero VAD ONNX runtime.
-ARG VERSION=dev
+# Empty means the version of the source itself (.kombify/VERSION).
+ARG VERSION=
 # Exact source commit of the build; the server reports it as its release.
 ARG SOURCE_SHA=
 ENV CGO_ENABLED=1 \
@@ -57,7 +58,7 @@ ENV CGO_ENABLED=1 \
 
 RUN go build \
         -tags=server \
-        -ldflags="-s -w -X main.version=${VERSION} -X main.sourceSHA=${SOURCE_SHA}" \
+        -ldflags="-s -w -X main.version=${VERSION:-$(cat .kombify/VERSION)} -X main.sourceSHA=${SOURCE_SHA}" \
         -o /out/speechkit-server \
         ./app/cmd/speechkit-server
 
@@ -67,7 +68,7 @@ RUN go build \
 # through the binary's runpath, never into /usr/local/lib, so they cannot
 # shadow the ONNX Runtime 1.29.0 the server loads for Silero VAD.
 RUN go build \
-        -ldflags="-s -w -X main.version=${VERSION} -extldflags=-Wl,-rpath,/usr/local/lib/sherpa-onnx" \
+        -ldflags="-s -w -X main.version=${VERSION:-$(cat .kombify/VERSION)} -extldflags=-Wl,-rpath,/usr/local/lib/sherpa-onnx" \
         -o /out/speechkit-stt-sherpa \
         ./app/cmd/speechkit-stt-sherpa \
     && mkdir -p /out/sherpa-onnx \
@@ -178,8 +179,8 @@ RUN groupadd -r speechkit --gid 2000 \
 # self-hosted defaults start when no STT endpoint and no cloud key are
 # configured. whisper.cpp is not baked in; an operator who prefers it, or whose
 # processor lacks AVX2, runs the whisper-server sidecar
-# (deploy/docker/docker-compose.yml, profile whisper; install-server.sh adds it
-# on such a host) and sets SPEECHKIT_SELFHOSTED_STT_URL.
+# (deploy/docker/docker-compose.yml, profile whisper; install-server.sh brings
+# its own on such a host) and sets SPEECHKIT_SELFHOSTED_STT_URL.
 
 USER speechkit
 WORKDIR /home/speechkit

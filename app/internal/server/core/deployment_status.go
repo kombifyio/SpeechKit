@@ -109,7 +109,7 @@ func deploymentStatusSnapshot(app *App) map[string]any {
 				"api_key": providerEnvStatus(cfg, "openrouter"),
 			},
 			// cloud_keys_present is the load-bearing flag for the install-E2E
-			// local-only gate (install-e2e-linux.yml). True when ANY of the
+			// local-only gate. True when ANY of the
 			// configured cloud-provider env keys is set, false otherwise.
 			"cloud_keys_present": anyCloudKeyEnvSet(cfg),
 		},

@@ -19,7 +19,7 @@ There is one published server image:
 
 | Image | Modes exposed | Build stage | Public contract |
 |---|---|---|---|
-| `ghcr.io/kombifyio/speechkit-server` | Dictation REST + Assist REST + Voice Agent WS | `--target speechkit-server` | Central Framework server under one URL |
+| `ghcr.io/kombifyio/speechkit-server` | Dictation REST + Assist REST + Voice Agent WS | `--target speechkit-server-selfhosted` | Central Framework server under one URL |
 
 The server is intentionally a thin adapter around the reusable Framework
 kernel. The Windows Client remains a UI/client; the Go packages remain the
@@ -39,36 +39,64 @@ The server:
 ## Quick start
 
 ```bash
-# 1. Configure credentials for your self-hosted server.
-export HF_TOKEN="..."            # optional, enables Hugging Face STT
-export OPENAI_API_KEY="..."      # optional, enables OpenAI STT/LLM/TTS
-export DEEPGRAM_API_KEY="..."    # optional, enables Deepgram STT + diarization
-export ASSEMBLYAI_API_KEY="..."  # optional, enables AssemblyAI STT + diarization/identification
-# AssemblyAI streaming diarization defaults to wss://streaming.assemblyai.com/v3/ws.
-# Override providers.assemblyai.streaming_base_url for regional or self-hosted data zones.
-# Opt-in BYOK only (never a default; also enable [providers.google]):
-# export GOOGLE_AI_API_KEY="..."              # Gemini Live Voice Agent
-# export SPEECHKIT_GOOGLE_STT_API_KEY="..."   # Google STT batch/REST for Dictation
-# export GOOGLE_APPLICATION_CREDENTIALS="/run/secrets/google-stt-service-account.json"  # Google STT v2 streaming transcription
-# or set SPEECHKIT_GOOGLE_STT_CREDENTIALS_JSON through your secret manager
-# or opt into ADC discovery (the attached runtime account on Cloud Run):
-# export SPEECHKIT_GOOGLE_STT_CREDENTIALS="ambient"
-export SPEECHKIT_SERVER_TOKEN="replace-with-a-local-dev-token"
+curl -fsSL https://speechkit.cc/install-server.sh | sudo sh
+```
 
-# 2. Start from the published image.
+You need Linux on a 64-bit Intel or AMD processor and Docker with the Compose
+plugin. No account and no provider key: the speech model is inside the image.
+When the script is done it prints the address of the setup page and, for a
+server in another place, the ssh command that brings it to your browser. The
+options are in [Installer](#installer).
+
+Your first sentence without a browser, from a WAV file:
+
+```bash
+TOKEN=$(sudo sed -n 's/^SPEECHKIT_SERVER_TOKEN=//p' /opt/speechkit/.env)
+curl -fsS -H "Authorization: Bearer $TOKEN" \
+  -F audio=@sentence.wav http://localhost:8080/v1/dictation/transcribe
+```
+
+With your own Compose project, or an image you build yourself:
+
+```bash
+export SPEECHKIT_SERVER_TOKEN="$(openssl rand -hex 32)"
 docker compose -f deploy/docker/docker-compose.oss.yml up -d
 
-# 3. Or build a custom image from source.
+# speechkit-server-selfhosted carries the speech model; the target
+# speechkit-server is the same server without one.
 docker build -f deploy/docker/Dockerfile.server \
-  --target speechkit-server -t speechkit-server:dev .
+  --target speechkit-server-selfhosted -t speechkit-server:dev .
 
-# 4. Verify.
-curl -fsS http://localhost:8080/healthz
 curl -fsS http://localhost:8080/readyz
 curl -fsS -H "Authorization: Bearer $SPEECHKIT_SERVER_TOKEN" \
   http://localhost:8080/v1/deployment/status | jq '.auth, .providers'
-curl -fsS -H "Authorization: Bearer $SPEECHKIT_SERVER_TOKEN" \
-  -X POST http://localhost:8080/v1/assist/self-test
+```
+
+When the registry refuses the image, Compose builds the newest public source;
+`SOURCE_SHA` names another commit. `IMAGE_TAG` names another image than `latest`. The port is on `127.0.0.1`
+unless you set `SPEECHKIT_BIND_ADDR`; `SPEECHKIT_SERVER_PORT` changes the port.
+`SPEECHKIT_CONFIG_FILE=./config/config.toml` runs your own configuration file.
+
+### Your own provider keys
+
+Add a key to `/opt/speechkit/.env` and run `docker compose up -d` there. One key
+switches the server from the built-in speech model to the providers you
+configure:
+
+```bash
+HF_TOKEN=...            # Hugging Face STT
+OPENAI_API_KEY=...      # OpenAI STT/LLM/TTS
+DEEPGRAM_API_KEY=...    # Deepgram STT + diarization
+ASSEMBLYAI_API_KEY=...  # AssemblyAI STT + diarization/identification
+# AssemblyAI streaming diarization defaults to wss://streaming.assemblyai.com/v3/ws.
+# Override providers.assemblyai.streaming_base_url for regional or self-hosted data zones.
+# Opt-in BYOK only (never a default; also enable [providers.google]):
+# GOOGLE_AI_API_KEY=...              # Gemini Live Voice Agent
+# SPEECHKIT_GOOGLE_STT_API_KEY=...   # Google STT batch/REST for Dictation
+# GOOGLE_APPLICATION_CREDENTIALS=/run/secrets/google-stt-service-account.json  # Google STT v2 streaming transcription
+# or set SPEECHKIT_GOOGLE_STT_CREDENTIALS_JSON through your secret manager
+# or opt into ADC discovery (the attached runtime account on Cloud Run):
+# SPEECHKIT_GOOGLE_STT_CREDENTIALS=ambient
 ```
 
 A fresh browser-facing local server can use SQLite only; use the agent/browser
@@ -156,38 +184,31 @@ as `auth.bearer_token_set` and `providers.google.api_key.configured`, but never
 token or provider key values. The compatibility path
 `/api/v1/deployment/status` returns the same payload.
 
-## Installer setup modes
+## Installer
 
-`scripts/install-server.sh` writes a Docker Compose stack plus `.env` into the
-target directory. It always installs the same central server. The choice is
-only whether setup is operator-driven or immediately ready:
+`scripts/install-server.sh` is the script behind the quick start. It needs
+nothing else from this repository. It pulls
+`ghcr.io/kombifyio/speechkit-server:latest`; when the registry refuses the
+image it builds the newest public source on your machine. It writes
+`docker-compose.yml` and `.env` to `/opt/speechkit`, keeps data and models in
+Docker volumes, and waits until the server is ready.
 
-```bash
-# First-run setup through /setup.
-scripts/install-server.sh \
-  --onboarding \
-  --public-url https://speechkit.example.com
+| Option | What it does |
+|---|---|
+| `--assistant` | Adds a local language model (llama.cpp, Gemma 4 E2B) and speech output (Kokoro) for Assist and Voice Agent. |
+| `--dir PATH` | Installs into another folder. |
+| `--port PORT` | Uses another port. |
+| `--public-url URL` | The address of your HTTPS reverse proxy. Closes the setup page. |
+| `--public-bind` | Listens on all interfaces. Closes the setup page. |
+| `--image IMAGE` | Uses this image. |
+| `--no-up` | Writes the files and starts nothing. |
 
-# Ready-to-run container deploy with self-hosted defaults.
-scripts/install-server.sh \
-  --ready \
-  --public-url https://speechkit.example.com
-```
-
-Use `--onboarding` when an operator should configure providers through `/setup`.
-Use `--ready` for a container deploy that starts with self-hosted defaults:
-whisper.cpp for STT, llama.cpp for the agent LLM, and env-based secrets. Both
-paths write the same Compose and environment contract.
-
-The public website also ships a no-clone installer for agents and browser-fetch
-workflows:
-
-```bash
-curl -fsSL https://speechkit.cc/install-server.sh | sh
-```
-
-The installer pulls `ghcr.io/kombifyio/speechkit-server:latest`, which tracks
-the most recent stable release.
+Run it again to update: the data, the configuration file, the port and every
+value in `.env` stay; only an option you pass now changes its value. An older
+installation keeps its folders. Your
+own Compose changes belong into `docker-compose.override.yml`. On a processor
+without AVX2 it adds a whisper.cpp container, because the built-in speech model
+needs AVX2.
 
 Automation path: for a fresh local server that an agent should call
 immediately, set `SPEECHKIT_SERVER_TOKEN` in the environment before first
@@ -462,8 +483,13 @@ off and serves product traffic only through its authenticated API origin.
 `/readyz` can stay public for probes unless
 `SPEECHKIT_SERVER_DETAILED_READINESS_PUBLIC=false`.
 
-`/setup` is public only during the first-run bootstrap window and only while
-`SPEECHKIT_SERVER_OPERATOR_UI_PUBLIC` permits the public UI. Once a server
+`/setup` opens without signing in only during the first-run bootstrap window and
+only while `SPEECHKIT_SERVER_OPERATOR_UI_PUBLIC` permits the public UI. Saving
+always needs the server token, also then: the installer prints
+`/setup#token=<token>`, and the page takes the token from there. The operator
+pages and `/v1/server/*` answer only under the server's own addresses: an IP
+address, `localhost`, a LAN name, or the host in `SPEECHKIT_PUBLIC_URL`. Another
+`Host` or `Origin` receives `403 foreign_origin`. Once a server
 token or completed onboarding state exists, `/setup` is an admin UI and
 requires an authenticated identity with `role = "admin"` from either
 `bearer_role = "admin"` or a trusted edge HMAC header `X-Edge-Role: admin`.
@@ -514,7 +540,11 @@ unknown key id, a timestamp more than 5 minutes from server time, a signed
 path or method other than the request's, and any nonce it has already
 accepted inside that window. The nonce memory is per server process, so
 replicas behind one edge need sticky routing or a single instance for the
-replay guarantee. The request body is not covered.
+replay guarantee.
+
+A nonce that ends in `.b1.` and the unpadded base64url SHA-256 of the raw body
+also covers the body, up to 1 MiB; another body is rejected without using up the
+nonce. Any other nonce leaves the body uncovered.
 `middleware.SignEdgeEnvelope` is the reference signer.
 
 The earlier `X-Edge-Auth-Hmac` signature bound no key id, request or nonce

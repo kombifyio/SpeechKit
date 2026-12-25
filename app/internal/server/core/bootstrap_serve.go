@@ -262,6 +262,7 @@ func serverMiddlewareChain(ctx context.Context, cfg *config.Config, app *App) (f
 		middleware.Logging(),
 		middleware.CORS(cfg.Server.CORSAllowedOrigins),
 		serverSecurityHeaders(cfg),
+		serverOperatorOrigin(app),
 		middleware.Auth(middleware.AuthOptions{
 			EdgeReplay:          app.edgeReplay,
 			ModeProvider:        app.AuthState.Mode,
@@ -288,10 +289,12 @@ func serverMiddlewareChain(ctx context.Context, cfg *config.Config, app *App) (f
 			SelfAuthenticatedRoutes: app.SelfAuthenticatedRoutes,
 			HTMLUnauthorizedPaths:   serverAdminUIPaths(),
 			AllowBootstrapPaths:     bootstrapPaths,
-			AllowBootstrapRoutes:    serverBootstrapAuthRoutes(),
+			OptionalIdentityRoutes:  serverOptionalIdentityRoutes(),
 			BearerRole:              cfg.Server.BearerRole,
-			BootstrapAllowed: func(r *http.Request) bool {
-				return serverSettingsBootstrapWriteAllowed(app)
+			// The setup page holds no secret and every write needs the
+			// server token; with an admin account it asks for the sign-in.
+			BootstrapAllowed: func(*http.Request) bool {
+				return !serverAdminConfigured(app)
 			},
 			// Defence-in-depth: if the operator bound to a non-loopback
 			// address, refuse to issue the implicit anonymous Identity

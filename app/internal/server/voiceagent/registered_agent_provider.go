@@ -88,6 +88,7 @@ func (p *RegisteredAgentProvider) Connect(ctx context.Context, cfg LiveConfigFra
 		HTTPClient:    client,
 		Headers:       registeredAgentHeaders(cfg, secret),
 		Conversation:  cfg.Conversation,
+		TimeZone:      cfg.Timezone,
 	})
 	if err != nil {
 		cancel()
@@ -110,13 +111,15 @@ func (p *RegisteredAgentProvider) Connect(ctx context.Context, cfg LiveConfigFra
 		agent.OnDispatchAcknowledged = cfg.TurnReceiptDispatched
 		deps.Agent = &receiptCascadedAgent{agent: agent, sessionID: cfg.VoiceSessionID, start: cfg.TurnReceiptStart, done: cfg.TurnReceiptDone, turns: &companionTurnAgent{}}
 	} else {
-		// An Assist turn that is a spoken home command ("Licht an") runs it directly (home_direct.go), and ends as
-		// soon as its words are a complete command instead of after the full end-of-speech wait.
+		// Assist Mode parallel fast path (D-2026-12-20-02): built-in voice/edge
+		// utilities (timers, volume/mute, household media) and direct smart-home
+		// commands run immediately with early complete-utterance detection,
+		// falling through to the Companion agent for everything else.
 		home := newHomeDirect(cfg, secret)
-		deps.Agent = newHomeDirectAgent(&companionTurnAgent{inner: agent, fallback: fallback}, home)
-		if home != nil {
-			deps.CompleteUtterance = home.complete
-		}
+		homeAgent := newHomeDirectAgent(&companionTurnAgent{inner: agent, fallback: fallback}, home)
+		assist := newParallelAssistAgent(cfg, home, homeAgent)
+		deps.Agent = assist
+		deps.CompleteUtterance = assist.complete
 	}
 	if warm := gatewayPolicyWarmer(ctx, cfg.AgentEndpoint, client); warm != nil {
 		// The Gateway reads the agent plugin policy before every turn; asking for that read when the session opens and
@@ -140,10 +143,27 @@ func (p *RegisteredAgentProvider) Connect(ctx context.Context, cfg LiveConfigFra
 	return nil
 }
 
-// agentHTTPClient is the client one voice session's agent turns use, as a2a would build it. The session's warm-up
-// shares it (gatewayPolicyWarmer), so the connection to the Gateway is already open when the first turn is sent.
+// voiceGatewayBaseClient holds one pooled netsec HTTP client shared across
+// Companion A2A turns, direct home commands, wiki lookups, and notes writes.
+// Redirects are never followed so service credentials or request bindings are
+// never replayed to another target.
+var voiceGatewayBaseClient = sync.OnceValue(func() *http.Client {
+	c := netsec.NewClient(netsec.ClientOptions{})
+	c.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	return c
+})
+
+func voiceGatewayClient(timeout time.Duration) http.Client {
+	c := *voiceGatewayBaseClient()
+	c.Timeout = timeout
+	return c
+}
+
+// agentHTTPClient reuses the shared pooled Gateway transport so new voice
+// sessions avoid cold TCP/TLS handshakes on their first Companion turn.
 func agentHTTPClient() *http.Client {
-	return netsec.NewClient(netsec.ClientOptions{Timeout: 60 * time.Second})
+	c := voiceGatewayClient(60 * time.Second)
+	return &c
 }
 
 // gatewayPolicyWarmer returns a function that asks the Gateway, at most every ten seconds, to read the policy behind the
@@ -567,6 +587,13 @@ func (p *RegisteredAgentProvider) SendAudio(value []byte) error {
 	}
 	return inner.SendAudio(value)
 }
+
+// StartWake announces the verified wake turn to the session's pipeline (wakeStarter).
+func (p *RegisteredAgentProvider) StartWake(start publiccascaded.WakeStart) bool {
+	inner, err := p.current()
+	return err == nil && inner.StartWake(start)
+}
+
 func (p *RegisteredAgentProvider) SendAudioStreamEnd() error {
 	inner, err := p.current()
 	if err != nil {

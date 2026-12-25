@@ -258,6 +258,7 @@ class SpeechKitVoiceImeService : InputMethodService() {
         DictationController(
             profile = profileSource.currentProfile(),
             context = applicationContext,
+            hostRecords = true,
         ).openSession(options)
 
     private fun switchBackToKeyboard() {

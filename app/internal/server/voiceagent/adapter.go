@@ -176,6 +176,11 @@ type Adapter struct {
 	toolSem chan struct{}
 	toolWG  sync.WaitGroup
 
+	// uplinkHold carries a wake turn's client frames between the early
+	// listening acknowledgement and the ready provider (wake_uplink.go). Nil
+	// on every other session: the read pump dispatches directly. Set before
+	// the read pump starts and read-only afterwards.
+	uplinkHold *clientHold
 	// mediaTransportNow is the session's live audio transport. It is set before
 	// the pumps start and, at most once, by a failover that ends LiveKit media
 	// (providerSwitched); readPump reads it per frame, so it is an atomic.
@@ -414,8 +419,17 @@ func (a *Adapter) Run(parent context.Context) {
 	if a.Session != nil && a.Session.Owner.VoiceInDoubt {
 		// Installed clients can still request agent-specific capabilities.
 		// Only language and media preferences carry into the standalone voice session.
+		var safeWake *WakeCandidate
+		if start.Wake != nil {
+			safeWake = &WakeCandidate{
+				Phrase:    start.Wake.Phrase,
+				Score:     start.Wake.Score,
+				PrerollMs: start.Wake.PrerollMs,
+				Silent:    start.Wake.Silent,
+			}
+		}
 		start = StartFrame{Type: MsgStart, Locale: start.Locale, Timezone: start.Timezone, Voice: start.Voice,
-			MediaTransport: start.MediaTransport, Wake: start.Wake}
+			MediaTransport: start.MediaTransport, Wake: safeWake}
 	}
 	personaFromPref := a.applyVoicePrefDefaults(&start)
 	// Select the realtime backend for this session. Tests pre-set a.Provider;
@@ -569,12 +583,20 @@ func (a *Adapter) Run(parent context.Context) {
 	cfg.Voice = sanitizeProviderVoice(start.Provider, cfg.Voice)
 	cfg.TranscriptionMode = start.TranscriptionMode
 	cfg.ThinkMode = thinkMode
+	cfg.DeviceCapabilities = start.DeviceCapabilities
+	signedDeviceID := ""
+	if a.Session != nil {
+		signedDeviceID = strings.TrimSpace(a.Session.Owner.DeviceID)
+	}
+	cfg.DeviceID = firstNonBlank(signedDeviceID, sanitizeDeviceLabel(start.DeviceID))
+	cfg.AreaID = sanitizeDeviceLabel(start.AreaID)
+	cfg.RoomName = sanitizeDeviceLabel(start.RoomName)
 	a.locale = cfg.Locale
 	if a.Session != nil {
 		binding := a.Session.VoiceAgentBinding
 		credential := a.Session.DelegatedCredential
 		cfg.KnowledgeBriefing, cfg.KnowledgeKeyterms = binding.KnowledgeBriefing, binding.KnowledgeKeyterms
-		cfg.WikiEndpoint, cfg.DefaultSpaceSlug, cfg.HomeEndpoint = binding.WikiEndpoint, binding.DefaultSpaceSlug, binding.HomeEndpoint
+		cfg.WikiEndpoint, cfg.DefaultSpaceSlug, cfg.HomeEndpoint, cfg.NotesEndpoint = binding.WikiEndpoint, binding.DefaultSpaceSlug, binding.HomeEndpoint, binding.NotesEndpoint
 		if agentAuthority := a.Session.AgentAuthority; agentAuthority != nil && binding.TargetAgentID != "" {
 			// The conversation starts on the session's current delegation, which a renewal may already have replaced.
 			current := agentAuthority.Current()
@@ -679,6 +701,19 @@ func (a *Adapter) Run(parent context.Context) {
 			}
 		}
 	}
+	cfg.OnDeviceActionAlive = func() bool {
+		return ctx.Err() == nil
+	}
+	cfg.OnDeviceAction = func(action string, payload map[string]any) bool {
+		if strings.TrimSpace(action) == "" || ctx.Err() != nil {
+			return false
+		}
+		return a.sendJSON(ctx, EventFrame{
+			Type:             MsgEvent,
+			EventFrameFields: EventFrameFields{EventType: EventDeviceAction},
+			DeviceAction:     &DeviceActionReceipt{Action: action, Payload: payload},
+		})
+	}
 	a.configureFrontDoor(start, &cfg)
 	if err := a.configureConversation(start, &cfg); err != nil {
 		a.sendFatalError(ctx, "conversation_control_unsupported", "Conversation control requires a capable client and an authorized Companion session.")
@@ -712,6 +747,9 @@ func (a *Adapter) Run(parent context.Context) {
 	if self, ok := a.Provider.(LiveSelfToolProvider); cfg.DirectEndpoint == nil && cfg.AgentTargetID == "" && (!ok || !self.HandlesOwnTools()) {
 		cfg.SystemPrompt = appendSessionContext(cfg.SystemPrompt, a.now(), start.Timezone, cfg.Locale, toolsExcludingHandoff(cfg.Tools) > 0)
 	}
+	if cfg.DirectEndpoint == nil && cfg.AgentTargetID != "" {
+		cfg.Timezone, cfg.SessionClock = sessionTimezone(start.Timezone).String(), sessionClock(a.now(), start.Timezone)
+	}
 	if a.Session != nil && cfg.modeOnly() {
 		cfg.ServerToolRunner = a.runModeServerTool
 		if a.modeSlot != nil {
@@ -727,12 +765,55 @@ func (a *Adapter) Run(parent context.Context) {
 	// Second-stage wake word check (verifyWake). The person is still speaking
 	// the request while it reads the candidate's audio, so budget activation
 	// and the provider connect run alongside it, never after it: the media leg
-	// is ready by the time the request is. It is the only reader of the device
-	// socket until the read pump starts, which happens after it is joined.
+	// is ready by the time the request is. The read pump starts with the check
+	// and holds every frame (wake_uplink.go); the check takes the candidate's
+	// audio from that hold, and the relayer takes the rest once the provider
+	// is ready.
+	//
+	// Until the candidate is verified, has won its arbitration and the budget
+	// authority has answered, its audio goes to the verifier and nowhere else:
+	// the provider connects without it. A false wake is speech of the room that
+	// nobody meant for us.
 	var wakeDone chan wakeCheckResult
+	// Wake turn phases for the "voiceagent: wake turn ready" line: when the check began, the verdict came and the
+	// provider connect returned. Diagnostics only.
+	var wakeBegan, wakeVerdictAt, wakeConnectedAt time.Time
+	results := make(chan providerReceiveResult, 1)
+	done := make(chan struct{}, 5)
+	var clientGone atomic.Bool
+	var wg sync.WaitGroup
 	if start.Wake != nil && a.WakeVerifier != nil && transport != MediaTransportLiveKit {
+		wakeBegan = time.Now()
 		wakeDone = make(chan wakeCheckResult, 1)
+		// The client-side bookkeeping the read pump touches exists before it
+		// starts.
+		a.uplinkHold = newClientHold()
+		a.idle = newIdleWatchdog(a.IdleTimeout)
+		defer a.idle.Stop()
+		a.uplink = newUplinkWatch(a.IdleTimeout)
+		defer a.uplink.stop()
+		if duplex, ok := a.Provider.(live.ContinuousDuplexProvider); ok {
+			a.continuousDuplex = duplex.ContinuousDuplex()
+		}
+		wg.Add(2)
+		// Every way out of Run waits for the read pump and the check, also a
+		// rejected candidate: the terminal frame goes out, then the closed
+		// socket ends the pump's read.
+		defer func() {
+			cancel()
+			a.sendSessionEnd(context.WithoutCancel(parent), endReason)
+			a.closeProvider()
+			a.closeSocket()
+			wg.Wait()
+		}()
 		go func() {
+			defer wg.Done()
+			defer a.guardPump("read", done)
+			defer a.uplinkHold.stopReading()
+			a.readPump(ctx, done)
+		}()
+		go func() {
+			defer wg.Done()
 			wakeDone <- a.verifyWake(ctx, start)
 		}()
 	}
@@ -772,24 +853,11 @@ func (a *Adapter) Run(parent context.Context) {
 		}
 		return
 	}
-	if err := a.Provider.Connect(ctx, cfg); err != nil {
-		// If a wake candidate check is running alongside Connect, let a
-		// false-activation rejection win before emitting provider_connect_failed
-		// so a Box does not retry and chime on a rejected wake candidate.
-		if wakeDone != nil {
-			select {
-			case wake := <-wakeDone:
-				if !wake.ok {
-					cancel()
-					waitBudget()
-					a.closeProvider()
-					endReason = wake.reason
-					return
-				}
-			case <-time.After(3 * time.Second):
-			case <-ctx.Done():
-			}
-		}
+	// The provider connect. A wake turn runs it beside the candidate
+	// verification and acknowledges listening as soon as the candidate is
+	// verified (wake_uplink.go holds the frames that arrive meanwhile); every
+	// other session still completes the connect before it is told to listen.
+	connectFailed := func(err error) {
 		a.noteProviderFailure("provider_connect_failed")
 		cancel()
 		waitBudget()
@@ -805,7 +873,46 @@ func (a *Adapter) Run(parent context.Context) {
 			slog.Warn("voiceagent: provider connect failed", "err", err)
 			a.sendFatalError(parent, "provider_connect_failed", "The voice provider could not connect.")
 		}
-		return
+	}
+	var wake wakeCheckResult
+	var wakeReady chan struct{}
+	if wakeDone == nil {
+		if err := a.Provider.Connect(ctx, cfg); err != nil {
+			connectFailed(err)
+			return
+		}
+	} else {
+		// The connect runs beside the verification, and the verdict gates the
+		// listening acknowledgement: a rejected, arbitrated or withdrawn
+		// candidate ends the turn exactly as before, whether or not the
+		// provider connected meanwhile — a false activation never ends on
+		// provider_connect_failed.
+		connectDone := make(chan error, 1)
+		go func() { connectDone <- a.Provider.Connect(ctx, cfg) }()
+		wake = <-wakeDone
+		wakeVerdictAt = time.Now()
+		if !wake.ok {
+			// The connect still in flight is ended and awaited before the
+			// provider closes, so a late connect never leaves a provider
+			// connection open behind a rejected candidate.
+			cancel()
+			<-connectDone
+			waitBudget()
+			a.closeProvider()
+			endReason = wake.reason
+			return
+		}
+		// Verified and admitted: acknowledge listening now, while the provider
+		// connect finishes beside it. The read pump holds the frames that
+		// arrive (wake_uplink.go); the relayer feeds them to the provider in
+		// order once the connect is consumed below.
+		wakeReady = make(chan struct{})
+		a.sendListeningAck(ctx, start)
+		if err := <-connectDone; err != nil {
+			connectFailed(err)
+			return
+		}
+		wakeConnectedAt = time.Now()
 	}
 	waitBudget()
 	connectedAt = a.now()
@@ -836,53 +943,42 @@ func (a *Adapter) Run(parent context.Context) {
 		return
 	}
 
-	var wake wakeCheckResult
-	if wakeDone != nil {
-		if wake = <-wakeDone; !wake.ok {
-			endReason = wake.reason
+	// The verified wake audio (request after the phrase) goes to the provider
+	// first; frames the device sent meanwhile follow through the hold relayer
+	// (a wake turn) or the read pump (every other session). It is the first
+	// audio the provider gets: the verdict, the arbitration and the budget
+	// answer all lie behind.
+	if wakeDone != nil && !a.uplinkHold.clientGone() {
+		if starter, ok := a.Provider.(wakeStarter); ok && !starter.StartWake(wake.start) {
+			// It cannot take the turn (its authorization ran out during the
+			// check): it gets no audio, and the session ends as after a failed
+			// connect.
+			connectFailed(errWakeTurnRefused)
 			return
 		}
 	}
-	wakeAudio := wake.audio
-	// The verified wake audio (request after the phrase) goes to the provider
-	// first; frames the device sent meanwhile follow through readPump.
-	for off := 0; off < len(wakeAudio); off += 3200 {
-		if err := a.Provider.SendAudio(wakeAudio[off:min(off+3200, len(wakeAudio))]); err != nil {
+	for off := 0; off < len(wake.audio); off += 3200 {
+		if a.uplinkHold.clientGone() {
+			break
+		}
+		if err := a.Provider.SendAudio(wake.audio[off:min(off+3200, len(wake.audio))]); err != nil {
 			slog.Warn("voiceagent: wake audio replay failed", "err", err)
 			break
 		}
+	}
+	if wakeDone != nil && a.uplinkHold.clientGone() {
+		// The client stopped or its socket broke: nobody is left to answer.
+		endReason = "client"
+		return
 	}
 	if wake.ended {
 		if err := a.Provider.SendAudioStreamEnd(); err != nil {
 			slog.Warn("voiceagent: wake audio end failed", "err", err)
 		}
 	}
-	// Report the backend and transport that actually serve this session on
-	// the session_ready frame (the start.provider → voice-pref → default
-	// precedence already ran above). Clients need this to distinguish e.g.
-	// native Deepgram from the cascaded pipeline and to gate `cancel`
-	// support on servers that ship it.
-	providerName := normalizeProviderName(start.Provider)
-	if providerName == "" && a.Provider != nil {
-		// Pre-injected provider (tests) with no client-requested name.
-		providerName = normalizeProviderName(a.Provider.Name())
+	if wakeDone == nil {
+		a.sendListeningAck(ctx, start)
 	}
-	if serving, ok := a.Provider.(interface{ ServingProvider() string }); ok {
-		// A session whose provider already failed over answers on its
-		// failover provider, and the client must be told which backend serves
-		// it rather than the one the start frame selected.
-		if name := serving.ServingProvider(); name != "" {
-			providerName = name
-		}
-	}
-	a.sendJSON(ctx, StateFrame{
-		Type:             MsgState,
-		EventFrameFields: a.eventFrameFields(nil, EventSessionReady),
-		State:            "listening",
-		Provider:         providerName,
-		MediaTransport:   a.audioTransport(),
-	})
-	a.sessionReady.Store(true)
 	if stepResolver, ok := a.Persona.(StepResolver); ok {
 		a.flow = NewSequenceRunner(start, cfg, stepResolver)
 	} else {
@@ -891,15 +987,37 @@ func (a *Adapter) Run(parent context.Context) {
 	if entered := a.flow.InitialEnteredFrame(); entered != nil {
 		a.sendJSON(ctx, *entered)
 	}
+	if wakeReady != nil {
+		// The hold relayer becomes the session's uplink: it drains the frames
+		// read while the provider connected and keeps dispatching in arrival
+		// order for the rest of the session. It starts after the flow runner
+		// exists, so a control frame the device sent while the provider
+		// connected never reaches an uninitialized session.
+		heldFrames, heldBytes := a.uplinkHold.size()
+		now := time.Now()
+		slog.Info("voiceagent: wake turn ready",
+			"verify_ms", wakeVerdictAt.Sub(wakeBegan).Milliseconds(),
+			"connect_after_verdict_ms", max(0, wakeConnectedAt.Sub(wakeVerdictAt).Milliseconds()),
+			"relay_after_verdict_ms", now.Sub(wakeVerdictAt).Milliseconds(),
+			"wake_audio_ms", len(wake.audio)*1000/wakePCMBytesPerSecond,
+			"wake_lead_ms", len(wake.start.Lead)*1000/wakePCMBytesPerSecond,
+			"held_frames", heldFrames,
+			"held_ms", heldBytes*1000/wakePCMBytesPerSecond)
+		wg.Add(1)
+		go func() { defer wg.Done(); a.relayHeldFrames(ctx, wakeReady, done) }()
+		close(wakeReady)
+	}
 
 	a.toolSem = make(chan struct{}, maxConcurrentServerToolCalls)
-	if duplex, ok := a.Provider.(live.ContinuousDuplexProvider); ok {
-		a.continuousDuplex = duplex.ContinuousDuplex()
+	if wakeDone == nil {
+		if duplex, ok := a.Provider.(live.ContinuousDuplexProvider); ok {
+			a.continuousDuplex = duplex.ContinuousDuplex()
+		}
+		a.idle = newIdleWatchdog(a.IdleTimeout)
+		defer a.idle.Stop()
+		a.uplink = newUplinkWatch(a.IdleTimeout)
+		defer a.uplink.stop()
 	}
-	a.idle = newIdleWatchdog(a.IdleTimeout)
-	defer a.idle.Stop()
-	a.uplink = newUplinkWatch(a.IdleTimeout)
-	defer a.uplink.stop()
 	var maxDuration <-chan time.Time
 	var maxTimer *time.Timer
 	if a.MaxDuration > 0 {
@@ -909,13 +1027,12 @@ func (a *Adapter) Run(parent context.Context) {
 	}
 
 	a.receiveEpoch = 1
-	results := make(chan providerReceiveResult, 1)
-	done := make(chan struct{}, 4)
-	var clientGone atomic.Bool
-	var wg sync.WaitGroup
-	wg.Add(4)
+	if wakeDone == nil {
+		wg.Add(1)
+		go func() { defer wg.Done(); defer a.guardPump("read", done); a.readPump(ctx, done) }()
+	}
+	wg.Add(3)
 	go func() { defer wg.Done(); defer a.guardPump("heartbeat", done); a.heartbeat(ctx, done, &clientGone) }()
-	go func() { defer wg.Done(); defer a.guardPump("read", done); a.readPump(ctx, done) }()
 	go func() { defer wg.Done(); defer a.guardPump("provider", done); a.providerReadPump(ctx, results) }()
 	go func() { defer wg.Done(); defer a.guardPump("write", done); a.writePump(ctx, done, results) }()
 
@@ -1019,6 +1136,37 @@ func (a *Adapter) now() time.Time {
 		return a.Clock()
 	}
 	return time.Now()
+}
+
+// sendListeningAck reports the session ready to listen: the backend and
+// transport that actually serve it on the session_ready frame (the
+// start.provider → voice-pref → default precedence already ran). Clients need
+// this to distinguish e.g. native Deepgram from the cascaded pipeline and to
+// gate `cancel` support on servers that ship it. A wake turn sends it before
+// its provider connect has finished (Adapter.Run); every other session after
+// the connect succeeded.
+func (a *Adapter) sendListeningAck(ctx context.Context, start StartFrame) {
+	providerName := normalizeProviderName(start.Provider)
+	if providerName == "" && a.Provider != nil {
+		// Pre-injected provider (tests) with no client-requested name.
+		providerName = normalizeProviderName(a.Provider.Name())
+	}
+	if serving, ok := a.Provider.(interface{ ServingProvider() string }); ok {
+		// A session whose provider already failed over answers on its
+		// failover provider, and the client must be told which backend serves
+		// it rather than the one the start frame selected.
+		if name := serving.ServingProvider(); name != "" {
+			providerName = name
+		}
+	}
+	a.sendJSON(ctx, StateFrame{
+		Type:             MsgState,
+		EventFrameFields: a.eventFrameFields(nil, EventSessionReady),
+		State:            "listening",
+		Provider:         providerName,
+		MediaTransport:   a.audioTransport(),
+	})
+	a.sessionReady.Store(true)
 }
 
 // guardPump converts a panic in a spawned session pump into a clean session

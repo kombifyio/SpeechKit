@@ -203,7 +203,7 @@
       gap: 14px;
     }
 
-    .step-panel.hidden {
+    .step-panel.hidden, .panel.hidden, .setup-grid.hidden {
       display: none;
     }
 
@@ -529,8 +529,31 @@
       color: var(--sk-accent);
     }
 
+    .first-sentence {
+      margin-bottom: 16px;
+    }
+
+    .first-sentence h2 {
+      margin: 0 0 12px;
+      font-size: 18px;
+    }
+
+    .first-sentence-row {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) auto;
+      gap: 12px;
+      align-items: end;
+    }
+
+    .first-sentence-text {
+      min-height: 1.5em;
+      margin: 12px 0 0;
+      font-size: 18px;
+      overflow-wrap: anywhere;
+    }
+
     @media (max-width: 760px) {
-      .topbar, .stepper, .setup-grid, .provider-row, .mode-options, .credential-grid, .model-form {
+      .topbar, .stepper, .setup-grid, .first-sentence-row, .provider-row, .mode-options, .credential-grid, .model-form {
         grid-template-columns: 1fr;
       }
 
@@ -564,12 +587,23 @@
           </div>
         </div>
         <div class="topbar-actions">
-          <a class="nav-link" href="/">Smoke</a>
+          <a class="nav-link" href="/">Self-test</a>
           <div class="state" id="setupStatus">Loading</div>
         </div>
       </header>
 
-      <section class="panel" id="setupWizard" data-setup-mode="onboarding">
+      <section class="panel first-sentence" id="firstSentence">
+        <h2 id="speakTitle">Speak your first sentence</h2>
+        <form class="first-sentence-row" id="speakForm">
+          <label for="speakToken"><span id="speakTokenLabel">Token from the installer</span>
+            <input id="speakToken" type="password" autocomplete="off" required>
+          </label>
+          <button id="speakButton" type="submit">Speak</button>
+        </form>
+        <p class="first-sentence-text" id="speakText" role="status"></p>
+      </section>
+
+      <section class="panel hidden" id="setupWizard" data-setup-mode="onboarding">
       <div class="stepper" aria-label="Setup steps">
         <button class="step active" data-step-target="welcome" type="button">1. Welcome</button>
         <button class="step" data-step-target="models" type="button">2. Models</button>
@@ -579,8 +613,7 @@
 
       <form class="model-form" id="onboardingPanel">
         <section class="step-panel" data-step-panel="welcome">
-          <p class="intro-copy">SpeechKit can run fully self-hosted out of the box. The default stack uses Whisper Large v3 Turbo for dictation and a local llama.cpp model for Assist and the Voice Agent pipeline.</p>
-          <div class="callout">Default local LLM: <strong>ggml-org/gemma-4-E2B-it-GGUF:Q8_0</strong></div>
+          <p class="intro-copy">Dictation already works. Continue only if you want other models or your own keys.</p>
           <div class="setup-grid">
             <div class="metric">
               <span>Runtime</span>
@@ -1246,6 +1279,8 @@
 
       const runtime = lastSettings.runtime || {};
       const onboarding = lastSettings.onboarding || {};
+      // Nothing here can be saved without the server token.
+      byId("setupWizard").classList.toggle("hidden", Boolean(runtime.token_required));
       byId("saveModelSettings").disabled = !runtime.settings_write;
       const requiresOnboarding = onboarding.enabled !== false && Boolean(onboarding.required);
       byId("onboardingState").textContent = requiresOnboarding ? setupText.onboarding_required : setupText.settings_mode;
@@ -1384,6 +1419,9 @@
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify(payload)
         });
+        if (result.status === 401) {
+          throw new Error(setupText.speak_auth);
+        }
         if (!result.ok) {
           throw new Error(format(result.body));
         }
@@ -1423,6 +1461,9 @@
       const tts = settings.tts || {};
       const storeComponent = component(settings, "store");
 
+      // Before the first setup the server names no runtime details here.
+      document.querySelector("[data-step-panel=welcome] .setup-grid").classList.toggle("hidden", !settings.modes);
+
       byId("runtimeMode").textContent = runtime.self_hosted_defaults ? "Self-hosted defaults" : "Custom";
       byId("runtimeDetail").textContent = "Modes: " + providerList(settings.modes) + " | Model dir: " + (runtime.model_dir || "-");
       byId("modelSummary").textContent = "STT " + (sttSelf.model || "-") + " / LLM " + (localLLM.assist || localLLM.voice_agent || "-");
@@ -1439,8 +1480,9 @@
     async function request(path, opts) {
       opts = opts || {};
       const headers = new Headers(opts.headers || {});
-      if (generatedServerToken && opts.method && opts.method !== "GET" && path.indexOf("/server/settings") !== -1 && !headers.has("Authorization")) {
-        headers.set("Authorization", "Bearer " + generatedServerToken);
+      const token = generatedServerToken || byId("speakToken").value.trim();
+      if (token && path.indexOf("/server/settings") !== -1 && !headers.has("Authorization")) {
+        headers.set("Authorization", "Bearer " + token);
       }
       // Audit S-13: when the request relies on the admin_session cookie
       // (no bearer token attached) and is state-changing, the server
@@ -1567,6 +1609,126 @@
     ["dictationModel", "assistModel", "voiceAgentModel"].forEach(function (id) {
       byId(id).addEventListener("input", updateReview);
     });
+    // First sentence: record, turn into 16 kHz mono WAV, transcribe. The token
+    // stays in this page and is never stored.
+    let speakRecorder = null;
+
+    function speakSay(text, isTranscript) {
+      const out = byId("speakText");
+      out.textContent = text;
+      out.lang = isTranscript ? "" : setupL10n.locale;
+      out.dir = isTranscript ? "auto" : (setupL10n.locale === "ar" ? "rtl" : "ltr");
+    }
+
+    async function speakWav(blob) {
+      const context = new AudioContext();
+      const decoded = await context.decodeAudioData(await blob.arrayBuffer());
+      context.close();
+      const rate = 16000;
+      const offline = new OfflineAudioContext(1, Math.max(1, Math.ceil(decoded.duration * rate)), rate);
+      const source = offline.createBufferSource();
+      source.buffer = decoded;
+      source.connect(offline.destination);
+      source.start();
+      const samples = (await offline.startRendering()).getChannelData(0);
+      const view = new DataView(new ArrayBuffer(44 + samples.length * 2));
+      const ascii = function (offset, value) {
+        for (let i = 0; i < value.length; i++) view.setUint8(offset + i, value.charCodeAt(i));
+      };
+      ascii(0, "RIFF");
+      view.setUint32(4, 36 + samples.length * 2, true);
+      ascii(8, "WAVEfmt ");
+      view.setUint32(16, 16, true);
+      view.setUint16(20, 1, true);
+      view.setUint16(22, 1, true);
+      view.setUint32(24, rate, true);
+      view.setUint32(28, rate * 2, true);
+      view.setUint16(32, 2, true);
+      view.setUint16(34, 16, true);
+      ascii(36, "data");
+      view.setUint32(40, samples.length * 2, true);
+      samples.forEach(function (sample, i) {
+        view.setInt16(44 + i * 2, Math.max(-1, Math.min(1, sample)) * 32767, true);
+      });
+      return new Blob([view], { type: "audio/wav" });
+    }
+
+    async function speakTranscribe(blob) {
+      speakSay(setupText.speak_working);
+      byId("speakButton").disabled = true;
+      try {
+        const form = new FormData();
+        form.append("audio", await speakWav(blob), "sentence.wav");
+        const result = await request("/v1/dictation/transcribe", {
+          method: "POST",
+          headers: { "Authorization": "Bearer " + byId("speakToken").value.trim() },
+          body: form
+        });
+        if (result.status === 401 || result.status === 403) {
+          speakSay(setupText.speak_auth);
+          return;
+        }
+        if (!result.ok) throw new Error(result.text);
+        const text = String(result.body.text || "").trim();
+        speakSay(text || setupText.speak_empty, Boolean(text));
+      } catch (_) {
+        speakSay(setupText.speak_failed);
+      } finally {
+        byId("speakButton").disabled = false;
+      }
+    }
+
+    byId("speakForm").addEventListener("submit", async function (event) {
+      event.preventDefault();
+      if (speakRecorder) {
+        speakRecorder.stop();
+        return;
+      }
+      if (!navigator.mediaDevices) {
+        speakSay(setupText.speak_insecure);
+        return;
+      }
+      const button = byId("speakButton");
+      button.disabled = true;
+      try {
+        const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        const chunks = [];
+        speakRecorder = new MediaRecorder(stream);
+        speakRecorder.ondataavailable = function (e) { chunks.push(e.data); };
+        speakRecorder.onstop = function () {
+          stream.getTracks().forEach(function (track) { track.stop(); });
+          const type = speakRecorder.mimeType;
+          speakRecorder = null;
+          button.textContent = setupText.speak_start;
+          speakTranscribe(new Blob(chunks, { type: type }));
+        };
+        speakRecorder.start();
+        button.textContent = setupText.speak_stop;
+        speakSay(setupText.speak_listening);
+      } catch (_) {
+        speakRecorder = null;
+        speakSay(setupText.speak_mic);
+      } finally {
+        button.disabled = false;
+      }
+    });
+    applySetupText("#speakTitle", "speak_title");
+    applySetupText("#speakTokenLabel", "speak_token");
+    applySetupText("#speakButton", "speak_start");
+
+    // The installer prints this page's address with the token behind the "#",
+    // which a browser never sends. It leaves the address bar and the history.
+    const tokenFragment = /^#token=([^&]+)/.exec(window.location.hash);
+    if (tokenFragment) {
+      byId("speakToken").value = decodeURIComponent(tokenFragment[1]);
+      window.history.replaceState(null, "", window.location.pathname + window.location.search);
+    }
+    byId("speakToken").addEventListener("change", async function () {
+      await loadServerSettings();
+      const runtime = lastSettings && lastSettings.runtime ? lastSettings.runtime : {};
+      speakSay(runtime.token_required && byId("speakToken").value.trim() ? setupText.speak_auth : "");
+    });
+
     setStep(0);
     loadServerSettings();
   </script>

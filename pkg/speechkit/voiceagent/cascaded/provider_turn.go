@@ -18,16 +18,103 @@ import (
 // -- internals --------------------------------------------------------
 
 func (p *Provider) maybeTriggerLocked() {
-	bufMs := PCMDurationMs(p.buffer)
-	if bufMs < int64(p.cfg.MinTurnMs) {
+	if PCMDurationMs(p.buffer) < int64(p.cfg.MinTurnMs) {
 		return
 	}
-	now := time.Now()
-	silentFor := now.Sub(p.lastVoiceAt).Milliseconds()
-	p.flushLiveTurnLocked(silentFor)
-	if silentFor >= int64(p.cfg.SilenceTurnMs) || bufMs >= int64(p.cfg.MaxTurnMs) || p.liveTurnEndedLocked(silentFor) {
+	if !p.lastVoiceAt.IsZero() {
+		p.flushLiveTurnLocked(p.silentForLocked())
+		p.recognizeEarlyLocked(p.silentForLocked())
+	}
+	if p.turnEndedLocked() {
 		p.fire()
 	}
+}
+
+// silentForLocked is how long the turn being buffered has been silent. It is
+// measured over the buffer's own audio — how much of it after the last voiced
+// resp. audible chunk is silence — and over the wall time since that chunk
+// arrived, whichever is longer. A device streaming in real time counts the
+// same under both, so the 800 ms of silence stays 800 ms of audio and a
+// person pausing mid-question is never cut off early. A device draining a
+// buffer it held while the session opened arrives faster than it spoke, and
+// its trailing silence counts when it arrives instead of seconds late. A
+// device that stopped streaming mid-turn keeps the wall clock it always had.
+// Called with p.mu held.
+func (p *Provider) silentForLocked() int64 {
+	last, from := p.lastVoiceAt, p.voicedUntil
+	if last.IsZero() {
+		last, from = p.lastSoundAt, p.soundedUntil
+		if last.IsZero() {
+			return 0
+		}
+	}
+	audioMs := PCMDurationMs(p.buffer[min(from, len(p.buffer)):])
+	return max(audioMs, time.Since(last).Milliseconds())
+}
+
+// turnEndedLocked reports whether the buffer holds a finished turn. A buffer in which nothing stood out of the room
+// is not a turn: the room alone is never sent to recognition.
+func (p *Provider) turnEndedLocked() bool {
+	if p.endRequested {
+		return true
+	}
+	if p.lastVoiceAt.IsZero() && p.lastSoundAt.IsZero() {
+		return false
+	}
+	// The turn is as long as what was heard, without the room kept before it.
+	turnMs := PCMDurationMs(p.buffer[min(p.heardFrom, len(p.buffer)):])
+	if turnMs < int64(p.cfg.MinTurnMs) {
+		return false
+	}
+	silentFor := p.silentForLocked()
+	return silentFor >= int64(p.cfg.SilenceTurnMs) || turnMs >= int64(p.cfg.MaxTurnMs) || p.liveTurnEndedLocked(silentFor) ||
+		p.wakeCompleteLocked(silentFor)
+}
+
+// logTurnCommitLocked writes one line per committed turn with how its audio arrived: the buffered audio against the
+// wall time since its first chunk (a burst arrives faster than it was spoken, a late uplink slower), the silence that
+// ended it and the level that counted as voice. It carries durations and levels only, never audio or words. Called
+// with p.mu held, before the buffer is taken.
+func (p *Provider) logTurnCommitLocked(pcm []byte) {
+	wallMs := int64(-1)
+	if !p.turnFirstChunkAt.IsZero() {
+		wallMs = time.Since(p.turnFirstChunkAt).Milliseconds()
+	}
+	voicedAgoMs := int64(-1)
+	if !p.lastVoiceAt.IsZero() {
+		voicedAgoMs = time.Since(p.lastVoiceAt).Milliseconds()
+	}
+	logutil.Resolve(p.logger).Info("cascaded: turn committed",
+		"audio_ms", PCMDurationMs(pcm),
+		"heard_ms", PCMDurationMs(pcm[min(p.heardFrom, len(pcm)):]),
+		"wall_ms", wallMs,
+		"chunks", p.turnChunks,
+		"silent_ms", p.silentForLocked(),
+		"voiced_ago_ms", voicedAgoMs,
+		"end_requested", p.endRequested,
+		"voice_level", p.room.voice(p.cfg.SilenceRMSThreshold),
+		"room_level", p.room.level)
+	p.turnFirstChunkAt, p.turnChunks = time.Time{}, 0
+}
+
+// transcribeOptsLocked is what the session asks of a batch recogniser. Called with p.mu held.
+func (p *Provider) transcribeOptsLocked() stt.TranscribeOpts {
+	return stt.TranscribeOpts{
+		Language:        p.locale,
+		Keyterms:        p.keyterms,
+		VocabularyHints: customize.RecognitionHints{Prompt: p.prompt, Keyterms: p.keyterms},
+		Speaker:         p.speaker,
+	}
+}
+
+// trimRoomLocked keeps the last quietLeadMs of a buffer in which nothing has been heard yet.
+func (p *Provider) trimRoomLocked() {
+	const lead = quietLeadMs * 32 // 16 kHz mono signed 16-bit: 32 bytes per millisecond
+	if !p.lastVoiceAt.IsZero() || !p.lastSoundAt.IsZero() || len(p.buffer) < lead+lead/3 {
+		return
+	}
+	p.buffer = append([]byte(nil), p.buffer[(len(p.buffer)-lead)&^1:]...)
+	p.wake = nil // seconds of silence lie between the phrase and whatever comes now: it is a turn like any other
 }
 
 func (p *Provider) fire() {
@@ -65,7 +152,7 @@ func (p *Provider) beginTurnLocked(parent context.Context) (context.Context, uin
 	p.activeTurnSeq = seq
 	p.activeTurnCancel = cancel
 	p.turnActive = true
-	p.turnOutputting = false
+	p.turnOutputting, p.replyBegan = false, false
 	p.bargeVoicedMs = 0
 	return turnCtx, seq, cancel
 }
@@ -81,7 +168,7 @@ func (p *Provider) beginSubmittedTurnLocked(parent context.Context, seq uint64) 
 	p.activeTurnSeq = seq
 	p.activeTurnCancel = cancel
 	p.turnActive = true
-	p.turnOutputting = false
+	p.turnOutputting, p.replyBegan = false, false
 	p.bargeVoicedMs = 0
 	return turnCtx, seq, cancel, true
 }
@@ -111,6 +198,13 @@ func (p *Provider) setTurnOutputting(seq uint64, active bool) {
 	p.mu.Unlock()
 }
 
+// beginReplyLocked notes that the reply of the active turn can be heard from now on, so a voice may stop it.
+func (p *Provider) beginReplyLocked(seq uint64) {
+	if p.activeTurnSeq == seq && !p.replyBegan {
+		p.replyBegan, p.bargeVoicedMs = true, 0
+	}
+}
+
 func (p *Provider) processOneTurn(parent context.Context) {
 	if parent.Err() != nil {
 		return
@@ -120,7 +214,12 @@ func (p *Provider) processOneTurn(parent context.Context) {
 	// under p.mu so a concurrent SendText cannot be overtaken by older audio.
 	var (
 		pcm        []byte
+		heard      heardTurn
 		live       *liveTurn
+		wake       *wakeTurn
+		early      *earlyRecognition
+		ended      bool
+		opts       stt.TranscribeOpts
 		turnCtx    context.Context
 		turnSeq    uint64
 		turnCancel context.CancelFunc
@@ -138,7 +237,8 @@ func (p *Provider) processOneTurn(parent context.Context) {
 			if !ok {
 				continue
 			}
-			err := p.runTurn(parent, tCtx, tSeq, nextText.text, false)
+			p.notUnderstood = 0
+			err := p.runTurn(parent, tCtx, tSeq, p.agent, nextText.text, false)
 			wasCanceled := tCtx.Err() != nil
 			p.endTurn(tSeq, tCancel)
 			if err != nil && !wasCanceled && parent.Err() == nil {
@@ -146,13 +246,20 @@ func (p *Provider) processOneTurn(parent context.Context) {
 			}
 			continue
 		}
-		if len(p.buffer) == 0 {
+		// A trigger can outlive the turn it was sent for, and a text turn sends one too: what the buffer holds
+		// now is taken only when it is a finished turn, never in the middle of a sentence.
+		if len(p.buffer) == 0 || !p.turnEndedLocked() {
 			p.mu.Unlock()
 			return
 		}
 		pcm = p.buffer
+		heard = heardTurn{pcm: pcm[min(p.heardFrom, len(pcm)):], room: p.room.reference(p.cfg.SilenceRMSThreshold)}
+		wake, early = p.takeWakeLocked()
+		ended, opts = p.endRequested, p.transcribeOptsLocked()
+		p.logTurnCommitLocked(pcm)
 		p.buffer = nil
-		p.lastVoiceAt = time.Time{}
+		p.lastVoiceAt, p.lastSoundAt, p.endRequested, p.heardFrom = time.Time{}, time.Time{}, false, 0
+		p.voicedUntil, p.soundedUntil = 0, 0
 		live = p.takeLiveTurnLocked()
 		turnCtx, turnSeq, turnCancel = p.beginTurnLocked(parent)
 		p.mu.Unlock()
@@ -184,13 +291,15 @@ func (p *Provider) processOneTurn(parent context.Context) {
 			logutil.Resolve(p.logger).Info("cascaded: live recognition did not serve the turn; using batch recognition", "reason", reason)
 		}
 	}
-	if sttResult == nil {
-		sttResult, err = p.stt.Route(turnCtx, pcm, duration, stt.TranscribeOpts{
-			Language:        p.locale,
-			Keyterms:        p.keyterms,
-			VocabularyHints: customize.RecognitionHints{Prompt: p.prompt, Keyterms: p.keyterms},
-			Speaker:         p.speaker,
-		})
+	if wake != nil {
+		var words wakeWords
+		words, err = p.wakeWords(turnCtx, wake, early, pcm, opts)
+		if words.phraseOnly && !ended {
+			return // the phrase alone is not a turn: the request is still to come
+		}
+		sttResult = words.result
+	} else if sttResult == nil {
+		sttResult, err = p.stt.Route(turnCtx, pcm, duration, opts)
 	}
 	p.noteSTT(time.Since(sttStarted), streamed)
 	if err != nil {
@@ -203,17 +312,28 @@ func (p *Provider) processOneTurn(parent context.Context) {
 		return
 	}
 	if sttResult == nil || strings.TrimSpace(sttResult.Text) == "" {
-		// Silent or empty turn - drop quietly.
-		return
-	}
-	if p.normalizeTranscript != nil {
-		if normalized := strings.TrimSpace(p.normalizeTranscript(sttResult.Text)); normalized != "" {
-			sttResult.Text = normalized
+		audio := pcm
+		if wake != nil {
+			audio = wake.withLead(pcm)
 		}
+		sttResult = p.answerWithoutWords(parent, turnCtx, turnSeq, audio, heard, opts, sttResult)
+		if sttResult == nil {
+			return
+		}
+		if wake != nil {
+			words := wake.request(sttResult)
+			if words.phraseOnly && !ended {
+				return
+			}
+			sttResult = words.result
+		}
+		p.noteSTT(time.Since(sttStarted), false)
 	}
+	p.notUnderstood = 0
+	sttResult.Text = normalizedWords(p.normalizeTranscript, sttResult.Text)
 	emit(inputTranscriptMessage(sttResult))
 
-	if err := p.runTurn(parent, turnCtx, turnSeq, sttResult.Text, true); err != nil && turnCtx.Err() == nil && parent.Err() == nil {
+	if err := p.runTurn(parent, turnCtx, turnSeq, p.agent, sttResult.Text, true); err != nil && turnCtx.Err() == nil && parent.Err() == nil {
 		p.emitError(turnFailureCode(err))
 	}
 }
@@ -261,7 +381,7 @@ func inputTranscriptMessageFromSpeakerFrame(frame *speaker.SpeakerFrame) *Messag
 	return msg
 }
 
-func (p *Provider) runTurn(parent, ctx context.Context, turnSeq uint64, userText string, skipInputTranscript bool) (turnErr error) {
+func (p *Provider) runTurn(parent, ctx context.Context, turnSeq uint64, agent Agent, userText string, skipInputTranscript bool) (turnErr error) {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -280,12 +400,13 @@ func (p *Provider) runTurn(parent, ctx context.Context, turnSeq uint64, userText
 		if parent.Err() != nil {
 			return
 		}
+		_, notUnderstood := agent.(notUnderstoodReply)
 		if ctx.Err() != nil {
 			// Turn was cancelled (CancelResponse / barge-in): emit Done on the
 			// session context so the adapter clears replyActive and advances
 			// its receive epoch for the next utterance.
 			select {
-			case p.messages <- &Message{Done: true}:
+			case p.messages <- &Message{Done: true, NotUnderstood: notUnderstood}:
 			case <-p.closedCh:
 			case <-parent.Done():
 			}
@@ -295,7 +416,7 @@ func (p *Provider) runTurn(parent, ctx context.Context, turnSeq uint64, userText
 			return
 		}
 		select {
-		case p.messages <- &Message{Done: true, Metadata: timing.snapshot(p.agent)}:
+		case p.messages <- &Message{Done: true, NotUnderstood: notUnderstood, Metadata: timing.snapshot(agent)}:
 		case <-p.closedCh:
 		case <-parent.Done():
 		}
@@ -319,10 +440,10 @@ func (p *Provider) runTurn(parent, ctx context.Context, turnSeq uint64, userText
 		LastTranscription: historyBlurb,
 		SystemPrompt:      systemPrompt,
 	}
-	if streamer, ok := p.agent.(StreamingAgent); ok && p.tts != nil {
+	if streamer, ok := agent.(StreamingAgent); ok && p.tts != nil {
 		return p.runStreamedTurn(ctx, turnSeq, streamer, userText, agentInput, locale, voice, timing)
 	}
-	out, err := p.agent.Run(ctx, agentInput)
+	out, err := agent.Run(ctx, agentInput)
 	if err != nil {
 		return fmt.Errorf("agent: %w", err)
 	}
@@ -380,6 +501,9 @@ func (p *Provider) currentInstructionSnapshot() (locale, voice, systemPrompt str
 }
 
 func (p *Provider) appendHistory(user, assistant string) {
+	if user == "" {
+		return // a turn without words (answerWithoutWords) is nothing to refer back to
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.sessionCtx != nil && p.sessionCtx.Err() != nil {

@@ -17,6 +17,7 @@ import io.kombify.speechkit.stt.streaming.DictationSegmentOptions
 import io.kombify.speechkit.stt.LocalSpeechAudio
 import io.kombify.speechkit.stt.LocalSpeechLimits
 import io.kombify.speechkit.stt.streaming.VocabularySession
+import io.kombify.speechkit.stt.system.SystemRecognizerSessions
 import io.kombify.speechkit.stt.system.SystemSpeechRecognizerSession
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.takeWhile
@@ -33,6 +34,11 @@ import okhttp3.OkHttpClient
  * @param context required for [ConnectionProfile.SystemOnDevice] (the
  *   platform recognizer binds through it) and [ConnectionProfile.Local] (the
  *   model lives in app storage); unused by the network tiers.
+ * @param hostRecords the caller records from the press on and ends every
+ *   segment with `finishSegment`. The system recognizer then reads that
+ *   recording where the device supports it (API 33+), so speech from before
+ *   the session opened reaches it; otherwise it still records by itself and
+ *   [StreamingSttSession.capturesOwnAudio] says so.
  */
 class DictationController(
     private val profile: ConnectionProfile,
@@ -41,6 +47,7 @@ class DictationController(
     private val requireOnDevice: Boolean = false,
     private val policyOverride: io.kombify.speechkit.domain.ExecutionPolicy? = null,
     private val localSpeech: LocalSpeechRouter? = context?.let(LocalSpeechAdapters::router),
+    private val hostRecords: Boolean = false,
 ) {
 
     var executionLocation: ExecutionLocation? = null
@@ -144,7 +151,7 @@ class DictationController(
             })
             else -> null
         }
-        fun localSession(): StreamingSttSession = when {
+        suspend fun localSession(): StreamingSttSession = when {
             bufferedLocal -> BatchDictationSession.withPcmTranscriber(LocalSpeechLimits.MAX_PCM_BYTES, phraseDrafts = true) { pcm, segment ->
                 val remote: (suspend () -> String)? = if (policy?.mode == io.kombify.speechkit.domain.ExecutionMode.PREFER_DEVICE && remoteAvailable) ({ remotePcm(pcm, segment) }) else null
                 val result = io.kombify.speechkit.domain.executeGeneration(
@@ -156,7 +163,7 @@ class DictationController(
                 if (result.fallbackReason != null) fallbackReason = "local_adapters_unavailable"
                 BatchTranscribeResponse(text = result.value)
             }
-            localProfile is ConnectionProfile.SystemOnDevice -> SystemSpeechRecognizerSession(checkNotNull(context), requireOnDevice = true)
+            localProfile is ConnectionProfile.SystemOnDevice -> systemSession(checkNotNull(context), preferOffline = true, onDeviceOnly = true)
             localProfile is ConnectionProfile.Local -> LocalParakeetSession(checkNotNull(nativeFiles))
             else -> throw IllegalStateException("No permitted local speech adapter")
         }
@@ -183,13 +190,13 @@ class DictationController(
         return try {
             val opened = when (selected) {
                 is ConnectionProfile.SystemOnDevice ->
-                    SystemSpeechRecognizerSession(
-                        context = checkNotNull(context) {
+                    systemSession(
+                        app = checkNotNull(context) {
                             "ConnectionProfile.SystemOnDevice requires a Context " +
                                 "(DictationController(context = ...))"
                         },
                         preferOffline = selected.preferOffline,
-                        requireOnDevice = requireOnDevice || policy != null,
+                        onDeviceOnly = requireOnDevice || policy != null,
                     )
 
                 is ConnectionProfile.Server -> {
@@ -208,8 +215,8 @@ class DictationController(
                             if (OnDeviceEngine.choice(app) == OnDeviceEngine.Choice.PARAKEET && ParakeetOnDevice.usableFiles(app) != null) ConnectionProfile.Local else null
                         } else if (candidates?.contains(ExecutionLocation.DEVICE) == true) localProfile else null
                         if (fallbackProfile == null) throw e
-                        // Prefer an on-device model that takes PCM: the host already holds the words
-                        // spoken while the mint was pending, which the system recognizer cannot take.
+                        // Prefer an on-device model that takes PCM on every device: the host already holds the
+                        // words spoken while the mint was pending, which not every system recognizer reads.
                         val local = when {
                             bufferedLocal -> localSession()
                             nativeFiles != null -> LocalParakeetSession(nativeFiles)
@@ -264,6 +271,13 @@ class DictationController(
             throw e
         }
     }
+
+    private suspend fun systemSession(app: Context, preferOffline: Boolean, onDeviceOnly: Boolean): StreamingSttSession =
+        if (hostRecords) {
+            SystemRecognizerSessions.open(app, preferOffline, onDeviceOnly)
+        } else {
+            SystemSpeechRecognizerSession(app, preferOffline = preferOffline, requireOnDevice = onDeviceOnly)
+        }
 
     /**
      * Wraps [opened] with the account vocabulary: hosted tiers get it as keyterms (the server rewrites the result

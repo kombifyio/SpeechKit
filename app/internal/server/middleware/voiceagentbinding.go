@@ -47,6 +47,7 @@ type VoiceAgentBinding struct {
 	WikiEndpoint                 string
 	DefaultSpaceSlug             string
 	HomeEndpoint                 string
+	NotesEndpoint                string
 	TargetAgentID                string
 	Endpoint                     string
 	Lease                        string
@@ -117,7 +118,7 @@ func verifiedVoiceAgentBindingFromRequest(r *http.Request, id Identity, secret s
 		knowledge = voiceKnowledgeProof{}
 	}
 	binding.KnowledgeBriefing, binding.KnowledgeKeyterms = knowledge.Briefing, knowledge.Keyterms
-	binding.WikiEndpoint, binding.DefaultSpaceSlug, binding.HomeEndpoint = knowledge.WikiEndpoint, knowledge.DefaultSpaceSlug, knowledge.HomeEndpoint
+	binding.WikiEndpoint, binding.DefaultSpaceSlug, binding.HomeEndpoint, binding.NotesEndpoint = knowledge.WikiEndpoint, knowledge.DefaultSpaceSlug, knowledge.HomeEndpoint, knowledge.NotesEndpoint
 	encoded, signature := r.Header.Get(ModeVoiceBindingHeader), r.Header.Get(ModeVoiceHMACHeader)
 	if encoded == "" && signature == "" {
 		return binding, present || knowledge.Version != 0, nil
@@ -157,6 +158,7 @@ type voiceKnowledgeProof struct {
 	WikiEndpoint     string   `json:"wikiEndpoint"`
 	DefaultSpaceSlug string   `json:"defaultSpaceSlug"`
 	HomeEndpoint     string   `json:"homeEndpoint"`
+	NotesEndpoint    string   `json:"notesEndpoint"`
 }
 
 func verifiedVoiceKnowledge(r *http.Request, id Identity, secret string) (voiceKnowledgeProof, error) {
@@ -196,6 +198,14 @@ func verifiedVoiceKnowledge(r *http.Request, id Identity, secret string) (voiceK
 		endpoint, err := url.Parse(proof.HomeEndpoint)
 		if err != nil || endpoint.Scheme != "https" || endpoint.Host == "" || endpoint.User != nil || endpoint.RawQuery != "" || endpoint.ForceQuery ||
 			endpoint.Fragment != "" || endpoint.Path != voiceHomePath {
+			return voiceKnowledgeProof{}, deny
+		}
+	}
+	if proof.NotesEndpoint != "" {
+		// Only the Gateway's voice notes route: a voice session persists notes to the workspace notes store there.
+		endpoint, err := url.Parse(proof.NotesEndpoint)
+		if err != nil || endpoint.Scheme != "https" || endpoint.Host == "" || endpoint.User != nil || endpoint.RawQuery != "" || endpoint.ForceQuery ||
+			endpoint.Fragment != "" || endpoint.Path != "/v1/speechkit/voiceagent/notes" {
 			return voiceKnowledgeProof{}, deny
 		}
 	}

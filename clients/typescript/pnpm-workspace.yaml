@@ -32,5 +32,7 @@ overrides:
   # GHSA-c859-jr93-m5j4, GHSA-cf2h-pxjq-68xw and GHSA-hqmv-qgp3-jx75 (minimatch escape,
   # quadratic compile time and cache growth), all fixed in 11.0.8.
   minimatch: ">=11.0.9 <12"
+  # GHSA-fchq-xxfc-3c5m (hono <4.13.26).
+  'hono@<4.13.26': 4.13.26
 minimumReleaseAgeExclude:
   - '@inlang/paraglide-js@2.29.1'

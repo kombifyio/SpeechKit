@@ -13,6 +13,7 @@ import (
 
 	"github.com/coder/websocket"
 	"github.com/kombifyio/SpeechKit/pkg/speechkit/voiceagent/cascaded"
+	"github.com/kombifyio/SpeechKit/pkg/speechkit/voiceagent/live"
 )
 
 func (a *Adapter) readPump(ctx context.Context, done chan<- struct{}) {
@@ -49,88 +50,115 @@ func (a *Adapter) readPump(ctx context.Context, done chan<- struct{}) {
 				continue
 			}
 			a.uplink.audio(len(data))
-			// A stuck provider leg must end the session with
-			// audio_upstream_failed instead of blocking this pump silently.
-			if err := boundedUpstreamSend(func() error { return a.Provider.SendAudio(data) }); err != nil {
-				a.sendProviderError(ctx, "audio_upstream_failed", err, true)
-				return
-			}
-		case websocket.MessageText:
-			var env envelope
-			if err := json.Unmarshal(data, &env); err != nil {
-				a.sendError(ctx, "invalid_frame", err.Error())
-				continue
-			}
-			switch env.Type {
-			case MsgAudioEnd:
-				a.uplink.turnBoundary()
-				if err := boundedUpstreamSend(a.Provider.SendAudioStreamEnd); err != nil {
-					a.sendProviderError(ctx, "audio_upstream_failed", err, true)
-					return
-				}
-			case MsgText:
-				var tx TextFrame
-				if err := json.Unmarshal(data, &tx); err == nil {
-					if err := a.Provider.SendText(tx.Text); err != nil {
-						a.sendProviderError(ctx, "text_upstream_failed", err, true)
-						return
-					}
-				}
-			case MsgToolResponse:
-				var tr ToolResponseFrame
-				if err := json.Unmarshal(data, &tr); err != nil {
-					a.sendError(ctx, "invalid_frame", err.Error())
-					continue
-				}
-				responder, ok := a.Provider.(LiveToolResponder)
-				if !ok {
-					a.sendError(ctx, "tool_response_unsupported", "provider does not accept tool responses")
-					continue
-				}
-				if err := responder.SendToolResponse(tr); err != nil {
-					a.sendProviderError(ctx, "tool_response_failed", err, false)
-				}
-			case MsgCancel:
-				a.logClientControl("cancel")
-				a.handleCancel(ctx)
-			case MsgPing:
-				a.sendJSON(ctx, PongFrame{Type: MsgPong})
-			case MsgStop:
-				a.logClientControl("stop")
-				a.dialog.clientClosed.Store(true)
-				a.sendJSON(ctx, SessionEndFrame{
-					Type:             MsgSessionEnd,
-					EventFrameFields: a.eventFrameFields(nil, EventSessionEnd),
-					Reason:           "client",
-				})
-				return
-			case MsgAdvanceStep:
-				var advance AdvanceStepFrame
-				if err := json.Unmarshal(data, &advance); err != nil {
-					a.sendError(ctx, "invalid_frame", err.Error())
-					continue
-				}
-				if advance.Reason == "" {
-					advance.Reason = "client"
-				}
-				if err := a.advanceWorkflowStep(ctx, advance); err != nil {
-					slog.Warn("voiceagent: advance_step failed", "err", err)
-					a.sendError(ctx, "advance_step_failed", err.Error())
-				}
-			case MsgConversationMode:
-				var request ConversationModeFrame
-				if err := json.Unmarshal(data, &request); err != nil {
-					a.sendError(ctx, "invalid_frame", "Invalid conversation mode request.")
-					continue
-				}
-				a.requestConversationMode(ctx, request)
-			default:
-				// Unknown frames are tolerated (forward-compat); we log
-				// and ignore so a newer client doesn't break older servers.
-				slog.Debug("voiceagent: unknown client frame", "type", env.Type)
-			}
+		}
+		if !a.dispatchClientFrame(ctx, typ, data) {
+			return
 		}
 	}
+}
+
+// dispatchClientFrame sends one read client frame on its way to the provider.
+// A wake turn's frames join the provider hold instead (wake_uplink.go): the
+// listening acknowledgement is already out while the provider connects, and
+// the hold relayer feeds every frame to the provider in arrival order once it
+// is ready. Without a hold the provider is connected and the frame is
+// dispatched directly. It reports whether the caller goes on reading.
+func (a *Adapter) dispatchClientFrame(ctx context.Context, typ websocket.MessageType, data []byte) bool {
+	if a.uplinkHold != nil {
+		return a.uplinkHold.push(ctx, heldClientFrame{typ: typ, data: data})
+	}
+	return a.forwardClientFrame(ctx, typ, data)
+}
+
+// forwardClientFrame is the uplink dispatch the read pump has always run: one
+// read client frame on its way to the provider. It reports whether the caller
+// goes on (false: the frame ended the session, or a provider send failed
+// fatally).
+func (a *Adapter) forwardClientFrame(ctx context.Context, typ websocket.MessageType, data []byte) bool {
+	switch typ {
+	case websocket.MessageBinary:
+		// A stuck provider leg must end the session with
+		// audio_upstream_failed instead of blocking this pump silently.
+		if err := boundedUpstreamSend(func() error { return a.Provider.SendAudio(data) }); err != nil {
+			a.sendProviderError(ctx, "audio_upstream_failed", err, true)
+			return false
+		}
+	case websocket.MessageText:
+		var env envelope
+		if err := json.Unmarshal(data, &env); err != nil {
+			a.sendError(ctx, "invalid_frame", err.Error())
+			return true
+		}
+		switch env.Type {
+		case MsgAudioEnd:
+			a.uplink.turnBoundary()
+			if err := boundedUpstreamSend(a.Provider.SendAudioStreamEnd); err != nil {
+				a.sendProviderError(ctx, "audio_upstream_failed", err, true)
+				return false
+			}
+		case MsgText:
+			var tx TextFrame
+			if err := json.Unmarshal(data, &tx); err == nil {
+				if err := a.Provider.SendText(tx.Text); err != nil {
+					a.sendProviderError(ctx, "text_upstream_failed", err, true)
+					return false
+				}
+			}
+		case MsgToolResponse:
+			var tr ToolResponseFrame
+			if err := json.Unmarshal(data, &tr); err != nil {
+				a.sendError(ctx, "invalid_frame", err.Error())
+				return true
+			}
+			responder, ok := a.Provider.(LiveToolResponder)
+			if !ok {
+				a.sendError(ctx, "tool_response_unsupported", "provider does not accept tool responses")
+				return true
+			}
+			if err := responder.SendToolResponse(tr); err != nil {
+				a.sendProviderError(ctx, "tool_response_failed", err, false)
+			}
+		case MsgCancel:
+			a.logClientControl("cancel")
+			a.handleCancel(ctx)
+		case MsgPing:
+			a.sendJSON(ctx, PongFrame{Type: MsgPong})
+		case MsgStop:
+			a.logClientControl("stop")
+			a.dialog.clientClosed.Store(true)
+			a.sendJSON(ctx, SessionEndFrame{
+				Type:             MsgSessionEnd,
+				EventFrameFields: a.eventFrameFields(nil, EventSessionEnd),
+				Reason:           "client",
+			})
+			return false
+		case MsgAdvanceStep:
+			var advance AdvanceStepFrame
+			if err := json.Unmarshal(data, &advance); err != nil {
+				a.sendError(ctx, "invalid_frame", err.Error())
+				return true
+			}
+			if advance.Reason == "" {
+				advance.Reason = "client"
+			}
+			if err := a.advanceWorkflowStep(ctx, advance); err != nil {
+				slog.Warn("voiceagent: advance_step failed", "err", err)
+				a.sendError(ctx, "advance_step_failed", err.Error())
+			}
+		case MsgConversationMode:
+			var request ConversationModeFrame
+			if err := json.Unmarshal(data, &request); err != nil {
+				a.sendError(ctx, "invalid_frame", "Invalid conversation mode request.")
+				return true
+			}
+			a.requestConversationMode(ctx, request)
+		default:
+			// Unknown frames are tolerated (forward-compat); we log
+			// and ignore so a newer client doesn't break older servers.
+			slog.Debug("voiceagent: unknown client frame", "type", env.Type)
+		}
+	}
+	return true
 }
 
 // logClientControl records a client cancel or stop with the reply state it
@@ -521,7 +549,7 @@ func (a *Adapter) forwardProviderOutput(ctx context.Context, msg *LiveMessage, s
 		a.nextHeardTurn()
 	}
 	prepared := a.prepareReply(msg)
-	if msg.Done && !msg.Interrupted {
+	if msg.Done && !msg.Interrupted && !msg.NotUnderstood {
 		a.closeEndedTalk(ctx)
 	}
 	writesOK := true
@@ -594,6 +622,17 @@ func (a *Adapter) forwardProviderOutput(ctx context.Context, msg *LiveMessage, s
 			writesOK = false
 		}
 	}
+	if msg.Done || msg.OutputTranscriptDone {
+		// The agent said it looks into something and still does. Clients end a conversation nobody goes on with, so
+		// they are told that an answer follows.
+		if worker, ok := a.Provider.(interface{ working() bool }); ok && worker.working() {
+			a.sendJSON(ctx, StateFrame{
+				Type:             MsgState,
+				EventFrameFields: a.eventFrameFields(nil, ""),
+				State:            string(live.StateProcessing),
+			})
+		}
+	}
 	if writesOK {
 		a.commitReply(msg, prepared)
 	} else if msg.Done {
@@ -648,7 +687,9 @@ func (a *Adapter) prepareReply(msg *LiveMessage) preparedReply {
 		return out
 	}
 	expects, rule := replyFollowUpDecision(composed)
-	if expects {
+	if msg.NotUnderstood {
+		expects, rule = true, followUpRuleNotUnderstood
+	} else if expects {
 		if over, why := a.endsDialog(); over {
 			expects, rule = false, why
 		}
@@ -681,7 +722,9 @@ func (a *Adapter) commitReply(msg *LiveMessage, prepared preparedReply) {
 	}
 	defer a.replyText.Reset()
 	a.nextHeardTurn()
-	a.rounds++
+	if !msg.NotUnderstood {
+		a.rounds++
+	}
 	audio := a.dialog.turnRecords.replyStartedAudio()
 	completion := a.dialog.turnRecords.completionEligible()
 	if a.replyText.Len() == 0 {

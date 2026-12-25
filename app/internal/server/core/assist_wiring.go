@@ -78,7 +78,16 @@ func registerLocalLLMHealth(ctx context.Context, app *App) {
 		return
 	}
 	healthURL := localLLMHealthURL(app.Cfg.LocalLLM.BaseURL)
-	app.Health.SetReady("llm.local", StatusStarting, "probing")
+	// Not blocking, like stt.local: Dictation serves without a language model,
+	// and a self-hosted install may never add one.
+	report := func(status ComponentStatus, detail string) {
+		app.Health.SetReadyWithOptions("llm.local", status, detail, ComponentOptions{
+			Kind:     "provider",
+			Modes:    []string{string(ModeAssist), string(ModeVoiceAgent)},
+			Provider: "local",
+		})
+	}
+	report(StatusStarting, "probing")
 	go func() {
 		client := netsec.NewClient(netsec.ClientOptions{Timeout: 5 * time.Second})
 		deadline := time.Now().Add(15 * time.Minute)
@@ -94,7 +103,7 @@ func registerLocalLLMHealth(ctx context.Context, app *App) {
 			case err != nil:
 				lastErr = err
 			case status == http.StatusOK:
-				app.Health.SetReady("llm.local", StatusOK, "ready")
+				report(StatusOK, "ready")
 				return
 			default:
 				lastErr = errStatus(status)
@@ -105,7 +114,7 @@ func registerLocalLLMHealth(ctx context.Context, app *App) {
 				if lastErr != nil {
 					detail = lastErr.Error()
 				}
-				app.Health.SetReady("llm.local", StatusDegraded, detail)
+				report(StatusDegraded, detail)
 				return
 			}
 			time.Sleep(10 * time.Second)

@@ -1435,6 +1435,7 @@ class InlineVoicePanel(
             profile = profile,
             context = application,
             policyOverride = policyOverride,
+            hostRecords = true,
         ).openSession(options)
     }
 

@@ -33,8 +33,8 @@ android {
         applicationId = "io.kombify.speechkit"
         minSdk = 26
         targetSdk = 36
-        versionCode = 8409
-        versionName = "0.84.9"
+        versionCode = 8418
+        versionName = "0.84.18"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         val hybridEnabled = !speechKitBuildValue("speechkitHybridEnabled", "SPEECHKIT_HYBRID_ENABLED").equals("false", ignoreCase = true)
         val firebaseCloud = speechKitBuildValue("speechkitFirebaseAllowCloud", "SPEECHKIT_FIREBASE_ALLOW_CLOUD").equals("true", ignoreCase = true)
@@ -192,6 +192,27 @@ android {
         targetCompatibility = JavaVersion.VERSION_17
     }
 
+    // The setup screens in the keyboard's screen catalog (`mise run
+    // android:screens:serve`): pictures on the JVM, no assertions.
+    sourceSets.getByName("test").kotlin.srcDir("src/screenCatalog/kotlin")
+    testOptions.unitTests.isIncludeAndroidResources = true
+}
+
+// Renders only when asked, with the properties :ime takes.
+val screenCatalogDir = providers.gradleProperty("screenCatalogDir")
+val screenCatalogOnly = providers.gradleProperty("screenCatalogOnly").orElse("")
+val screenCatalogQualifiers = providers.gradleProperty("screenCatalogQualifiers").orElse("")
+tasks.withType<Test>().configureEach {
+    onlyIf { screenCatalogDir.isPresent }
+    if (screenCatalogDir.isPresent) {
+        filter.includeTestsMatching("io.kombify.speechkit.app.catalog.*")
+        systemProperty("screenCatalog.dir", file(screenCatalogDir.get()).absolutePath)
+        systemProperty("screenCatalog.only", screenCatalogOnly.get())
+        systemProperty("screenCatalog.qualifiers", screenCatalogQualifiers.get())
+        systemProperty("roborazzi.test.record", "true")
+        systemProperty("robolectric.pixelCopyRenderMode", "hardware")
+        outputs.upToDateWhen { false }
+    }
 }
 
 // Generate a mapping identifier without auto-upload, instrumentation or SDK installation.
@@ -361,6 +382,14 @@ dependencies {
 
     // Logging
     implementation(libs.timber)
+
+    // Screen catalog
+    testImplementation(platform(libs.compose.bom))
+    testImplementation(libs.compose.ui.test.junit4)
+    testImplementation(libs.compose.ui.test.manifest)
+    testImplementation(libs.robolectric)
+    testImplementation(libs.roborazzi)
+    testImplementation(libs.junit4)
 
     // Testing
     androidTestImplementation(platform(libs.compose.bom))

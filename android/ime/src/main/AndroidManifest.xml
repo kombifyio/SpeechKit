@@ -31,13 +31,13 @@
         </service>
 
         <!-- An IME window cannot request runtime permissions itself; this
-             translucent, history-less trampoline does and reports back via
-             MicPermissionEvents. -->
+             translucent trampoline says what the microphone is for, asks, and
+             reports back via MicPermissionEvents. Not noHistory: it has to
+             outlive the system dialog to receive its answer. -->
         <activity
             android:name="io.kombify.speechkit.ime.MicPermissionTrampolineActivity"
             android:excludeFromRecents="true"
             android:exported="false"
-            android:noHistory="true"
             android:taskAffinity=""
             android:theme="@style/Theme.SpeechKitIme.Translucent" />
 

@@ -1,13 +1,13 @@
 {
   "name": "@kombifyio/speechkit-typescript-clients",
-  "version": "0.84.9",
+  "version": "0.84.18",
   "private": true,
   "description": "pnpm workspace for the OSS SpeechKit TypeScript client packages.",
   "license": "Apache-2.0",
   "type": "module",
   "packageManager": "pnpm@12.10.1",
   "engines": {
-    "node": ">=24.22.1 <25 || >=26.12.1"
+    "node": ">=24.24.0 <25 || >=26.15.1"
   },
   "scripts": {
     "build": "pnpm -r run build",

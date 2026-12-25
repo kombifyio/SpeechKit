@@ -108,6 +108,23 @@ type LiveConfigFrame struct {
 	DefaultSpaceSlug  string
 	// HomeEndpoint is the Gateway voice home route an Assist turn runs a direct home command through (home_direct.go).
 	HomeEndpoint string
+	// NotesEndpoint is the Gateway voice notes route for saving spoken notes (D-2026-12-20-02).
+	NotesEndpoint string
+	// OnDeviceAction emits a structured device_action event frame to the connected client (timers, volume, mute)
+	// and returns true only when the frame was delivered to a live session.
+	OnDeviceAction func(action string, payload map[string]any) bool `json:"-"`
+	// OnDeviceActionAlive reports whether the session owning OnDeviceAction is still connected.
+	OnDeviceActionAlive func() bool `json:"-"`
+	// DeviceCapabilities advertises client audio format, duplex mode, local actions, and timer cap.
+	DeviceCapabilities *DeviceCapabilities `json:"device_capabilities,omitempty"`
+	// Timezone is the user's IANA zone and SessionClock the local date and time at the session's start, both for a
+	// session with a registered agent: neither the voice model nor the agent can know them otherwise.
+	Timezone     string `json:"-"`
+	SessionClock string `json:"-"`
+	// DeviceID, AreaID, and RoomName identify the speaking device's location for room-aware routing.
+	DeviceID string `json:"device_id,omitempty"`
+	AreaID   string `json:"area_id,omitempty"`
+	RoomName string `json:"room_name,omitempty"`
 	// ThinkMode is "" or "managed" (the vendor's own model) or "platform" (the owner's platform mode reasons
 	// through the Gateway; Deepgram and AssemblyAI only).
 	ThinkMode             string                              `json:"think_mode,omitempty"`
@@ -246,6 +263,7 @@ type LiveMessage struct {
 	ProviderMetadata        map[string]any
 	Audio                   []byte
 	Done                    bool
+	NotUnderstood           bool // see cascaded.Message.NotUnderstood
 	OutputTranscript        string
 	OutputTranscriptDone    bool
 	InputTranscript         string

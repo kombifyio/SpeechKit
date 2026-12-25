@@ -500,6 +500,14 @@ type homeResolution struct {
 // resolveHomeIntent picks the devices an intent names. ok is false when it names a device or room the household does
 // not have, or one that cannot do what was asked: the agent answers then.
 func resolveHomeIntent(intent homeIntent, devices []homeDevice) (homeResolution, bool) {
+	return resolveHomeIntentInArea(intent, devices)
+}
+
+// resolveHomeIntentInArea resolves a parsed home command and, when multiple
+// rooms match an unqualified command (e.g. "Licht an") and defaultAreas
+// (speaking device's room_name / area_id) uniquely identifies one room group,
+// resolves directly to that room instead of asking "which room?".
+func resolveHomeIntentInArea(intent homeIntent, devices []homeDevice, defaultAreas ...string) (homeResolution, bool) {
 	action := homeAction(intent.verb)
 	if intent.verb == homeVerbLevel && intent.level == 0 {
 		// "auf 0 Prozent" switches the light off (planHomeCommands): only a light that can be switched off.
@@ -537,6 +545,24 @@ func resolveHomeIntent(intent homeIntent, devices []homeDevice) (homeResolution,
 		return homeResolution{}, false
 	}
 	groups := groupHomeDevices(selected)
+	hasAreaHint := false
+	for _, raw := range defaultAreas {
+		if strings.Join(homeWords(raw), " ") != "" {
+			hasAreaHint = true
+			break
+		}
+	}
+	if !intent.all && !intent.and && len(intent.names) == 0 && hasAreaHint {
+		if matched := matchHomeGroupByArea(groups, defaultAreas); len(matched) == 1 {
+			plan, ok := planHomeCommands(intent, matched[0].devices)
+			if ok {
+				return homeResolution{plan: plan}, true
+			}
+		}
+		// Speaking device knows its room, but no matching group exists in that room:
+		// never silently toggle another room's devices; ask for clarification instead.
+		return homeResolution{question: groups}, true
+	}
 	if len(groups) > 1 && !intent.all && !intent.and {
 		return homeResolution{question: groups}, true
 	}
@@ -545,6 +571,29 @@ func resolveHomeIntent(intent homeIntent, devices []homeDevice) (homeResolution,
 		return homeResolution{}, false
 	}
 	return homeResolution{plan: plan}, true
+}
+
+func matchHomeGroupByArea(groups []homeGroup, defaultAreas []string) []homeGroup {
+	areaKeys := make(map[string]struct{}, len(defaultAreas))
+	for _, raw := range defaultAreas {
+		if norm := strings.Join(homeWords(raw), " "); norm != "" {
+			areaKeys[norm] = struct{}{}
+		}
+	}
+	if len(areaKeys) == 0 {
+		return nil
+	}
+	var matched []homeGroup
+	for _, g := range groups {
+		gNorm := strings.Join(homeWords(g.label), " ")
+		if gNorm == "" {
+			continue
+		}
+		if _, ok := areaKeys[gNorm]; ok {
+			matched = append(matched, g)
+		}
+	}
+	return matched
 }
 
 // selectHomeDevices keeps the devices the spoken names name. With "und" each part names its own room or device on its

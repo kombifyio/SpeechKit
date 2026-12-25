@@ -42,7 +42,8 @@ const (
 // is terminal when no later callback can arrive:
 //
 //   - recognition failed: there is no text, so neither output nor history runs;
-//   - history settled (saved or failed): history is the last step;
+//   - history settled (saved or failed) and output is not still waiting for
+//     the end of a live dictation: nothing follows;
 //   - history was never requested and output has settled: nothing follows.
 //
 // Recognition being empty is terminal for the same reason as a failure when
@@ -53,7 +54,7 @@ func DictationOutcomeTerminal(f speechkit.TranscriptionFinalization) bool {
 	}
 	switch f.Persistence {
 	case speechkit.PersistenceSaved, speechkit.PersistenceFailed:
-		return true
+		return f.Output != speechkit.OutputRequested
 	case speechkit.PersistencePending:
 		return false
 	}

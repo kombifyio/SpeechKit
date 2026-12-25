@@ -119,24 +119,17 @@ func (a *speechkitMCP) scaffoldIntegration(ctx context.Context, req *mcp.CallToo
 }
 
 func (a *speechkitMCP) installPlan(ctx context.Context, req *mcp.CallToolRequest, in installPlanInput) (*mcp.CallToolResult, any, error) {
-	channel := strings.ToLower(strings.TrimSpace(in.Channel))
-	if channel != "preview" {
-		channel = "stable"
-	}
 	installDir := firstNonEmpty(in.InstallDir, "/opt/speechkit")
 	args := []string{}
-	if channel == "preview" {
-		args = append(args, "--channel", "preview")
-	}
 	if installDir != "/opt/speechkit" {
 		args = append(args, "--dir", mcputil.ShellQuote(installDir))
 	}
 	if in.PublicBind {
 		args = append(args, "--public-bind")
 	}
-	command := "curl -fsSL https://speechkit.cc/install-server.sh | sh"
+	command := "curl -fsSL https://speechkit.cc/install-server.sh | sudo sh"
 	if len(args) > 0 {
-		command = "curl -fsSL https://speechkit.cc/install-server.sh | sh -s -- " + strings.Join(args, " ")
+		command = "curl -fsSL https://speechkit.cc/install-server.sh | sudo sh -s -- " + strings.Join(args, " ")
 	}
 
 	steps := []string{
@@ -151,12 +144,8 @@ func (a *speechkitMCP) installPlan(ctx context.Context, req *mcp.CallToolRequest
 	if in.PublicBind {
 		steps = append(steps, "When public_bind is true, place SpeechKit behind TLS and keep bearer auth enabled.")
 	}
-	if channel == "preview" {
-		steps = append(steps, "For preview installs, do not create release tags or retag stable release images.")
-	}
 
 	out := map[string]any{
-		"channel":     channel,
 		"install_dir": installDir,
 		"public_bind": in.PublicBind,
 		"command":     command,

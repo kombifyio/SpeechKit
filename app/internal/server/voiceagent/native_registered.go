@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/kombifyio/SpeechKit/app/internal/server/wssession"
@@ -74,9 +75,10 @@ type registeredNativeProvider struct {
 	// Delegated vendors (see native_delegated.go) answer the vendor's own
 	// tool or delegation event in-process; heard is the caller's transcript
 	// since the last delegated turn and ctx the signed session lifetime.
-	ctx     context.Context
-	heardMu sync.Mutex
-	heard   string
+	ctx           context.Context
+	heardMu       sync.Mutex
+	heard         string
+	heardObserved string
 	// heardAt is the last transcript fragment, heardDone a transcript-done
 	// event since then, heardTaken a delegation that consumed the transcript
 	// before the vendor's turn ended.
@@ -97,10 +99,14 @@ type registeredNativeProvider struct {
 	// heardMu.
 	heardTurnID     string
 	boundTurnID     string
+	heardEpoch      uint64
 	heardReplySeen  bool
 	heardStaleDones []string
 	callsMu         sync.Mutex
 	activeCalls     map[string]context.CancelFunc
+	// workingCalls counts the delegated turns and background tasks that still run, from the moment their call is
+	// observed (see working).
+	workingCalls atomic.Int32
 	// bgMu guards the background-task state (native_delegated.go): running tasks, finished results waiting for
 	// an idle boundary, and who is talking, as delegateTurns observes it.
 	bgMu           sync.Mutex
@@ -112,6 +118,14 @@ type registeredNativeProvider struct {
 	// wikiClient is the bounded client of direct wiki reads, built on first use.
 	wikiOnce   sync.Once
 	wikiClient *http.Client
+	// homeDirect serves built-in voice_home and household voice_media tools directly.
+	homeDirect *homeDirect
+	// escMu coordinates single-flight Companion escalation when parallel
+	// voice_home/voice_media misses occur on the same caller turn.
+	escMu            sync.Mutex
+	activeEscalation *utilityEscalation
+	// spoken writes the turns the live model answered itself into the person's chat (spoken_turns.go).
+	spoken spokenTurns
 	// clock measures each answered turn from the caller's final transcript
 	// (native_timing.go); timer is the bound agent's own phase report.
 	clock nativeTurnClock
@@ -343,6 +357,9 @@ func (p *registeredNativeProvider) Connect(ctx context.Context, cfg LiveConfigFr
 	}
 	p.cancel = cancel
 	p.binding = cfg
+	if p.sessions != nil && p.sessions.signingSecret != nil {
+		p.homeDirect = newHomeDirectForNative(cfg, strings.TrimSpace(p.sessions.signingSecret()))
+	}
 	p.mu.Unlock()
 	var agent a2a.TurnStreamer
 	var platformCompanion *a2a.Agent
@@ -363,7 +380,7 @@ func (p *registeredNativeProvider) Connect(ctx context.Context, cfg LiveConfigFr
 			Messages: cfg.DirectEndpoint.Messages, Surface: cfg.DirectEndpoint.Surface, Headers: headers})
 	default:
 		client := agentHTTPClient()
-		agent, err = a2a.New(a2a.Config{Endpoint: cfg.AgentEndpoint, TargetAgentID: cfg.AgentTargetID, SessionID: firstNonBlank(cfg.AISessionID, cfg.VoiceSessionID), HTTPClient: client, Headers: registeredAgentHeaders(cfg, secret), Conversation: cfg.Conversation})
+		agent, err = a2a.New(a2a.Config{Endpoint: cfg.AgentEndpoint, TargetAgentID: cfg.AgentTargetID, SessionID: firstNonBlank(cfg.AISessionID, cfg.VoiceSessionID), HTTPClient: client, Headers: registeredAgentHeaders(cfg, secret), Conversation: cfg.Conversation, TimeZone: cfg.Timezone})
 		// The Companion's turns go through the Gateway: warm its policy read and this session's connection to it now
 		// and whenever the caller starts to speak (Receive), as the cascaded route does.
 		if err == nil {
@@ -397,7 +414,10 @@ func (p *registeredNativeProvider) Connect(ctx context.Context, cfg LiveConfigFr
 	p.mu.Unlock()
 	registeredAgent, _ := agent.(*a2a.Agent)
 	if registeredAgent != nil {
-		registeredAgent.OnDispatchAcknowledged = cfg.TurnReceiptDispatched
+		registeredAgent.OnDispatchAcknowledged = p.companionTakes(cfg.TurnReceiptDispatched)
+	}
+	if platformCompanion != nil {
+		platformCompanion.OnDispatchAcknowledged = p.companionTakes(nil)
 	}
 	if cfg.DirectEndpoint == nil && !mode && !platformThink && cfg.TurnReceiptStart == nil {
 		// A Companion turn the Companion cannot serve is answered by the session's mode reasoner
@@ -692,6 +712,9 @@ func (p *registeredNativeProvider) closeFor(ctx context.Context) error {
 }
 
 func (p *registeredNativeProvider) close(parent context.Context) error {
+	if turn, complete := p.spoken.finish(); complete {
+		p.writeSpokenTurn(parent, turn)
+	}
 	p.cancelBackgroundTasks(true)
 	// Revoke the callback before provider cleanup, including unacknowledged
 	// creates and failed WS readiness. Vendor outage never preserves authority.
@@ -788,7 +811,8 @@ func (p *registeredNativeProvider) bindFinalTurn(message *LiveMessage) {
 		return
 	}
 	eventID, _ := message.ProviderMetadata["item_id"].(string)
-	normalized := normalizeDelegatedFinal(message.InputTranscript)
+	observedInput := p.normalizeCallerText(message.InputTranscript)
+	normalized := normalizeDelegatedFinal(observedInput)
 	p.delegMu.Lock()
 	defer p.delegMu.Unlock()
 	if eventID != "" {
@@ -820,7 +844,7 @@ func (p *registeredNativeProvider) bindFinalTurn(message *LiveMessage) {
 	// already answered directly), so a later delegation of this utterance
 	// can never bind to the completed earlier turn.
 	p.retirePendingFinalsLocked()
-	turnID := p.turns.ObserveAndCurrent(message.InputTranscript, eventID)
+	turnID := p.turns.ObserveAndCurrent(observedInput, eventID)
 	if turnID == "" {
 		return
 	}

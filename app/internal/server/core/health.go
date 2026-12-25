@@ -11,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/kombifyio/SpeechKit/app/internal/server/voiceagent"
 	"github.com/kombifyio/SpeechKit/app/internal/store"
 )
 
@@ -185,6 +186,7 @@ func registerHealth(app *App) {
 			"version":         app.Version,
 			"revision":        serverRevision(app.SourceRevision),
 			"release_channel": releaseChannelStable,
+			"voice_budget":    voiceagent.VoiceBudgetKind,
 		}
 		// The Postgres store reports its schema floor, its newest migration
 		// and the newest recorded one. That ledger read happens on every call

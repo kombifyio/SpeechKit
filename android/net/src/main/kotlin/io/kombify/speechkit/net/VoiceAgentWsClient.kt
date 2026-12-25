@@ -65,6 +65,16 @@ sealed interface VoiceAgentEvent {
         val args: Map<String, Any?>,
     ) : VoiceAgentEvent
 
+    /**
+     * The server asks the device to run a local action it advertised in
+     * [VoiceAgentDeviceCapabilities.actions], such as starting a timer.
+     * [action] is never blank; [payload] carries its arguments.
+     */
+    data class DeviceAction(
+        val action: String,
+        val payload: Map<String, Any?> = emptyMap(),
+    ) : VoiceAgentEvent
+
     /** A turn error is recoverable; [Failure.fatal] ends the session. */
     data class Failure(
         val code: String,
@@ -256,7 +266,13 @@ class VoiceAgentWsClient(
                     // forward-compatible unknowns carry no host-visible state.
                     is VoiceAgentEventFrame -> {
                         val turn = frame.turn
-                        if (frame.eventType == "turn_receipt" && turn != null) emit(webSocket, VoiceAgentEvent.TurnReceipt(turn))
+                        val action = frame.deviceAction?.action?.trim().orEmpty()
+                        if (frame.eventType == "turn_receipt" && turn != null) {
+                            emit(webSocket, VoiceAgentEvent.TurnReceipt(turn))
+                        }
+                        if (action.isNotEmpty()) {
+                            emit(webSocket, VoiceAgentEvent.DeviceAction(action, frame.deviceAction?.payload.orEmpty()))
+                        }
                     }
                     is VoiceAgentSequenceStepFrame,
                     is VoiceAgentPongFrame,

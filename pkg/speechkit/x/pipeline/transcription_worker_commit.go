@@ -49,6 +49,7 @@ func (w *TranscriptionWorker) handleJob(ctx context.Context, job speechkit.Trans
 
 	transcript, err := w.transcribeJob(ctx, job, segments)
 	if err != nil {
+		applyTranscriptSessionMetadata(&transcript, job.Submission)
 		finalization := speechkit.NewTranscriptionFinalization(transcript, err, false, false)
 		w.onFinalization(job, transcript, finalization)
 		w.onLog("Transcription failed", "error")
@@ -209,10 +210,11 @@ func (w *TranscriptionWorker) commitFinalTranscript(ctx context.Context, job spe
 		deliverStarted := time.Now()
 		inject := transcript
 		inject.Text = w.prefixLiveInject(transcript.SessionID, transcript.Text)
-		err := w.deliverLive(ctx, session, job, transcript, inject)
-		finalization = finalization.WithOutputResult(err)
-		w.onFinalization(job, transcript, finalization)
+		err := w.deliverLive(ctx, session, heldLivePart{job: job, transcript: transcript, finalization: finalization}, inject)
+		// A held final has no result yet: the end of the session reports it.
 		if !errors.Is(err, errLiveOutputHeld) {
+			finalization = finalization.WithOutputResult(err)
+			w.onFinalization(job, transcript, finalization)
 			if err != nil {
 				w.onLog(outputNotConfirmedMessage(err), "warn")
 			}

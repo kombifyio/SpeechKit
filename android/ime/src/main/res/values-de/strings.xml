@@ -21,6 +21,10 @@
     <string name="speechkit_ime_error_generic">Diktat fehlgeschlagen</string>
     <string name="speechkit_ime_error_not_configured">Kein Server konfiguriert — öffne die SpeechKit-App</string>
     <string name="speechkit_ime_error_mic_denied">Mikrofon-Berechtigung verweigert</string>
+    <string name="speechkit_ime_mic_title">Mikrofon freigeben</string>
+    <string name="speechkit_ime_mic_body">SpeechKit schreibt auf, was du sagst. Es hört nur zu, während du diktierst oder mit dem Voice Agent sprichst.</string>
+    <string name="speechkit_ime_mic_allow">Mikrofon erlauben</string>
+    <string name="speechkit_ime_mic_settings">App-Einstellungen öffnen</string>
     <string name="speechkit_ime_error_limit">Diktierlimit vorerst erreicht</string>
     <string name="speechkit_ime_error_outage">Diktierdienst nicht erreichbar. Gleich erneut versuchen</string>
     <string name="speechkit_ime_error_right">Diktieren ist für dieses Konto nicht enthalten</string>

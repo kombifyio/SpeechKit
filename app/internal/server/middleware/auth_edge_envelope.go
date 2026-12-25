@@ -9,6 +9,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"errors"
+	"log/slog"
 	"net/http"
 	"os"
 	"regexp"
@@ -43,8 +44,9 @@ import (
 //
 // The server accepts an envelope only for a known key id, within
 // edgeHMACMaxSkew of its own clock, for the method and path it was signed for,
-// and only once: a nonce seen inside the window is rejected. The request body
-// is not bound; the path, method, identity and freshness are.
+// and only once: a nonce seen inside the window is rejected. A nonce that ends
+// in ".b1.<SHA-256>" also binds the request body (auth_edge_body.go); any other
+// nonce leaves the body unbound.
 const (
 	EdgeAuthSignatureHeader  = "X-Edge-Auth-Signature"
 	EdgeAuthKeyIDHeader      = "X-Edge-Auth-Key-Id"
@@ -164,8 +166,12 @@ func verifyEdgeEnvelope(r *http.Request, keys []EdgeKey, replay edgeauth.ReplayG
 	if !hmacEqual([]byte(presented), []byte(signEdgePayload(secret, payload))) {
 		return Identity{}, false
 	}
-	// Claim the nonce only after the signature verified, so unauthenticated
-	// traffic cannot fill the guard.
+	if err := verifyBoundEdgeBody(r, nonce); err != nil {
+		slog.Warn("edge envelope refused", "reason", err.Error())
+		return Identity{}, false
+	}
+	// Claim the nonce only after signature and body verified, so neither
+	// unauthenticated traffic nor a swapped body can fill the guard.
 	if replay.Seen(r.Context(), keyID, nonce) {
 		return Identity{}, false
 	}

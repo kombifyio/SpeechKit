@@ -19,6 +19,10 @@
     <string name="speechkit_ime_error_generic">Error en el dictado</string>
     <string name="speechkit_ime_error_not_configured">No hay servidor configurado: abre la app SpeechKit</string>
     <string name="speechkit_ime_error_mic_denied">Permiso del micrófono denegado</string>
+    <string name="speechkit_ime_mic_title">Permitir el micrófono</string>
+    <string name="speechkit_ime_mic_body">SpeechKit escribe lo que dices. Solo escucha mientras dictas o hablas con el Voice Agent.</string>
+    <string name="speechkit_ime_mic_allow">Permitir micrófono</string>
+    <string name="speechkit_ime_mic_settings">Abrir ajustes de la app</string>
     <string name="speechkit_ime_error_limit">Límite de dictado alcanzado por ahora</string>
     <string name="speechkit_ime_error_outage">Servicio de dictado no disponible. Inténtalo en breve</string>
     <string name="speechkit_ime_error_right">El dictado no está incluido en esta cuenta</string>

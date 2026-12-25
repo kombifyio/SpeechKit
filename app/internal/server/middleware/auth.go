@@ -149,6 +149,18 @@ func (a authRuntime) serveHTTP(w http.ResponseWriter, r *http.Request, next http
 		next.ServeHTTP(w, r)
 		return
 	}
+	if routeAllowed(a.opts.OptionalIdentityRoutes, r.URL.Path, r.Method) {
+		if id, ok := a.authenticateAdmin(r, strings.TrimSpace(a.adminUsernameProvider()), strings.TrimSpace(a.adminPasswordHashProvider())); ok {
+			a.serveAuthenticated(r.Context(), next, w, r, id)
+			return
+		}
+		if id, ok, _ := a.authenticateConfiguredMode(r); ok {
+			a.serveAuthenticated(r.Context(), next, w, r, id)
+			return
+		}
+		next.ServeHTTP(w, r)
+		return
+	}
 	if a.publicAllowed(r) || a.bootstrapAllowed(r) {
 		if profileContentPath(r) == "" || (!hasProfileHeaders(r) && (a.profileMode == "" || a.profileMode == "off")) {
 			next.ServeHTTP(w, r)

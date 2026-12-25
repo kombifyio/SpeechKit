@@ -11,8 +11,8 @@ The public server image is:
 ghcr.io/kombifyio/speechkit-server
 ```
 
-Release tags follow the repository tags, for example
-`ghcr.io/kombifyio/speechkit-server:v0.40.6`. The image:
+Release tags follow the repository tags (`:v<version>`); `latest` is the newest
+stable release. The image:
 
 - listens on port `8080` over plain HTTP
 - expects TLS at your reverse proxy or ingress
@@ -25,7 +25,7 @@ Release tags follow the repository tags, for example
 ## Local Compose
 
 ```bash
-export SPEECHKIT_SERVER_TOKEN="replace-with-a-local-dev-token"
+export SPEECHKIT_SERVER_TOKEN="$(openssl rand -hex 32)"
 export GOOGLE_AI_API_KEY="..."  # optional, opt-in BYOK Gemini Live (enable [providers.google])
 export HF_TOKEN="..."           # optional Hugging Face Dictation
 export OPENAI_API_KEY="..."     # optional OpenAI STT/LLM/TTS
@@ -38,21 +38,25 @@ curl -fsS -H "Authorization: Bearer $SPEECHKIT_SERVER_TOKEN" \
   http://localhost:8080/v1/deployment/status
 ```
 
-The placeholder token above is for local development only. Use your own secret
-manager or orchestrator secret mechanism for shared deployments.
+When the registry refuses the image, Compose builds the newest public source;
+`SOURCE_SHA` names another commit. `IMAGE_TAG` names another image than `latest`. The port is on `127.0.0.1`
+unless you set `SPEECHKIT_BIND_ADDR`; `SPEECHKIT_SERVER_PORT` changes the port.
+`SPEECHKIT_CONFIG_FILE=./config/config.toml` runs your own configuration file.
+
+Keep the token: every client needs it. Use your own secret manager or orchestrator secret mechanism for shared deployments.
 
 ## Build A Custom Image
 
 ```bash
 docker build \
   -f deploy/docker/Dockerfile.server \
-  --target speechkit-server \
-  --build-arg VERSION=dev \
+  --target speechkit-server-selfhosted \
   -t speechkit-server:dev \
   .
 ```
 
-The Dockerfile builds only the self-host server. Windows desktop artifacts are
+`speechkit-server-selfhosted` carries the speech model; `speechkit-server` is
+the same server without one. The Dockerfile builds only the self-host server. Windows desktop artifacts are
 distributed through GitHub Release assets, not through this container image.
 
 ## Installer Script
@@ -60,12 +64,13 @@ distributed through GitHub Release assets, not through this container image.
 For no-clone agent setup:
 
 ```bash
-curl -fsSL https://speechkit.cc/install-server.sh | sh
+curl -fsSL https://speechkit.cc/install-server.sh | sudo sh
 ```
 
-The installer creates a Compose directory, writes a config template, creates an
-`.env` file, and pulls the public server image. Use it when an agent or
-operator should bootstrap a self-host server without cloning the repository.
+The installer writes a Compose file and an `.env` file, gets the server image
+(or builds it from the public source when the registry refuses it) and waits
+until the server is ready. The options are in
+[the server guide](README.md#installer).
 
 ## Agent Tooling
 

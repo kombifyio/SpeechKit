@@ -185,6 +185,10 @@ func (d *DeepgramFluxTTS) endpointWithExpressivity(voice string, sampleRateHz in
 	}
 	q := u.Query()
 	q.Set("model", voice)
+	// Streaming speak takes the same mip_opt_out query parameter on the
+	// connection as the REST leg (Deepgram's Model Improvement Partnership
+	// page documents it for all API requests).
+	q.Set("mip_opt_out", "true")
 	// The streaming leg produces raw audio with no container; compressed
 	// encodings are batch-REST only.
 	q.Set("encoding", "linear16")

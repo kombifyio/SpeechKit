@@ -18,7 +18,7 @@ import (
 )
 
 const (
-	deepgramTTSBaseURL        = "https://api.deepgram.com"
+	deepgramTTSBaseURL        = "https://api.eu.deepgram.com" // EU host, beside the hosted server
 	deepgramTTSPath           = "v1/speak"
 	deepgramTTSDefaultModel   = "aura-2-thalia-en"
 	deepgramTTSDefaultDEModel = "aura-2-viktoria-de"
@@ -90,9 +90,13 @@ func (d *Deepgram) resolveModel(opts SynthesizeOpts) string {
 
 // speakParams maps a generic output format to Deepgram /v1/speak query params
 // and returns the params plus the normalized format string for the Result.
+// Every request carries mip_opt_out=true: Deepgram documents it as a query
+// parameter of all API requests (see the Model Improvement Partnership page),
+// and customer text must never enter training data.
 func speakParams(model, format string) (url.Values, string) {
 	q := url.Values{}
 	q.Set("model", model)
+	q.Set("mip_opt_out", "true")
 	switch strings.ToLower(strings.TrimSpace(format)) {
 	case "wav":
 		q.Set("encoding", "linear16")
@@ -396,6 +400,35 @@ func (d *Deepgram) SynthesizePCMStream(ctx context.Context, text string, opts Sy
 		return emitted, err
 	}
 	return emitted, nil
+}
+
+// Preconnect implements [Preconnector]: a HEAD request without the key opens
+// the pooled HTTP/2 connection that the next /v1/speak request reuses. Aura
+// answers it with 401; nothing is synthesized or billed. Measured from
+// Germany, a reused connection brings a short German sentence's first audio
+// from 500-630 ms down to 250-340 ms.
+func (d *Deepgram) Preconnect(ctx context.Context) {
+	if d == nil || d.client == nil || d.apiKey == "" {
+		return
+	}
+	base := d.BaseURL
+	if base == "" {
+		base = deepgramTTSBaseURL
+	}
+	endpoint, err := netsec.BuildEndpoint(base, deepgramTTSPath, d.Validation)
+	if err != nil {
+		return
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodHead, endpoint, nil)
+	if err != nil {
+		return
+	}
+	resp, err := d.client.Do(req)
+	if err != nil {
+		return
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+	_ = resp.Body.Close()
 }
 
 // Health synthesizes a one-word mp3 clip, which is a billable request; it

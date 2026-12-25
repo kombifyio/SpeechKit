@@ -19,6 +19,10 @@
     <string name="speechkit_ime_error_generic">डिक्टेशन विफल रहा</string>
     <string name="speechkit_ime_error_not_configured">कोई सर्वर कॉन्फ़िगर नहीं है: SpeechKit ऐप खोलें</string>
     <string name="speechkit_ime_error_mic_denied">माइक्रोफ़ोन की अनुमति अस्वीकृत</string>
+    <string name="speechkit_ime_mic_title">माइक्रोफ़ोन की अनुमति दें</string>
+    <string name="speechkit_ime_mic_body">आप जो बोलते हैं, SpeechKit उसे लिखता है। यह केवल तब सुनता है जब आप डिक्टेट करते हैं या Voice Agent से बात करते हैं।</string>
+    <string name="speechkit_ime_mic_allow">माइक्रोफ़ोन की अनुमति दें</string>
+    <string name="speechkit_ime_mic_settings">ऐप सेटिंग खोलें</string>
     <string name="speechkit_ime_error_limit">फ़िलहाल डिक्टेशन सीमा पूरी हो गई</string>
     <string name="speechkit_ime_error_outage">डिक्टेशन सेवा उपलब्ध नहीं है। थोड़ी देर में फिर कोशिश करें</string>
     <string name="speechkit_ime_error_right">इस खाते में डिक्टेशन शामिल नहीं है</string>

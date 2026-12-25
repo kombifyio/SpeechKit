@@ -365,6 +365,7 @@ class CoinstallVoiceAgentService : Service() {
                         }
                         is VoiceAgentEvent.Closed -> finish(run, event.reason)
                         is VoiceAgentEvent.ToolCall -> Unit // The registered agent runtime owns tool execution.
+                        is VoiceAgentEvent.DeviceAction -> Unit // This service advertises no local device actions.
                     }
                 }
                 finish(run, "closed")

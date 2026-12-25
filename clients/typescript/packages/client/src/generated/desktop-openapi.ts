@@ -2825,6 +2825,8 @@ export interface components {
             auditDegraded?: boolean;
             /** @description A request waits while the local speech model loads and warms up. */
             localModelLoading?: boolean;
+            /** @description The sentence about why nothing happened that the overlay shows right now. */
+            hint?: string;
         } & {
             [key: string]: unknown;
         };

@@ -18,8 +18,9 @@ import (
 // entries are dropped.
 const liveSessionLimit = 8
 
-// errLiveOutputHeld marks a live final the worker kept back because an
-// earlier delivery in the same session was blocked. Nothing was sent.
+// errLiveOutputHeld marks a live final the worker kept back because this or
+// an earlier delivery in the same session was blocked while the microphone is
+// open. Its output stays requested until the session ends.
 var errLiveOutputHeld = fmt.Errorf("%w: live insertion held until the recording ends", speechkit.ErrOutputBlocked)
 
 // liveSession is one provider-native live dictation as the worker sees it:
@@ -32,11 +33,10 @@ type liveSession struct {
 	durationMs int64
 	latencyMs  int64
 
-	holding        bool
-	ended          bool
-	held           string
-	heldJob        speechkit.TranscriptionJob
-	heldTranscript speechkit.Transcript
+	holding   bool
+	ended     bool
+	held      string
+	heldParts []heldLivePart
 
 	// deliverMu serialises the session's deliveries (a live-commit timer
 	// flush can race the receiver's) and makes the session's end wait for
@@ -60,6 +60,13 @@ type liveSession struct {
 type liveSessionPart struct {
 	order uint64
 	text  string
+}
+
+// heldLivePart is one final whose output waits for the end of the session.
+type heldLivePart struct {
+	job          speechkit.TranscriptionJob
+	transcript   speechkit.Transcript
+	finalization speechkit.TranscriptionFinalization
 }
 
 type liveSessions struct {
@@ -141,19 +148,20 @@ func (l *liveSessions) append(session *liveSession, segment uint64, text string,
 
 // hold keeps fragment back when the session is already holding. It reports
 // whether the caller must skip delivery.
-func (l *liveSessions) hold(session *liveSession, fragment string) bool {
+func (l *liveSessions) hold(session *liveSession, fragment string, part heldLivePart) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if !session.holding || session.ended {
 		return false
 	}
 	session.held += fragment
+	session.heldParts = append(session.heldParts, part)
 	return true
 }
 
 // startHolding records a blocked delivery while the microphone is open: the
 // blocked fragment and every later final of the session wait for its end.
-func (l *liveSessions) startHolding(session *liveSession, fragment string, job speechkit.TranscriptionJob, transcript speechkit.Transcript) bool {
+func (l *liveSessions) startHolding(session *liveSession, fragment string, part heldLivePart) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if session.ended || session.holding {
@@ -161,27 +169,24 @@ func (l *liveSessions) startHolding(session *liveSession, fragment string, job s
 	}
 	session.holding = true
 	session.held = fragment
-	session.heldJob = job
-	session.heldTranscript = transcript
+	session.heldParts = []heldLivePart{part}
 	return true
 }
 
 // end marks the session over and hands back what it held.
-func (l *liveSessions) end(id uint64) (held string, job speechkit.TranscriptionJob, transcript speechkit.Transcript, ok bool) {
+func (l *liveSessions) end(id uint64) (held string, parts []heldLivePart) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	session := l.byID[id]
 	if session == nil {
-		return "", speechkit.TranscriptionJob{}, speechkit.Transcript{}, false
+		return "", nil
 	}
 	session.ended = true
-	if !session.holding {
-		return "", speechkit.TranscriptionJob{}, speechkit.Transcript{}, false
-	}
-	held, job, transcript = session.held, session.heldJob, session.heldTranscript
+	held, parts = session.held, session.heldParts
 	session.holding = false
 	session.held = ""
-	return held, job, transcript, held != ""
+	session.heldParts = nil
+	return held, parts
 }
 
 // liveSessionFor returns the live session a commit belongs to. Quick Notes,
@@ -198,27 +203,29 @@ func (w *TranscriptionWorker) liveSessionFor(job speechkit.TranscriptionJob, tra
 // already held. A blocked delivery while the microphone is open starts the
 // hold, so the rest of the dictation is inserted once when it ends instead of
 // fragment by fragment into a target that just refused text.
-func (w *TranscriptionWorker) deliverLive(ctx context.Context, session *liveSession, job speechkit.TranscriptionJob, transcript, inject speechkit.Transcript) error {
+func (w *TranscriptionWorker) deliverLive(ctx context.Context, session *liveSession, part heldLivePart, inject speechkit.Transcript) error {
 	if session == nil {
-		return w.output.Deliver(ctx, inject, job.Target)
+		return w.output.Deliver(ctx, inject, part.job.Target)
 	}
 	session.deliverMu.Lock()
 	defer session.deliverMu.Unlock()
-	if w.live.hold(session, inject.Text) {
+	if w.live.hold(session, inject.Text, part) {
 		return errLiveOutputHeld
 	}
-	err := w.output.Deliver(ctx, inject, job.Target)
+	err := w.output.Deliver(ctx, inject, part.job.Target)
 	if errors.Is(err, speechkit.ErrOutputBlocked) &&
-		w.live.startHolding(session, inject.Text, job, transcript) {
+		w.live.startHolding(session, inject.Text, part) {
 		w.onLog("Live insertion blocked; the rest of this dictation is inserted when the recording ends", "warn")
+		return errLiveOutputHeld
 	}
 	return err
 }
 
 // EndDictationStreamSession implements [speechkit.DictationStreamSessionEnder].
 // When a delivery was blocked during the session, the held text is inserted
-// once, like a full-capture dictation inserts at the end. If the target still
-// refuses it, the text stays in history as one entry.
+// once, like a full-capture dictation inserts at the end, and every final it
+// holds gets that one result. If the target still refuses it, the text stays
+// in history as one entry.
 func (w *TranscriptionWorker) EndDictationStreamSession(ctx context.Context, sessionID uint64, _ speechkit.DictationStreamSinkOptions) {
 	if w == nil {
 		return
@@ -227,23 +234,25 @@ func (w *TranscriptionWorker) EndDictationStreamSession(ctx context.Context, ses
 		session.deliverMu.Lock()
 		defer session.deliverMu.Unlock()
 	}
-	held, job, transcript, ok := w.live.end(sessionID)
-	if !ok || w.output == nil {
+	held, parts := w.live.end(sessionID)
+	if len(parts) == 0 || w.output == nil {
 		return
 	}
-	inject := transcript
+	first := parts[0]
+	inject := first.transcript
 	inject.Text = held
 	started := time.Now()
-	err := w.output.Deliver(ctx, inject, job.Target)
-	finalization := speechkit.NewTranscriptionFinalization(inject, nil, true, false).WithOutputResult(err)
-	w.onFinalization(job, inject, finalization)
+	err := w.output.Deliver(ctx, inject, first.job.Target)
+	for _, part := range parts {
+		w.onFinalization(part.job, part.transcript, part.finalization.WithOutputResult(err))
+	}
 	if err != nil {
 		w.onLog(outputNotConfirmedMessage(err), "warn")
 	} else {
 		w.onLog("Held live dictation inserted", "success")
 	}
 	w.onLog(fmt.Sprintf("STT timing: output_delivery=%dms", time.Since(started).Milliseconds()), "info")
-	w.onState(finalizationState(finalization, held))
+	w.onState(finalizationState(first.finalization.WithOutputResult(err), held))
 }
 
 // persistLiveSessionAsync saves a live final into its session's single

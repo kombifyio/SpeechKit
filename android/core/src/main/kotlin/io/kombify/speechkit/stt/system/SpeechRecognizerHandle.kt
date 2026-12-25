@@ -1,5 +1,7 @@
 package io.kombify.speechkit.stt.system
 
+import android.os.ParcelFileDescriptor
+
 /**
  * Platform-neutral mirror of the RecognizerIntent extras
  * [SystemSpeechRecognizerSession] sets per segment.
@@ -19,6 +21,12 @@ data class RecognitionRequest(
      * API 33+; services that do not honour it ignore it).
      */
     val biasingStrings: List<String> = emptyList(),
+    /**
+     * 16 kHz S16 mono the recognizer reads instead of the microphone
+     * (`RecognizerIntent.EXTRA_AUDIO_SOURCE`, API 33+). The session then runs
+     * through pauses until this source ends.
+     */
+    val audioSource: ParcelFileDescriptor? = null,
 )
 
 /**
@@ -57,6 +65,12 @@ interface SpeechRecognizerHandle {
 
         /** Best final hypothesis from `onResults` (may be empty). */
         fun onResult(text: String)
+
+        /** One finished phrase of a session over [RecognitionRequest.audioSource] (`onSegmentResults`). */
+        fun onPhrase(text: String) = Unit
+
+        /** Such a session is over (`onEndOfSegmentedSession`); no result follows. */
+        fun onSessionEnd() = Unit
 
         /** `RecognitionListener.onError` code (`SpeechRecognizer.ERROR_*`). */
         fun onError(errorCode: Int)

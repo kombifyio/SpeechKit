@@ -76,9 +76,8 @@ STT or AI review evidence. For recording real meetings, use the Windows client.
 6. Use `speechkit_install_plan` before changing a host.
 7. Use `speechkit_self_check_plan` after installation and before writing integration code.
 8. Use `speechkit_scaffold_integration` for a starter app before inventing boilerplate.
-9. For browser Docker Compose, use `https://speechkit.cc/install-server/docker-compose.example.yml` and set `SPEECHKIT_PUBLIC_URL` to the browser-reachable server origin.
-10. Use the stable install channel unless the user explicitly asks for a documented preview build.
-11. For automation, prefer setting `SPEECHKIT_SERVER_TOKEN` before first start. Otherwise complete `/v1/server/settings` setup and enable `admin_auth.enabled=true` with a generated admin username/password unless the host has an authenticated edge that already protects `/setup`.
+9. For browser Docker Compose, use `https://speechkit.cc/install-server/docker-compose.example.yml`, set `SPEECHKIT_PUBLIC_URL` to the browser-reachable server origin.
+10. For automation, prefer setting `SPEECHKIT_SERVER_TOKEN` before first start. Otherwise complete `/v1/server/settings` setup and enable `admin_auth.enabled=true` with a generated admin username/password unless the host has an authenticated edge that already protects `/setup`.
 
 ## Go Agent Harness
 

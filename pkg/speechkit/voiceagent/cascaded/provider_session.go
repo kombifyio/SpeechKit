@@ -119,12 +119,18 @@ func (p *Provider) UpdateInstructions(ctx context.Context, cfg SessionConfig) er
 const (
 	cascadedBargeInMs     = 200
 	cascadedBargeInMinRMS = 900.0 / 32768.0
+	// quietLeadMs is the audio kept while nothing is heard in the room: all that is still judged again when the room
+	// turns out quieter than it was taken for (roomLevel.standsOut).
+	quietLeadMs = roomWindowBlocks * roomBlockMs
 )
 
 // SendAudio appends PCM to the current turn buffer and triggers
-// processing when a silence boundary is reached. Sustained speech while a
-// reply is outputting cancels the active turn so full-duplex barge-in works
-// on cascaded and registered-agent sessions as well as realtime providers.
+// processing when a silence boundary is reached. Sustained speech over a
+// reply cancels the active turn so full-duplex barge-in works on cascaded
+// and registered-agent sessions as well as realtime providers. A reply that
+// has not begun is given up only for words: nobody can speak over what they
+// do not hear yet, and a device that records through its answers hears its
+// own chime right after the question.
 func (p *Provider) SendAudio(chunk []byte) error {
 	ctx, err := p.activeContext()
 	if err != nil {
@@ -139,34 +145,80 @@ func (p *Provider) SendAudio(chunk []byte) error {
 		return err
 	}
 	p.buffer = append(p.buffer, chunk...)
+	// The device's pre-roll of a wake turn joins the turn but not the room (WakeStart.PrerollBytes).
+	preroll := min(p.wakePreroll, len(chunk))
+	p.wakePreroll -= preroll
+	if p.turnFirstChunkAt.IsZero() {
+		p.turnFirstChunkAt = time.Now()
+	}
+	p.turnChunks++
 	voiced := false
 	speechStarted := false
 	bargeTriggered := false
 	var bargeCancel context.CancelFunc
 	rms := ChunkRMS(chunk)
-	if rms > p.cfg.SilenceRMSThreshold {
+	if rms > p.room.voice(p.cfg.SilenceRMSThreshold) {
 		now := time.Now()
 		speechStarted = p.onSpeechStart != nil && now.Sub(p.lastVoiceAt) >= speechStartSilence
 		p.lastVoiceAt = now
+		p.voicedUntil = len(p.buffer)
 		voiced = true
 	}
-	if p.turnOutputting || (p.pendingAudioChunks > 0 && p.activeTurnSeq > p.cancelledThrough) {
-		bargeRMS := max(p.cfg.SilenceRMSThreshold*1.8, cascadedBargeInMinRMS)
-		if rms >= bargeRMS {
+	if rms > p.room.sound() {
+		if p.lastSoundAt.IsZero() {
+			p.heardFrom = len(p.buffer) - len(chunk)
+		}
+		p.lastSoundAt = time.Now()
+		p.soundedUntil = len(p.buffer)
+	}
+	wasKnown := p.room.known()
+	if p.room.hear(chunk[preroll:]) && p.room.known() {
+		blocksAgo := p.room.standsOut(int(PCMDurationMs(p.buffer) / roomBlockMs))
+		first := max(0, len(p.buffer)-blocksAgo*roomBlockMs*32) // 16 kHz mono signed 16-bit: 32 bytes per millisecond
+		switch {
+		case !wasKnown && blocksAgo == 0:
+			// Everything counted as heard while the room was unknown, and it was only the room.
+			p.lastVoiceAt, p.lastSoundAt, voiced = time.Time{}, time.Time{}, false
+			p.voicedUntil, p.soundedUntil = len(p.buffer), len(p.buffer)
+			if turn := p.takeLiveTurnLocked(); turn != nil {
+				turn.abandon()
+			}
+		case blocksAgo > 0 && p.lastSoundAt.IsZero():
+			// The room is quieter than it was taken for: somebody has been speaking.
+			p.lastSoundAt = time.Now()
+			p.heardFrom = first
+			p.soundedUntil = len(p.buffer)
+		case blocksAgo > 0 && first < p.heardFrom:
+			// The same, but the louder part of it was heard already: the turn began before that.
+			p.heardFrom = first
+			if p.liveTurn != nil && first < p.liveFrom {
+				// Its recognition misses the beginning. The next voiced chunk starts one that has it.
+				p.takeLiveTurnLocked().abandon()
+			}
+		}
+	}
+	p.trimRoomLocked()
+	replying := (p.turnOutputting && p.replyBegan) || (p.pendingAudioChunks > 0 && p.activeTurnSeq > p.cancelledThrough)
+	if replying {
+		bargeRMS := max(p.cfg.SilenceRMSThreshold*1.8, cascadedBargeInMinRMS, p.room.interruption())
+		if rms >= bargeRMS && p.room.known() {
 			p.bargeVoicedMs += PCMDurationMs(chunk)
 			if p.bargeVoicedMs >= cascadedBargeInMs {
 				bargeTriggered = true
-				p.turnOutputting = false
-				p.bargeVoicedMs = 0
-				p.cancelledThrough = max(p.cancelledThrough, p.activeTurnSeq)
-				bargeCancel = p.activeTurnCancel
-				p.activeTurnCancel = nil
+				bargeCancel = p.interruptLocked()
 			}
 		} else {
-			p.bargeVoicedMs = 0
+			// Consonants and the gaps between syllables fall below the level: they take back half of what they last,
+			// they do not start the count over.
+			p.bargeVoicedMs = max(0, p.bargeVoicedMs-PCMDurationMs(chunk)/2)
 		}
 	}
 	p.feedLiveTurnLocked(ctx, chunk, voiced)
+	if p.turnOutputting && !replying && !p.lastVoiceAt.IsZero() && p.liveTurnEndedLocked(p.silentForLocked()) {
+		// The person said more while the agent was still working: the recogniser has their words.
+		bargeTriggered = true
+		bargeCancel = p.interruptLocked()
+	}
 	p.maybeTriggerLocked()
 	p.mu.Unlock()
 	if bargeTriggered {
@@ -189,6 +241,17 @@ func (p *Provider) SendAudio(chunk []byte) error {
 		}
 	}
 	return nil
+}
+
+// interruptLocked gives the active turn up for what the person says now and returns its cancel function, to be called
+// without the lock.
+func (p *Provider) interruptLocked() context.CancelFunc {
+	cancel := p.activeTurnCancel
+	p.activeTurnCancel = nil
+	p.turnOutputting = false
+	p.bargeVoicedMs = 0
+	p.cancelledThrough = max(p.cancelledThrough, p.activeTurnSeq)
+	return cancel
 }
 
 // CancelResponse aborts any in-flight STT/agent/TTS turn, discards queued
@@ -236,6 +299,7 @@ func (p *Provider) enqueueAudio(ctx context.Context, msg *Message) error {
 	cancelled := msg.turnSeq > 0 && msg.turnSeq <= p.cancelledThrough
 	if !cancelled {
 		p.pendingAudioChunks++
+		p.beginReplyLocked(msg.turnSeq)
 	}
 	p.mu.Unlock()
 	if cancelled {
@@ -273,6 +337,7 @@ func (p *Provider) SendAudioStreamEnd() error {
 		p.mu.Unlock()
 		return nil
 	}
+	p.endRequested = true
 	p.fire()
 	p.mu.Unlock()
 	if stream := p.currentSpeakerStream(); stream != nil {
@@ -350,6 +415,7 @@ func (p *Provider) Close() error {
 		}
 		p.buffer = nil
 		p.history = nil
+		p.wake = nil
 		if p.liveTurn != nil {
 			p.takeLiveTurnLocked().abandon()
 		}

@@ -143,6 +143,7 @@ request, or move the change to the host side.
 - `app/src/main/java/helium314/keyboard/latin/utils/GestureDataGathering.kt`: library build
 - `app/src/main/java/helium314/keyboard/latin/utils/JniUtils.java`: library build
 - `app/src/main/java/helium314/keyboard/latin/utils/ToolbarUtils.kt`: SpeechKit toolbar keys
+- `app/src/main/java/helium314/keyboard/latin/utils/ViewLayoutUtils.java`: no crash when a configuration change meets a detached input window
 - `app/src/main/res/layout/input_view.xml`: input-view slot for the inline panel
 - `app/src/main/res/values/strings.xml`: toolbar key labels
 <!-- reviewed-upstream-files:end -->

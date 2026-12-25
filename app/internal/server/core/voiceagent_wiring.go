@@ -255,8 +255,8 @@ func vocabularyOptions(keyterms []string, prompt string) provideropts.Values {
 // model configured ([voice_agent.wake] local_stt_model or
 // SPEECHKIT_WAKE_STT_MODEL) the on-box sidecar transcribes the first 1.7 s and
 // the Deepgram batch transcription answers only while the sidecar is not
-// ready or fails. Without a model, Deepgram decides alone: NoStore keeps the
-// audio out of Deepgram's model improvement programme. Without either, the
+// ready or fails. Without a model, Deepgram decides alone; every Deepgram
+// request carries the training opt-out. Without either, the
 // stage is off and wake candidates run unverified.
 func buildWakeVerifier(ctx context.Context, cfg *config.Config) vsserver.WakeVerifier {
 	cloud := buildCloudWakeVerifier(cfg)
@@ -377,7 +377,6 @@ func buildCloudWakeVerifier(cfg *config.Config) vsserver.WakeVerifier {
 		return nil
 	}
 	p := dgstt.New(dgstt.Options{APIKey: key, Model: "nova-3"})
-	p.NoStore = true
 	phrases := make(map[string]vsserver.WakePhrase, len(cfg.VoiceAgent.Wake.Phrases))
 	for id, ph := range cfg.VoiceAgent.Wake.Phrases {
 		phrases[id] = vsserver.WakePhrase{Cores: ph.Cores, Heard: vsserver.CompileWakeHeard(id, ph.HeardAs)}

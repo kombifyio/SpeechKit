@@ -210,7 +210,7 @@ func (p *Provider) deepgramStreamingEndpoint(model, language string, format spea
 		deepgramCodeSwitchingLanguage(),
 	))
 	p.applyVocabularyBias(q, model, nil, p.UseVocabularyKeyterms)
-	applyDeepgramNoStore(q, p.NoStore)
+	applyDeepgramMIPOptOut(q)
 	u.RawQuery = q.Encode()
 	return u.String(), nil
 }
@@ -274,7 +274,7 @@ func (p *Provider) deepgramDictationStreamingEndpoint(model, language string, op
 	// Dictionary opt-outs and vocabulary keyterms were resolved above into
 	// resolved.Keyterms; forward the resolved keyterms rather than raw opts.
 	p.applyVocabularyBias(q, model, resolved.Keyterms, resolved.UseVocabularyKeyterms)
-	applyDeepgramNoStore(q, resolved.NoStore || p.NoStore)
+	applyDeepgramMIPOptOut(q)
 	u.RawQuery = q.Encode()
 	return u.String(), nil
 }

@@ -1,83 +1,63 @@
-# OSS quick-start docker-compose for SpeechKit.
+# SpeechKit Server without a clone of the repository.
 #
-# Unlike docker-compose.yml (which builds from local sources for
-# development), this file pulls published images straight from GHCR.
-# Use this when you want to try SpeechKit without cloning the
-# repository first.
+# scripts/install-server.sh does all of this for you, including the token and
+# the wait until the server is ready. This file is for people who keep their
+# own Compose project:
 #
-# One service is defined:
+#   export SPEECHKIT_SERVER_TOKEN="$(openssl rand -hex 32)"
+#   docker compose -f docker-compose.oss.yml up -d
+#   open http://localhost:8080/setup
 #
-#   speechkit-server (port 8080):
-#     The central Framework server — Dictation REST + Assist REST +
-#     Voice Agent WS in one container under one URL.
+# Dictation works without a provider key: the speech model is inside the
+# image. The image is pulled (IMAGE_TAG, default latest). When the registry
+# refuses it, Compose builds it from the head of the public source, or from
+# the commit you name in SOURCE_SHA.
 #
-# Quick start:
-#   1. Copy .env.example to .env and fill in SPEECHKIT_SERVER_TOKEN plus
-#      whichever supported provider keys you want enabled. You may omit
-#      SPEECHKIT_SERVER_TOKEN only
-#      with a custom loopback/dev config that explicitly sets auth_mode=none.
-#   2. docker compose -f docker-compose.oss.yml up -d
-#   3. curl -fsS http://localhost:8080/healthz
-#
-# By default this file pins the server image to the latest stable tag.
-# Override with IMAGE_TAG when you want a specific release:
-# IMAGE_TAG=v0.26.0 docker compose ... up -d.
+# Your own configuration file: SPEECHKIT_CONFIG_FILE=./config/config.toml. The
+# server runs as user 2000 and has to be able to read it.
 
 services:
   speechkit-server:
     image: ghcr.io/kombifyio/speechkit-server:${IMAGE_TAG:-latest}
+    pull_policy: missing
+    build:
+      context: https://github.com/kombifyio/SpeechKit.git#${SOURCE_SHA:-main}
+      dockerfile: deploy/docker/Dockerfile.server
+      target: speechkit-server-selfhosted
+      args:
+        SOURCE_SHA: ${SOURCE_SHA:-}
+    command: ["--config=/etc/speechkit/${SPEECHKIT_CONFIG_FILE:+own-}config.toml"]
     environment:
-      # Required by the stock authenticated config; optional only for explicit loopback/dev auth_mode=none.
-      SPEECHKIT_SERVER_TOKEN: ${SPEECHKIT_SERVER_TOKEN:-}
-      # Homelab onboarding/smoke HTML. Hosted origin keeps this false.
+      SPEECHKIT_SERVER_TOKEN: ${SPEECHKIT_SERVER_TOKEN:?set SPEECHKIT_SERVER_TOKEN}
+      SPEECHKIT_SERVER_AUTH_MODE: ${SPEECHKIT_SERVER_AUTH_MODE:-bearer}
+      SPEECHKIT_SERVER_BEARER_ROLE: ${SPEECHKIT_SERVER_BEARER_ROLE:-admin}
+      SPEECHKIT_SELFHOSTED_DEFAULTS: ${SPEECHKIT_SELFHOSTED_DEFAULTS:-true}
+      SPEECHKIT_PUBLIC_URL: ${SPEECHKIT_PUBLIC_URL:-http://localhost:${SPEECHKIT_SERVER_PORT:-8080}}
+      # The setup page opens without signing in; saving on it needs the token.
+      # Set both to false when the port below leaves 127.0.0.1.
       SPEECHKIT_SERVER_OPERATOR_UI_PUBLIC: ${SPEECHKIT_SERVER_OPERATOR_UI_PUBLIC:-true}
-      # Optional — enables specific provider features.
-      # Opt-in BYOK Google Cloud STT/TTS and Gemini Live (never a default).
-      GOOGLE_AI_API_KEY: ${GOOGLE_AI_API_KEY:-}
-      SPEECHKIT_GOOGLE_STT_API_KEY: ${SPEECHKIT_GOOGLE_STT_API_KEY:-}
-      SPEECHKIT_GOOGLE_STT_CREDENTIALS_JSON: ${SPEECHKIT_GOOGLE_STT_CREDENTIALS_JSON:-}
-      GOOGLE_APPLICATION_CREDENTIALS: ${GOOGLE_APPLICATION_CREDENTIALS:-}
+      SPEECHKIT_SERVER_SETTINGS_WRITE: ${SPEECHKIT_SERVER_SETTINGS_WRITE:-true}
+      # Optional: your own provider keys. One key switches the server from the
+      # built-in speech model to the hosted providers you configure.
       DEEPGRAM_API_KEY: ${DEEPGRAM_API_KEY:-}
       ASSEMBLYAI_API_KEY: ${ASSEMBLYAI_API_KEY:-}
       OPENAI_API_KEY: ${OPENAI_API_KEY:-}
       GROQ_API_KEY: ${GROQ_API_KEY:-}
       HF_TOKEN: ${HF_TOKEN:-}
+      GOOGLE_AI_API_KEY: ${GOOGLE_AI_API_KEY:-}
+      SPEECHKIT_GOOGLE_STT_API_KEY: ${SPEECHKIT_GOOGLE_STT_API_KEY:-}
+      SPEECHKIT_GOOGLE_STT_CREDENTIALS_JSON: ${SPEECHKIT_GOOGLE_STT_CREDENTIALS_JSON:-}
+      GOOGLE_APPLICATION_CREDENTIALS: ${GOOGLE_APPLICATION_CREDENTIALS:-}
+      # Only for a configuration file that uses the edge login.
       EDGE_AUTH_SECRET: ${EDGE_AUTH_SECRET:-}
     volumes:
-      # Mount your own config.toml here. The reference config under
-      # deploy/config/server.example.toml is a good starting point —
-      # it's intentionally framework-neutral so external users don't
-      # inherit kombify-specific persona seeds.
-      - ./config/config.toml:/etc/speechkit/config.toml:ro
-      # Persistent volume for the whisper.cpp model files (~3 GB for
-      # large-v3). Skip this binding if you only use cloud STT.
+      - ${SPEECHKIT_CONFIG_FILE:-/dev/null}:/etc/speechkit/own-config.toml:ro
+      - speechkit-data:/var/lib/speechkit/data
       - speechkit-models:/var/lib/speechkit/models
     ports:
-      - "8080:8080"
+      - "${SPEECHKIT_BIND_ADDR:-127.0.0.1}:${SPEECHKIT_SERVER_PORT:-8080}:8080"
     restart: unless-stopped
-    healthcheck:
-      test: ["CMD", "curl", "-fsS", "http://localhost:8080/healthz"]
-      interval: 30s
-      timeout: 5s
-      retries: 3
-      start_period: 30s
-
-  # Postgres is optional — SQLite (the default) writes to a file
-  # inside the container and works fine for single-instance deploys.
-  # Uncomment to switch the persona store to Postgres:
-  #
-  # postgres:
-  #   image: postgres:17-alpine
-  #   environment:
-  #     POSTGRES_USER: speechkit
-  #     POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}
-  #     POSTGRES_DB: speechkit
-  #   volumes:
-  #     - speechkit-postgres:/var/lib/postgresql/data
-  #   ports:
-  #     - "5432:5432"
-  #   restart: unless-stopped
 
 volumes:
+  speechkit-data:
   speechkit-models:
-  # speechkit-postgres:

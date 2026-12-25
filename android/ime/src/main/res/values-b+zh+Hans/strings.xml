@@ -19,6 +19,10 @@
     <string name="speechkit_ime_error_generic">听写失败</string>
     <string name="speechkit_ime_error_not_configured">未配置服务器：请打开 SpeechKit 应用</string>
     <string name="speechkit_ime_error_mic_denied">麦克风权限被拒绝</string>
+    <string name="speechkit_ime_mic_title">允许使用麦克风</string>
+    <string name="speechkit_ime_mic_body">SpeechKit 会写下你说的话。只有在你听写或与 Voice Agent 对话时，它才会聆听。</string>
+    <string name="speechkit_ime_mic_allow">允许麦克风</string>
+    <string name="speechkit_ime_mic_settings">打开应用设置</string>
     <string name="speechkit_ime_error_limit">暂时已达到听写上限</string>
     <string name="speechkit_ime_error_outage">听写服务暂不可用，请稍后再试</string>
     <string name="speechkit_ime_error_right">此账户不包含听写功能</string>

@@ -98,12 +98,6 @@ func serverPublicRoutes() []middleware.PublicRoute {
 			middleware.PublicRoute{PathPrefix: "/assistant/", Methods: []string{http.MethodGet, http.MethodHead}},
 		)
 	}
-	if onboardingEnabled || assistantEnabled {
-		routes = append(routes,
-			middleware.PublicRoute{Path: "/v1/server/settings", Methods: []string{http.MethodGet, http.MethodHead}},
-			middleware.PublicRoute{Path: "/api/v1/server/settings", Methods: []string{http.MethodGet, http.MethodHead}},
-		)
-	}
 	if onboardingEnabled {
 		routes = append(routes,
 			middleware.PublicRoute{Path: "/v1/server/admin/session", Methods: []string{http.MethodPost}},
@@ -124,14 +118,39 @@ func serverAdminUIPaths() []string {
 	return []string{"/setup", "/setup/"}
 }
 
-func serverBootstrapAuthRoutes() []middleware.PublicRoute {
-	if !operatorUIPublic() {
+// serverOptionalIdentityRoutes lets the operator pages read the settings
+// snapshot: redacted for an anonymous caller, complete for one that sends the
+// server token. Writes always need credentials.
+func serverOptionalIdentityRoutes() []middleware.PublicRoute {
+	if !operatorUIPublic() ||
+		(!envBoolDefault(config.ServerOnboardingUIEnv, true) && !envBoolDefault(config.ServerAssistantUIEnv, true)) {
 		return nil
 	}
 	return []middleware.PublicRoute{
-		{Path: "/v1/server/settings", Methods: []string{http.MethodGet, http.MethodHead, http.MethodPatch}},
-		{Path: "/api/v1/server/settings", Methods: []string{http.MethodGet, http.MethodHead, http.MethodPatch}},
+		{Path: "/v1/server/settings", Methods: []string{http.MethodGet, http.MethodHead}},
+		{Path: "/api/v1/server/settings", Methods: []string{http.MethodGet, http.MethodHead}},
 	}
+}
+
+// serverOperatorOrigin refuses the operator pages under a foreign Host or
+// Origin wherever they, or everything else, answer without credentials.
+func serverOperatorOrigin(app *App) middleware.Middleware {
+	return middleware.OperatorOrigin(middleware.OperatorOriginOptions{
+		Enabled: func() bool {
+			mode := strings.ToLower(strings.TrimSpace(app.AuthState.Mode()))
+			return operatorUIPublic() || mode == "" || mode == string(middleware.AuthModeNone)
+		},
+		Operator: func(path string) bool {
+			path = strings.TrimPrefix(path, "/api")
+			return path == "/" || path == "/setup" || path == "/setup/" ||
+				path == "/assistant" || strings.HasPrefix(path, "/assistant/") ||
+				strings.HasPrefix(path, "/v1/server/")
+		},
+		OwnURLs: func() []string {
+			server := app.Cfg.Server
+			return append([]string{server.PublicURL, server.PublicBaseURL, server.Discovery.AdvertiseURL}, server.CORSAllowedOrigins...)
+		},
+	})
 }
 
 func registerTestUI(app *App) {

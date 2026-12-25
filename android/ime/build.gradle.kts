@@ -63,15 +63,18 @@ dependencies {
     testImplementation(libs.junit4)
 }
 
-// Renders only when asked: -PscreenCatalogDir=<dir> [-PscreenCatalogOnly=<id,...>].
+// Renders only when asked: -PscreenCatalogDir=<dir> [-PscreenCatalogOnly=<id,...>]
+// [-PscreenCatalogQualifiers=<resource qualifiers of the language>].
 val screenCatalogDir = providers.gradleProperty("screenCatalogDir")
 val screenCatalogOnly = providers.gradleProperty("screenCatalogOnly").orElse("")
+val screenCatalogQualifiers = providers.gradleProperty("screenCatalogQualifiers").orElse("")
 tasks.withType<Test>().configureEach {
     onlyIf { screenCatalogDir.isPresent }
     if (screenCatalogDir.isPresent) {
         filter.includeTestsMatching("io.kombify.speechkit.ime.catalog.*")
         systemProperty("screenCatalog.dir", file(screenCatalogDir.get()).absolutePath)
         systemProperty("screenCatalog.only", screenCatalogOnly.get())
+        systemProperty("screenCatalog.qualifiers", screenCatalogQualifiers.get())
         systemProperty("roborazzi.test.record", "true")
         systemProperty("robolectric.pixelCopyRenderMode", "hardware")
         outputs.upToDateWhen { false }

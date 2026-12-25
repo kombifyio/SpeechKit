@@ -59,6 +59,10 @@ func (p *Provider) buildSettings(cfg live.LiveConfig) map[string]any {
 
 	return map[string]any{
 		"type": "Settings",
+		// Deepgram documents the training opt-out for the Voice Agent API as
+		// a top-level Settings field beside type/audio/agent; customer audio
+		// and prompt text must never enter model training.
+		"mip_opt_out": true,
 		"audio": map[string]any{
 			"input": map[string]any{
 				"encoding":    "linear16",

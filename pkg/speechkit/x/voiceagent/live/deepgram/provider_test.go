@@ -201,7 +201,7 @@ func TestDeepgramBuildSettingsManagedThink(t *testing.T) {
 	// and blocking client tools omit endpoint/client_side while setting defer_until_eot.
 	p := &Provider{}
 	p.ConfigureThink("anthropic", "claude-haiku", "", "")
-	think := deepgramThinkFromSettings(t, p.buildSettings(live.LiveConfig{
+	settings := p.buildSettings(live.LiveConfig{
 		Tools: []live.ToolDefinition{{
 			Name:        "ask_companion",
 			Description: "Ask Companion",
@@ -210,7 +210,11 @@ func TestDeepgramBuildSettingsManagedThink(t *testing.T) {
 				"type": "object",
 			},
 		}},
-	}))
+	})
+	if settings["mip_opt_out"] != true {
+		t.Errorf("Settings must carry mip_opt_out=true (Deepgram Voice Agent training opt-out): %#v", settings["mip_opt_out"])
+	}
+	think := deepgramThinkFromSettings(t, settings)
 	provider := think["provider"].(map[string]any)
 	if provider["type"] != "anthropic" || provider["model"] != "claude-haiku" {
 		t.Errorf("configured managed think mismatch: %#v", provider)

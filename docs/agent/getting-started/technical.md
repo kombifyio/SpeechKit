@@ -26,15 +26,18 @@ This guide is for engineers setting up SpeechKit directly.
 Stable:
 
 ```sh
-curl -fsSL https://speechkit.cc/install-server.sh | sh
+curl -fsSL https://speechkit.cc/install-server.sh | sudo sh
 ```
 
 The installer writes:
 
 - `docker-compose.yml`
-- `config.toml`
 - `.env`
-- a persistent `data/` directory
+
+Data and models live in Docker volumes. The speech model is inside the image,
+so Dictation works without an account or a provider key; `--assistant` adds a
+local language model and speech output. When it is done, the installer prints
+the address of the setup page.
 
 Default install directory: `/opt/speechkit`.
 

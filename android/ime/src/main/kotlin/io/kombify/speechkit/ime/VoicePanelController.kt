@@ -134,6 +134,13 @@ class VoicePanelController(
     private var policyListener: java.io.Closeable? = null
     private var hasSpokenInSegment = false
     private var finishWhenOpen = false
+
+    /**
+     * The speech of a press whose session never opened. [retry] sends it with
+     * the next session, so an unreachable server costs a tap and not the words.
+     * In memory only; a new press, another field or a closed panel drops it.
+     */
+    private var unsentSpeech: List<ByteArray> = emptyList()
     private var lastActivityAtMs = 0L
     private var lastDraftText = ""
     private var editorDraftText = ""
@@ -159,6 +166,7 @@ class VoicePanelController(
     // ---- VoiceInputHost ----------------------------------------------------
 
     override fun showPanel(inputConnection: InputConnection, editorInfo: EditorInfo) {
+        unsentSpeech = emptyList()
         policyListener?.close()
         policyListener = io.kombify.speechkit.net.NetworkUseGuard.listen {
             val jobs = listOfNotNull(captureJob, eventsJob)
@@ -186,6 +194,7 @@ class VoicePanelController(
     /** Abandon a gesture without finalizing or transmitting the buffered segment. */
     fun cancelAndDiscard() {
         policyListener?.close(); policyListener = null
+        unsentSpeech = emptyList()
         abandonActiveSegment()
         inputConnection = null
         releaseSession()
@@ -243,9 +252,13 @@ class VoicePanelController(
         }
     }
 
-    /** One-tap retry from the error chip. */
+    /** One-tap retry from the error chip: continues with the speech the failed press already recorded. */
     fun retry() {
-        if (state.value is VoicePanelState.Error) beginDictation()
+        if (state.value !is VoicePanelState.Error) return
+        val unsent = unsentSpeech
+        beginDictation(unsent)
+        // The permission dialog comes back through onMicPermissionResult.
+        if (state.value is VoicePanelState.NeedsMicPermission) unsentSpeech = unsent
     }
 
     /**
@@ -274,7 +287,7 @@ class VoicePanelController(
     fun onMicPermissionResult(granted: Boolean) {
         if (state.value != VoicePanelState.NeedsMicPermission) return
         if (granted) {
-            startDictation()
+            startDictation(unsentSpeech)
         } else {
             _state.value = VoicePanelState.Error(
                 code = ERROR_MIC_DENIED,
@@ -303,27 +316,29 @@ class VoicePanelController(
 
     // ---- FSM internals -----------------------------------------------------
 
-    private fun beginDictation() {
+    private fun beginDictation(resume: List<ByteArray> = emptyList()) {
         if (inputConnection == null) return
+        unsentSpeech = emptyList()
         if (!micPermission.isGranted()) {
             _state.value = VoicePanelState.NeedsMicPermission
             micPermission.request()
             return
         }
-        startDictation()
+        startDictation(resume)
     }
 
-    private fun startDictation() {
+    private fun startDictation(resume: List<ByteArray>) {
+        unsentSpeech = emptyList()
         armTarget()
         _state.value = VoicePanelState.Connecting
         // Capture is the primitive (golden rule 1): the microphone opens on the
         // press, and its frames wait until the session that takes them has
         // started, also while a bearer is renewed or the hosted mint answers.
-        hasSpokenInSegment = false
+        hasSpokenInSegment = resume.isNotEmpty()
         finishWhenOpen = false
         lastActivityAtMs = SystemClock.elapsedRealtime()
         openingJob?.cancel()
-        val held = startHeldCapture()
+        val held = startHeldCapture(resume)
         val capture = captureJob
         openingJob = scope.launch {
             val options = DictationSegmentOptions(language = _language.value)
@@ -367,12 +382,12 @@ class VoicePanelController(
                     return@launch
                 }
 
-            // The system recognizer records the microphone itself and takes no
-            // PCM: release ours before it starts (the held frames cannot reach it).
+            // A system recognizer that cannot read our recording (below API 33)
+            // listens itself: release the microphone before it starts.
             if (open.capturesOwnAudio) {
                 capture?.cancelAndJoin()
                 if (captureJob === capture) captureJob = null
-                VoiceLog.i(VoiceLog.AUDIO, "voice panel released ${held.release()} to the system recognizer")
+                VoiceLog.i(VoiceLog.AUDIO, "voice panel released ${held.release().size} frames to the system recognizer")
                 if (finishWhenOpen) {
                     // The person stopped before the recognizer could listen, and it
                     // takes no recorded audio: say so instead of an empty result.
@@ -550,17 +565,19 @@ class VoicePanelController(
         /** What is held right now: the one number that says the opening words travelled. */
         fun summary(): String = "${frames.size} frames/${bytes} bytes"
 
-        /** Ends the hold without a sink; returns what was dropped. */
-        suspend fun release(): String = lock.withLock {
-            val dropped = summary()
+        /** Ends the hold without a sink; returns what it held. */
+        suspend fun release(): List<ByteArray> = lock.withLock {
+            val released = frames.toList()
             frames.clear()
             bytes = 0
-            dropped
+            released
         }
     }
 
-    private fun startHeldCapture(): HeldCapture {
+    private fun startHeldCapture(resume: List<ByteArray>): HeldCapture {
         val held = HeldCapture()
+        held.frames += resume
+        held.bytes = resume.sumOf { it.size }
         captureJob?.cancel()
         captureJob = scope.launch {
             runCatching {
@@ -610,15 +627,18 @@ class VoicePanelController(
         VoiceLog.i(VoiceLog.AUDIO, "voice panel replayed $replayed spoken before the session opened")
     }
 
-    /** Ends a capture whose session never started; a newer press keeps its own. */
+    /** Ends a capture whose session never started and keeps its speech for [retry]; a newer press keeps its own. */
     private suspend fun stopHeldCapture(capture: Job?, held: HeldCapture) {
-        if (capture == null) return
-        capture.cancel()
-        if (captureJob === capture) {
+        val current = capture != null && captureJob === capture
+        capture?.cancel()
+        if (current) {
             captureJob = null
             _inputLevel.value = 0f
         }
-        VoiceLog.i(VoiceLog.AUDIO, "voice panel dropped ${held.release()}: the segment never started")
+        val frames = held.release()
+        // captureJob is null when the person already stopped (finishWhileConnecting).
+        if (hasSpokenInSegment && (current || captureJob == null)) unsentSpeech = frames
+        VoiceLog.i(VoiceLog.AUDIO, "voice panel kept ${unsentSpeech.size} of ${frames.size} frames: the segment never started")
     }
 
     /**

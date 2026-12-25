@@ -457,6 +457,28 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/account/data-export": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Everything the server holds about the signed-in person
+         * @description One JSON document with every row and recorded file of the caller, for
+         *     the person themselves only. What does not fit into the document is
+         *     named in it.
+         */
+        get: operations["exportAccountData"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/transcripts": {
         parameters: {
             query?: never;
@@ -2442,6 +2464,15 @@ export interface components {
                 "application/json": components["schemas"]["Error"];
             };
         };
+        /** @description The selected scope is not one the caller may read or change (`scope_not_permitted`). A caller without role=admin may select only unkeyed `builtin` and `app`, its own `user` scope (scope_key is its user id) and the `org` scope of the organization it acts in. */
+        ScopeNotPermitted: {
+            headers: {
+                [name: string]: unknown;
+            };
+            content: {
+                "application/json": components["schemas"]["Error"];
+            };
+        };
         /** @description Caller's identity does not have role=admin. */
         AdminRequired: {
             headers: {
@@ -2940,6 +2971,9 @@ export interface operations {
         parameters: {
             query?: {
                 language?: string;
+                scope?: "builtin" | "app" | "install" | "org" | "workspace" | "user" | "session";
+                /** @description Identifies the scope instance. Required whenever `scope` names a keyed scope (`install`, `org`, `workspace`, `user`, `session`); omit it entirely for `builtin` and `app`. An empty value is not the same as omitting it and is rejected. A caller without role=admin may name only its own user id or the organization it acts in. */
+                scope_key?: string;
             };
             header?: never;
             path?: never;
@@ -2956,14 +2990,16 @@ export interface operations {
                     "application/json": components["schemas"]["WordsResponse"];
                 };
             };
+            400: components["responses"]["BadRequest"];
             401: components["responses"]["Unauthenticated"];
+            403: components["responses"]["ScopeNotPermitted"];
         };
     };
     replaceWords: {
         parameters: {
             query?: {
                 scope?: "builtin" | "app" | "install" | "org" | "workspace" | "user" | "session";
-                /** @description Identifies the scope instance. Required whenever `scope` names a keyed scope (`install`, `org`, `workspace`, `user`, `session`); omit it entirely for `builtin` and `app`. An empty value is not the same as omitting it and is rejected. */
+                /** @description Identifies the scope instance. Required whenever `scope` names a keyed scope (`install`, `org`, `workspace`, `user`, `session`); omit it entirely for `builtin` and `app`. An empty value is not the same as omitting it and is rejected. A caller without role=admin may name only its own user id or the organization it acts in. */
                 scope_key?: string;
                 source?: string;
             };
@@ -2995,7 +3031,7 @@ export interface operations {
                 language?: string;
                 stage?: string;
                 scope?: "builtin" | "app" | "install" | "org" | "workspace" | "user" | "session";
-                /** @description Identifies the scope instance. Required whenever `scope` names a keyed scope (`install`, `org`, `workspace`, `user`, `session`); omit it entirely for `builtin` and `app`. An empty value is not the same as omitting it and is rejected. */
+                /** @description Identifies the scope instance. Required whenever `scope` names a keyed scope (`install`, `org`, `workspace`, `user`, `session`); omit it entirely for `builtin` and `app`. An empty value is not the same as omitting it and is rejected. A caller without role=admin may name only its own user id or the organization it acts in. */
                 scope_key?: string;
                 source?: string;
             };
@@ -3016,13 +3052,14 @@ export interface operations {
             };
             400: components["responses"]["BadRequest"];
             401: components["responses"]["Unauthenticated"];
+            403: components["responses"]["ScopeNotPermitted"];
         };
     };
     replaceReplacements: {
         parameters: {
             query?: {
                 scope?: "builtin" | "app" | "install" | "org" | "workspace" | "user" | "session";
-                /** @description Identifies the scope instance. Required whenever `scope` names a keyed scope (`install`, `org`, `workspace`, `user`, `session`); omit it entirely for `builtin` and `app`. An empty value is not the same as omitting it and is rejected. */
+                /** @description Identifies the scope instance. Required whenever `scope` names a keyed scope (`install`, `org`, `workspace`, `user`, `session`); omit it entirely for `builtin` and `app`. An empty value is not the same as omitting it and is rejected. A caller without role=admin may name only its own user id or the organization it acts in. */
                 scope_key?: string;
                 source?: string;
             };
@@ -3053,7 +3090,7 @@ export interface operations {
             query?: {
                 language?: string;
                 scope?: "builtin" | "app" | "install" | "org" | "workspace" | "user" | "session";
-                /** @description Identifies the scope instance. Required whenever `scope` names a keyed scope (`install`, `org`, `workspace`, `user`, `session`); omit it entirely for `builtin` and `app`. An empty value is not the same as omitting it and is rejected. */
+                /** @description Identifies the scope instance. Required whenever `scope` names a keyed scope (`install`, `org`, `workspace`, `user`, `session`); omit it entirely for `builtin` and `app`. An empty value is not the same as omitting it and is rejected. A caller without role=admin may name only its own user id or the organization it acts in. */
                 scope_key?: string;
                 source?: string;
             };
@@ -3074,6 +3111,7 @@ export interface operations {
             };
             400: components["responses"]["BadRequest"];
             401: components["responses"]["Unauthenticated"];
+            403: components["responses"]["ScopeNotPermitted"];
         };
     };
     replaceVocabulary: {
@@ -3105,7 +3143,7 @@ export interface operations {
         parameters: {
             query?: {
                 scope?: "builtin" | "app" | "install" | "org" | "workspace" | "user" | "session";
-                /** @description Identifies the scope instance. Required whenever `scope` names a keyed scope (`install`, `org`, `workspace`, `user`, `session`); omit it entirely for `builtin` and `app`. An empty value is not the same as omitting it and is rejected. */
+                /** @description Identifies the scope instance. Required whenever `scope` names a keyed scope (`install`, `org`, `workspace`, `user`, `session`); omit it entirely for `builtin` and `app`. An empty value is not the same as omitting it and is rejected. A caller without role=admin may name only its own user id or the organization it acts in. */
                 scope_key?: string;
                 source?: string;
             };
@@ -3125,13 +3163,14 @@ export interface operations {
                 };
             };
             400: components["responses"]["BadRequest"];
+            403: components["responses"]["ScopeNotPermitted"];
         };
     };
     replaceLexicons: {
         parameters: {
             query?: {
                 scope?: "builtin" | "app" | "install" | "org" | "workspace" | "user" | "session";
-                /** @description Identifies the scope instance. Required whenever `scope` names a keyed scope (`install`, `org`, `workspace`, `user`, `session`); omit it entirely for `builtin` and `app`. An empty value is not the same as omitting it and is rejected. */
+                /** @description Identifies the scope instance. Required whenever `scope` names a keyed scope (`install`, `org`, `workspace`, `user`, `session`); omit it entirely for `builtin` and `app`. An empty value is not the same as omitting it and is rejected. A caller without role=admin may name only its own user id or the organization it acts in. */
                 scope_key?: string;
                 source?: string;
             };
@@ -3161,7 +3200,7 @@ export interface operations {
         parameters: {
             query?: {
                 scope?: "builtin" | "app" | "install" | "org" | "workspace" | "user" | "session";
-                /** @description Identifies the scope instance. Required whenever `scope` names a keyed scope (`install`, `org`, `workspace`, `user`, `session`); omit it entirely for `builtin` and `app`. An empty value is not the same as omitting it and is rejected. */
+                /** @description Identifies the scope instance. Required whenever `scope` names a keyed scope (`install`, `org`, `workspace`, `user`, `session`); omit it entirely for `builtin` and `app`. An empty value is not the same as omitting it and is rejected. A caller without role=admin may name only its own user id or the organization it acts in. */
                 scope_key?: string;
                 source?: string;
             };
@@ -3181,13 +3220,14 @@ export interface operations {
                 };
             };
             400: components["responses"]["BadRequest"];
+            403: components["responses"]["ScopeNotPermitted"];
         };
     };
     replaceRulesets: {
         parameters: {
             query?: {
                 scope?: "builtin" | "app" | "install" | "org" | "workspace" | "user" | "session";
-                /** @description Identifies the scope instance. Required whenever `scope` names a keyed scope (`install`, `org`, `workspace`, `user`, `session`); omit it entirely for `builtin` and `app`. An empty value is not the same as omitting it and is rejected. */
+                /** @description Identifies the scope instance. Required whenever `scope` names a keyed scope (`install`, `org`, `workspace`, `user`, `session`); omit it entirely for `builtin` and `app`. An empty value is not the same as omitting it and is rejected. A caller without role=admin may name only its own user id or the organization it acts in. */
                 scope_key?: string;
                 source?: string;
             };
@@ -3217,7 +3257,7 @@ export interface operations {
         parameters: {
             query?: {
                 scope?: "builtin" | "app" | "install" | "org" | "workspace" | "user" | "session";
-                /** @description Identifies the scope instance. Required whenever `scope` names a keyed scope (`install`, `org`, `workspace`, `user`, `session`); omit it entirely for `builtin` and `app`. An empty value is not the same as omitting it and is rejected. */
+                /** @description Identifies the scope instance. Required whenever `scope` names a keyed scope (`install`, `org`, `workspace`, `user`, `session`); omit it entirely for `builtin` and `app`. An empty value is not the same as omitting it and is rejected. A caller without role=admin may name only its own user id or the organization it acts in. */
                 scope_key?: string;
             };
             header?: never;
@@ -3236,13 +3276,14 @@ export interface operations {
                 };
             };
             400: components["responses"]["BadRequest"];
+            403: components["responses"]["ScopeNotPermitted"];
         };
     };
     importCustomizationPack: {
         parameters: {
             query?: {
                 scope?: "builtin" | "app" | "install" | "org" | "workspace" | "user" | "session";
-                /** @description Identifies the scope instance. Required whenever `scope` names a keyed scope (`install`, `org`, `workspace`, `user`, `session`); omit it entirely for `builtin` and `app`. An empty value is not the same as omitting it and is rejected. */
+                /** @description Identifies the scope instance. Required whenever `scope` names a keyed scope (`install`, `org`, `workspace`, `user`, `session`); omit it entirely for `builtin` and `app`. An empty value is not the same as omitting it and is rejected. A caller without role=admin may name only its own user id or the organization it acts in. */
                 scope_key?: string;
                 source?: string;
             };
@@ -3309,6 +3350,53 @@ export interface operations {
                 };
             };
             404: components["responses"]["NotFound"];
+        };
+    };
+    exportAccountData: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The person's data. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        /** @constant */
+                        schema: "kombify.speechkit.account-data/v1";
+                        /** Format: date-time */
+                        created_at: string;
+                        tables: {
+                            table?: string;
+                            total?: number;
+                            rows?: Record<string, never>[];
+                        }[];
+                        files: {
+                            table?: string;
+                            row_id?: string;
+                            mime_type?: string;
+                            byte_size?: number;
+                            content_base64?: string;
+                            not_included?: string;
+                        }[];
+                        not_included: {
+                            table?: string;
+                            rows?: number;
+                            reason?: string;
+                        }[];
+                        complete: boolean;
+                    };
+                };
+            };
+            401: components["responses"]["Unauthenticated"];
+            403: components["responses"]["AdminRequired"];
+            503: components["responses"]["ProviderUnavailable"];
         };
     };
     listTranscripts: {

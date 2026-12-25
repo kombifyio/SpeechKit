@@ -44,6 +44,11 @@ type Identity struct {
 // Known reports whether the hardware board is established.
 func (id Identity) Known() bool { return id.Board != "" }
 
+// silent reports that neither a known application nor the ROM loader answered.
+func (id Identity) silent() bool {
+	return id.MAC == "" && id.Board == "" && id.ImageBoard == ""
+}
+
 var keyValue = regexp.MustCompile(`([a-z_]+)=(\S+)`)
 
 func fields(line, after string) map[string]string {

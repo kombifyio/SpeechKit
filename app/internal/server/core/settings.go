@@ -38,6 +38,9 @@ func registerServerSettings(app *App) {
 		snapshot := serverSettingsSnapshot(app)
 		if !serverSettingsFullAccess(r) {
 			snapshot = serverSettingsBootstrapSnapshot(snapshot)
+			if runtime, ok := snapshot["runtime"].(map[string]any); ok && !serverSettingsWriteAllowed(r, app) {
+				runtime["token_required"] = true
+			}
 		}
 		_ = json.NewEncoder(w).Encode(snapshot)
 	})
@@ -55,16 +58,6 @@ func handleServerSettingsPatch(w http.ResponseWriter, r *http.Request, app *App)
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
-	if !serverSettingsBootstrapWriteAllowed(app) && !serverSettingsAdminAccess(r) {
-		w.WriteHeader(http.StatusForbidden)
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"error": map[string]any{
-				"code":    "admin_required",
-				"message": "server settings writes require an admin identity after bootstrap",
-			},
-		})
-		return
-	}
 	if !envBool(config.ServerSettingsWriteEnv) {
 		w.WriteHeader(http.StatusForbidden)
 		_ = json.NewEncoder(w).Encode(map[string]any{
@@ -206,7 +199,10 @@ func serverSettingsSnapshot(app *App) map[string]any {
 	if app.STTRouter != nil {
 		providers = app.STTRouter.AvailableProviders()
 	}
-	overall, components, uptime := app.Health.Snapshot()
+	_, components, uptime := app.Health.Snapshot()
+	// The same verdict as /readyz: an optional part nobody set up does not make
+	// a server that dictates "unavailable".
+	overall, _, _ := app.Health.ReadinessSnapshot()
 	active := activeServerModelSettings(cfg)
 	desired := active
 	settingsPath := config.ServerSettingsPath(cfg)
@@ -344,17 +340,22 @@ func serverSettingsFullAccess(r *http.Request) bool {
 	}
 }
 
+// serverSettingsWriteAllowed admits an admin always and, until the first setup
+// is finished, whoever holds the server token. A request without an identity
+// is refused; auth_mode "none" gives every caller the "none" identity.
 func serverSettingsWriteAllowed(r *http.Request, app *App) bool {
-	if r != nil {
-		id := middleware.IdentityFromContext(r.Context())
-		if id.Source == "admin_session" || strings.EqualFold(strings.TrimSpace(id.Role), "admin") {
-			return true
-		}
-		if id.Source != "" && id.Source != "none" {
-			return false
-		}
+	if r == nil {
+		return false
 	}
-	return serverSettingsBootstrapWriteAllowed(app)
+	if serverSettingsAdminAccess(r) {
+		return true
+	}
+	switch middleware.IdentityFromContext(r.Context()).Source {
+	case "bearer", "none":
+		return serverSettingsBootstrapWriteAllowed(app)
+	default:
+		return false
+	}
 }
 
 func serverSettingsBootstrapSnapshot(full map[string]any) map[string]any {
@@ -369,6 +370,13 @@ func serverSettingsBootstrapSnapshot(full map[string]any) map[string]any {
 			out["editable"] = map[string]any{
 				"desired": serverSettingsBootstrapDesired(desired),
 			}
+		}
+	}
+	// Only whether a token exists: without it the setup page takes the
+	// installer's token for missing and replaces it.
+	if auth, ok := full["auth"].(map[string]any); ok {
+		out["auth"] = map[string]any{
+			"bearer_token_set": auth["bearer_token_set"],
 		}
 	}
 	if runtime, ok := full["runtime"].(map[string]any); ok {

@@ -62,6 +62,10 @@ type Config struct {
 	// Conversation is an optional host-bound capability; the remote agent's
 	// ordinary tool loop owns mode changes and canonical history selection.
 	Conversation *ConversationSession
+	// TimeZone is the user's IANA zone (e.g. "Europe/Berlin"). It is sent in
+	// the request metadata so the agent reads "tomorrow at ten" as the user
+	// means it. Empty sends none.
+	TimeZone string
 }
 
 // Agent implements [cascaded.Agent] by forwarding each utterance to a
@@ -77,6 +81,7 @@ type Agent struct {
 	headers                HeaderProvider
 	turnTimeout            time.Duration
 	conversation           *ConversationSession
+	timeZone               string
 	conversationTurn       chan struct{}
 	speechWaiter           chan struct{}
 	panelRequests          map[string]struct{}
@@ -134,6 +139,7 @@ func New(config Config) (*Agent, error) {
 		headers:          config.Headers,
 		turnTimeout:      turnTimeout,
 		conversation:     config.Conversation,
+		timeZone:         strings.TrimSpace(config.TimeZone),
 		panelRequests:    make(map[string]struct{}),
 		conversationTurn: make(chan struct{}, 1),
 		speechWaiter:     make(chan struct{}, 1),
@@ -225,6 +231,9 @@ func (a *Agent) streamTurn(ctx context.Context, input cascaded.AgentInput, turnI
 	}
 	sessionID := a.sessionID
 	speechkit := map[string]any{"targetAgentId": a.targetAgentID, "sessionId": sessionID, "locale": input.Locale}
+	if a.timeZone != "" {
+		speechkit["timeZone"] = a.timeZone
+	}
 	if a.conversation != nil {
 		capability := a.conversation.Snapshot()
 		if command != nil {

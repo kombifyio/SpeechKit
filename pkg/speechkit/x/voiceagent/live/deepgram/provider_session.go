@@ -13,11 +13,12 @@ import (
 	"github.com/kombifyio/SpeechKit/pkg/speechkit/voiceagent/live"
 )
 
-// agentURL is the Voice Agent endpoint of a session. Under the EU data profile
-// it is the EU endpoint, where Deepgram routes its managed OpenAI and Google
-// think models through their EU infrastructure. Other managed think providers
-// have no EU route there, and a bring-your-own think endpoint has no regional
-// guarantee, so such a session is refused.
+// agentURL is the Voice Agent endpoint of a session: the EU endpoint for every
+// account. Under the EU data profile the think model must stay in the EU too:
+// Deepgram routes its managed OpenAI and Google think models through their EU
+// infrastructure there, other managed think providers have no EU route, and a
+// bring-your-own think endpoint has no regional guarantee, so such a session
+// is refused.
 func (p *Provider) agentURL(ctx context.Context) (string, error) {
 	if !netsec.DataProfileEU(ctx) {
 		return deepgramAgentURL, nil
@@ -35,7 +36,7 @@ func (p *Provider) agentURL(ctx context.Context) (string, error) {
 	if !DeepgramEUThinkProvider(route.provider) {
 		return "", fmt.Errorf("think provider %q has no EU route", route.provider)
 	}
-	return deepgramAgentEUURL, nil
+	return deepgramAgentURL, nil
 }
 
 // DeepgramEUThinkProvider reports whether Deepgram serves a managed think

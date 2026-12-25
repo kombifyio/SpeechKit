@@ -4,9 +4,11 @@ import android.Manifest
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.provider.Settings
 import android.view.ViewTreeObserver
 import android.view.inputmethod.InputMethodManager
+import androidx.activity.compose.LocalActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.core.animateFloatAsState
@@ -70,6 +72,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import io.kombify.speechkit.R
 import io.kombify.speechkit.app.keyboard.KeyboardStripPreferences
+import io.kombify.speechkit.ime.MicPermissionRefusal
 
 private const val TOTAL_ONBOARDING_STEPS = 5
 
@@ -385,9 +388,14 @@ private fun MicrophonePermissionStep(
     onNext: () -> Unit,
 ) {
     val context = LocalContext.current
+    val activity = LocalActivity.current
     var micGranted by remember { mutableStateOf(hasMicPermission(context)) }
+    var micBlocked by remember { mutableStateOf(false) }
     val launcher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         micGranted = granted || hasMicPermission(context)
+        // Android shows no prompt any more after a second refusal; only the app's
+        // settings page can still allow it.
+        micBlocked = activity != null && MicPermissionRefusal.record(activity, micGranted)
     }
 
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -442,12 +450,28 @@ private fun MicrophonePermissionStep(
             }
             if (!micGranted) {
                 Button(
-                    onClick = { launcher.launch(Manifest.permission.RECORD_AUDIO) },
+                    onClick = {
+                        if (micBlocked) {
+                            context.startActivity(
+                                Intent(
+                                    Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                                    Uri.fromParts("package", context.packageName, null),
+                                ),
+                            )
+                        } else {
+                            activity?.let(MicPermissionRefusal::asking)
+                            launcher.launch(Manifest.permission.RECORD_AUDIO)
+                        }
+                    },
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(start = 16.dp, end = 16.dp, bottom = 16.dp),
                 ) {
-                    Text(stringResource(R.string.onboarding_mic_action))
+                    Text(
+                        stringResource(
+                            if (micBlocked) R.string.onboarding_mic_settings else R.string.onboarding_mic_action,
+                        ),
+                    )
                 }
             }
         }

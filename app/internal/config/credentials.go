@@ -465,7 +465,7 @@ func defaultManagedHuggingFaceForModule() bool {
 // provider, the Google service-account JSON and application-default
 // credentials, and the Deepgram think-leg key when one is configured. It is
 // the single list behind the local-only checks (deployment status,
-// scripts/install-server.sh --strict-local-only and the install-E2E gates),
+// scripts/install-server.sh --print-cloud-credential-env),
 // so a provider added here is covered by all of them. Names honour the
 // config's *_env overrides; duplicates are removed and order is stable.
 func CloudCredentialEnvNames(cfg *Config) []string {

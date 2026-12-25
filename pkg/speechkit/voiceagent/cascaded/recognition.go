@@ -67,6 +67,12 @@ const (
 	// recognitionFinishTimeout bounds how long the end of a turn waits for the
 	// recogniser's tail before the batch recogniser takes over.
 	recognitionFinishTimeout = 1500 * time.Millisecond
+	// recognitionBehindMs is the unheard audio from which the end of a turn goes to the batch recogniser at once. A
+	// turn can reach the recogniser in one burst (the speech a device held while the session opened), and a
+	// streaming recogniser hears hardly faster than people speak: nova-3 works through 1.2 s of audio per second
+	// (measured: 3 s at once and 3 s live, finished 1.9 s after the end; 5 s and 1 s, 3.9 s; all live, 0.25 s). The
+	// batch recogniser has the whole turn in about 1 s, so waiting for a stream this far behind only adds the wait.
+	recognitionBehindMs = 1000
 	// recognitionQueueChunks bounds the audio queued for a recognition that is
 	// still connecting or slow; an overflow gives the turn to the batch path.
 	recognitionQueueChunks = 1024
@@ -114,6 +120,18 @@ type liveTurn struct {
 	// after it, the whole utterance). A streaming recogniser works through a burst at least as fast as it lasts.
 	queued   int
 	caughtUp time.Time
+	fed      int       // all audio given to the recognition (bytes)
+	opened   time.Time // when the recogniser began to hear it
+}
+
+// behindMs is about how much of the turn's audio the recogniser has not heard yet.
+func (t *liveTurn) behindMs() int64 {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.opened.IsZero() {
+		return int64(t.fed / 32) // 32 bytes per millisecond
+	}
+	return int64(t.fed/32) - time.Since(t.opened).Milliseconds()*6/5
 }
 
 func (t *liveTurn) fail() {
@@ -130,7 +148,7 @@ func (p *Provider) startLiveTurnLocked(ctx context.Context, preRoll []byte) {
 	turn := &liveTurn{chunks: make(chan liveChunk, recognitionQueueChunks), worker: make(chan struct{}), cancel: cancel}
 	if len(preRoll) > 0 {
 		turn.chunks <- liveChunk{pcm: preRoll}
-		turn.queued = len(preRoll)
+		turn.queued, turn.fed = len(preRoll), len(preRoll)
 	}
 	opts := RecognitionOptions{Locale: p.locale, Keyterms: p.keyterms, Prompt: p.prompt}
 	if complete := p.complete; complete != nil {
@@ -145,16 +163,10 @@ func (p *Provider) startLiveTurnLocked(ctx context.Context, preRoll []byte) {
 			turn.mu.Lock()
 			flushed := turn.flushed && turn.flushes == 1
 			turn.mu.Unlock()
-			if !flushed {
+			if !flushed || heard == "" {
 				return false
 			}
-			text := heard
-			if normalize != nil {
-				if normalized := strings.TrimSpace(normalize(text)); normalized != "" {
-					text = normalized
-				}
-			}
-			if !complete(text, locale) {
+			if !complete(normalizedWords(normalize, heard), locale) {
 				return false
 			}
 			turn.mu.Lock()
@@ -184,7 +196,7 @@ func (p *Provider) startLiveTurnLocked(ctx context.Context, preRoll []byte) {
 		}
 		flusher, _ := rec.(RecognitionFlusher)
 		turn.mu.Lock()
-		turn.rec = rec
+		turn.rec, turn.opened = rec, time.Now()
 		if flusher != nil {
 			turn.caughtUp = time.Now().Add(time.Duration(turn.queued/32) * time.Millisecond) // 32 bytes per millisecond
 		}
@@ -217,7 +229,7 @@ func (p *Provider) startLiveTurnLocked(ctx context.Context, preRoll []byte) {
 // feedLiveTurnLocked adds a chunk to the turn's recognition, starting it at the
 // first voiced chunk. Called with p.mu held, after the chunk joined p.buffer.
 func (p *Provider) feedLiveTurnLocked(ctx context.Context, chunk []byte, voiced bool) {
-	if p.recognizer == nil || p.speaker.WantsDiarization() || p.speaker.Enabled {
+	if p.recognizer == nil || p.wake != nil || p.speaker.WantsDiarization() || p.speaker.Enabled {
 		return
 	}
 	if p.liveTurn == nil {
@@ -225,21 +237,20 @@ func (p *Provider) feedLiveTurnLocked(ctx context.Context, chunk []byte, voiced 
 			return
 		}
 		keep := recognitionPreRollMs * 32 // 16 kHz mono signed 16-bit: 32 bytes per millisecond
-		start := len(p.buffer) - len(chunk) - keep
-		if start < 0 {
-			start = 0
-		}
+		start := max(0, min(len(p.buffer)-len(chunk), p.heardFrom)-keep)
+		p.liveFrom = start
 		p.startLiveTurnLocked(ctx, append([]byte(nil), p.buffer[start:]...))
 		return
 	}
+	p.liveTurn.mu.Lock()
+	p.liveTurn.fed += len(chunk)
 	if voiced || p.liveTurn.judged {
-		p.liveTurn.mu.Lock()
 		if voiced {
 			p.liveTurn.endHeard, p.liveTurn.flushed, p.liveTurn.said = false, false, ""
 		}
 		p.liveTurn.queued += len(chunk) // counted before the worker can take it, for the catch-up time
-		p.liveTurn.mu.Unlock()
 	}
+	p.liveTurn.mu.Unlock()
 	select {
 	case p.liveTurn.chunks <- liveChunk{pcm: append([]byte(nil), chunk...)}:
 	default:
@@ -300,9 +311,16 @@ func (p *Provider) takeLiveTurnLocked() *liveTurn {
 
 // recognized finishes the turn's streaming recognition and returns its text. A
 // non-empty reason means the batch recogniser must take over: the stream failed,
-// did not finish in time, or recognised nothing.
+// did not or cannot finish in time, or recognised nothing.
 func (t *liveTurn) recognized(ctx context.Context) (text, reason string) {
 	defer t.cancel()
+	t.mu.Lock()
+	known := t.said != ""
+	t.mu.Unlock()
+	if !known && t.behindMs() > recognitionBehindMs {
+		t.abandon()
+		return "", "recogniser_behind"
+	}
 	waitCtx, cancel := context.WithTimeout(ctx, recognitionFinishTimeout)
 	defer cancel()
 	select {

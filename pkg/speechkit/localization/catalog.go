@@ -99,6 +99,11 @@ const (
 	MeetingSnapshotProtected MessageID = "meeting.snapshot.protected"
 	MeetingSnapshotDenied    MessageID = "meeting.snapshot.denied"
 
+	// VoiceAgentTurnNotUnderstood is spoken when somebody clearly said something
+	// and no recogniser found words in it (pkg/speechkit/voiceagent/cascaded). It
+	// ends in a question, so a client keeps listening for the repeat.
+	VoiceAgentTurnNotUnderstood MessageID = "voiceagent.turn.not_understood"
+
 	// Notes export statuses (see app/host/meetingexport): one
 	// stable ID per state of the export of a meeting to a target such as
 	// OneNote, plus the warning a failed export carries while it keeps the
@@ -160,7 +165,6 @@ var messageIDs = []MessageID{
 	"desktop.setup.transcript",
 	"desktop.setup.save_failed",
 	"desktop.setup.review_title",
-	"desktop.setup.finish_hint",
 	"desktop.setup.back_local",
 	"desktop.setup.save_open",
 	"desktop.setup.download_finished",
@@ -192,6 +196,44 @@ var messageIDs = []MessageID{
 	"desktop.meeting.summary_error_retrying",
 	"desktop.meeting.summary_error_permanent",
 	DesktopCaptureBusy,
+	"desktop.hint.setup",
+	"desktop.hint.mode_off",
+	"desktop.hint.mode_dictation",
+	"desktop.hint.model_missing",
+	"desktop.hint.engine_missing",
+	"desktop.hint.engine_down",
+	"desktop.hint.engine_starting",
+	"desktop.hint.service_missing",
+	"desktop.hint.mic_missing",
+	"desktop.hint.mic_blocked",
+	"desktop.hint.mic_busy",
+	"desktop.hint.mic_failed",
+	"desktop.hint.mic_lost",
+	"desktop.hint.nothing_heard",
+	"desktop.hint.recognition_failed",
+	"desktop.hint.password_field",
+	"desktop.hint.not_inserted",
+	"desktop.hint.insert_unsure",
+	"desktop.hint.history_failed",
+	"desktop.hint.meeting_running",
+	"desktop.hint.assist_model_missing",
+	"desktop.hint.voice_agent_model_missing",
+	"desktop.hint.voice_agent_privacy",
+	"desktop.hint.voice_agent_hold",
+	"desktop.hint.policy_blocked",
+	"desktop.hint.quota",
+	"desktop.hint.key_invalid",
+	"desktop.hint.llm_down",
+	"desktop.hint.model_unavailable",
+	"desktop.hint.offline",
+	"desktop.hint.answer_failed",
+	"desktop.hint.cancelled",
+	"desktop.hint.start_failed",
+	"desktop.hint.action_settings",
+	"desktop.hint.action_model",
+	"desktop.hint.action_microphone",
+	"desktop.hint.action_system",
+	"desktop.hint.action_copy",
 	CompanionHomeAssistantNotConfigured,
 	CompanionHomeAssistantCommandEmpty,
 	CompanionHomeAssistantNotMatched,
@@ -239,6 +281,7 @@ var messageIDs = []MessageID{
 	MeetingSnapshotError,
 	MeetingSnapshotProtected,
 	MeetingSnapshotDenied,
+	VoiceAgentTurnNotUnderstood,
 	ExportPending,
 	ExportSynced,
 	ExportSignedOut,

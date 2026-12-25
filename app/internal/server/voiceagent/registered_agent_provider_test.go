@@ -64,14 +64,19 @@ func TestVoiceAgentNativeSignerRequiredBeforeProviderConnect(t *testing.T) {
 		if !delegatedNativeProvider(name) {
 			t.Fatalf("native provider %q is unavailable for on-demand delegation", name)
 		}
-		cfg := LiveConfigFrame{SystemPrompt: "Keep the persona.", Tools: []ToolDefinitionFrame{{Name: "existing"}}}
+		cfg := LiveConfigFrame{SystemPrompt: "Keep the persona.", AgentTargetID: "kombify-ai", AgentEndpoint: "https://gateway.example/v1/agents", Tools: []ToolDefinitionFrame{{Name: "existing"}}}
 		applyNativeDelegation(&cfg, name)
-		wantTools := 3 // existing + ask_companion + start_background_task (Gemini calls non-blocking natively).
+		wantTools := 6 // existing + ask_companion + voice_timer + voice_media + save_dialogue_summary + start_background_task (Gemini calls non-blocking natively).
 		if name == "gemini" {
-			wantTools = 2
+			wantTools = 5
 		}
 		if !strings.Contains(cfg.SystemPrompt, "Keep the persona.") || len(cfg.Tools) != wantTools || cfg.Tools[1].Name != "ask_companion" || cfg.NativeClientDelegation {
 			t.Fatalf("%s did not preserve the persona and optional tools: %+v", name, cfg)
+		}
+		unboundCfg := LiveConfigFrame{SystemPrompt: "Keep the persona.", Tools: []ToolDefinitionFrame{{Name: "existing"}}}
+		applyNativeDelegation(&unboundCfg, name)
+		if len(unboundCfg.Tools) != wantTools-1 {
+			t.Fatalf("%s must not advertise save_dialogue_summary without a bound Companion persistence destination: %+v", name, unboundCfg.Tools)
 		}
 	}
 	for _, mode := range []string{"absent", "empty", "configured"} {
@@ -109,8 +114,13 @@ func TestVoiceAgentNativeSignerRequiredBeforeProviderConnect(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if media.connectCfg.NativeLLMBaseURL != "" || len(media.connectCfg.Tools) != 2 || media.connectCfg.Tools[0].Name != "ask_companion" || media.connectCfg.Tools[1].Name != "start_background_task" {
-				t.Fatalf("expected native model and optional companion tool: %+v", media.connectCfg)
+			if media.connectCfg.NativeLLMBaseURL != "" || len(media.connectCfg.Tools) != 5 ||
+				media.connectCfg.Tools[0].Name != "ask_companion" ||
+				media.connectCfg.Tools[1].Name != "voice_timer" ||
+				media.connectCfg.Tools[2].Name != "voice_media" ||
+				media.connectCfg.Tools[3].Name != "save_dialogue_summary" ||
+				media.connectCfg.Tools[4].Name != "start_background_task" {
+				t.Fatalf("expected native model and built-in/companion tools: %+v", media.connectCfg)
 			}
 			media.push(&LiveMessage{InputTranscript: "Hello", InputTranscriptDone: true, Audio: []byte{1}, OutputTranscript: "Hello!"})
 			message, err := provider.Receive(context.Background())

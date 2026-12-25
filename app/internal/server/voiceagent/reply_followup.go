@@ -43,6 +43,8 @@ const (
 	followUpRuleInvitation   = "invitation_phrase"
 	followUpRuleQuestionThen = "question_then_short_statement"
 	followUpRuleStatement    = "statement"
+	// The person spoke, was not understood and is asked to say it again.
+	followUpRuleNotUnderstood = "not_understood"
 	// The person closed the dialogue, or Assist used its rounds (dialog_end.go).
 	followUpRuleUserDone   = "user_done"
 	followUpRuleRoundLimit = "round_limit"

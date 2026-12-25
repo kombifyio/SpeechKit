@@ -125,8 +125,9 @@
     <string name="onboarding_next">Weiter</string>
     <string name="onboarding_skip">Überspringen</string>
     <string name="onboarding_mic_title">Mikrofon freigeben</string>
-    <string name="onboarding_mic_body">SpeechKit benötigt Mikrofon-Zugriff, damit du direkt aus der Tastatur diktieren und mit dem Voice Agent sprechen kannst.</string>
+    <string name="onboarding_mic_body">SpeechKit schreibt auf, was du sagst. Es hört nur zu, während du diktierst oder mit dem Voice Agent sprichst.</string>
     <string name="onboarding_mic_action">Mikrofon erlauben</string>
+    <string name="onboarding_mic_settings">App-Einstellungen öffnen</string>
     <string name="onboarding_mic_granted">Mikrofon-Zugriff erteilt</string>
     <string name="onboarding_connection_title">Lokal- &amp; Cloud-Modus</string>
     <string name="onboarding_connection_body">Lokales Diktieren und Text-Tools funktionieren sofort ohne Anmeldung. Verbinde kombify Cloud, um zusätzlich Cloud-Diktat und den Voice Agent zu nutzen.</string>

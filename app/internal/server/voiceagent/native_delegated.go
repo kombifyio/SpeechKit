@@ -15,7 +15,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/kombifyio/SpeechKit/pkg/speechkit/netsec"
 	"github.com/kombifyio/SpeechKit/pkg/speechkit/voiceagent/cascaded"
 	"github.com/kombifyio/SpeechKit/pkg/speechkit/voiceagent/live"
 	"github.com/kombifyio/SpeechKit/pkg/speechkit/x/voiceagent/a2a"
@@ -63,13 +62,30 @@ func delegatedNativeProvider(provider string) bool {
 
 func applyNativeDelegation(cfg *LiveConfigFrame, provider string) {
 	cfg.NativeClientDelegation = false
-	prompt := "\n\nYou are the user's Companion. Speak naturally." + replyLanguageRule(cfg.Locale) + spokenLengthRule + " Answer ordinary conversation directly. Only call " + nativeCompanionTool + " when personal account data, memory, homelab/device state or actions are needed. If a tool returns \"" + nativeInterruptedResult + "\", the user interrupted: say nothing and listen."
+	prompt := "\n\nYou are the user's Companion. Speak naturally." + replyLanguageRule(cfg.Locale) + spokenLengthRule +
+		" Answer ordinary conversation directly. Never claim you cannot do something, look something up, control a device, set a timer, play media, or save a note when one of your tools can fulfill or delegate it." +
+		" Always route personal account data, memory, Supply Dock tools, homelab/device state, web lookups, or multi-step actions through " + nativeCompanionTool + "." +
+		" Call the needed tool immediately without speaking a filler phrase first." +
+		" If a tool returns \"" + nativeInterruptedResult + "\", the user interrupted: say nothing and listen."
 	// Gemini Live (with thinking enabled) and legacy extended-thinking Live models reject blocking tools, and Gemini calls non-blocking natively.
 	behavior := "blocking"
 	if provider == "gemini" {
 		behavior = "non_blocking"
 	}
 	cfg.Tools = append(cfg.Tools, companionToolDefinition(behavior))
+	cfg.Tools = append(cfg.Tools, voiceUtilityToolDefinitions(behavior, cfg.HomeEndpoint != "")...)
+	cfg.Tools = append(cfg.Tools, notesAndSummaryToolDefinitions(behavior, cfg.notesToolAvailable(), cfg.summaryToolAvailable())...)
+	prompt += " Use " + nativeVoiceTimerTool + " for timers/alarms and " + nativeVoiceMediaTool + " for music/media or device volume/mute directly (no Supply Dock required)."
+	if cfg.HomeEndpoint != "" {
+		prompt += " Use " + nativeVoiceHomeTool + " for quick smart-home device control."
+	}
+	if cfg.notesToolAvailable() {
+		prompt += " Use " + nativeSaveNoteTool + " to save spoken notes in the user's notes workspace."
+	}
+	if cfg.summaryToolAvailable() {
+		prompt += " Use " + nativeSaveDialogueSummaryTool + " when asked to save a summary of this conversation; it appears in the user's Companion chat."
+	}
+	prompt += " Independent tools run in parallel without blocking conversation."
 	if provider != "gemini" {
 		cfg.Tools = append(cfg.Tools, ToolDefinitionFrame{
 			Name:                 nativeBackgroundTool,
@@ -82,6 +98,9 @@ func applyNativeDelegation(cfg *LiveConfigFrame, provider string) {
 	if cfg.WikiEndpoint != "" {
 		cfg.Tools = append(cfg.Tools, wikiToolDefinitions(behavior)...)
 		prompt += " Use " + nativeWikiSearchTool + " and " + nativeWikiReadTool + " for quick lookups in the user's knowledge wiki instead of " + nativeCompanionTool + "."
+	}
+	if cfg.SessionClock != "" {
+		prompt += " " + cfg.SessionClock
 	}
 	cfg.SystemPrompt = strings.TrimSpace(cfg.SystemPrompt + prompt)
 }
@@ -144,9 +163,13 @@ func (p *registeredNativeProvider) noteBoundHeardTurn(turnID string) {
 	}
 	p.heardMu.Lock()
 	defer p.heardMu.Unlock()
-	if p.boundTurnID != "" && p.boundTurnID != turnID && p.heardReplySeen {
-		p.heardStaleDones = append(p.heardStaleDones, p.boundTurnID)
-		p.heardReplySeen = false
+	if p.boundTurnID != turnID {
+		p.heardEpoch++
+		p.clearActiveEscalation()
+		if p.boundTurnID != "" && p.heardReplySeen {
+			p.heardStaleDones = append(p.heardStaleDones, p.boundTurnID)
+			p.heardReplySeen = false
+		}
 	}
 	p.boundTurnID = turnID
 	if strings.TrimSpace(p.heard) != "" {
@@ -182,6 +205,7 @@ func (p *registeredNativeProvider) consumeHeardStaleDoneLocked(message *LiveMess
 
 func (p *registeredNativeProvider) delegateTurns(message *LiveMessage) bool {
 	consumed := len(message.ToolCalls) > 0 || len(message.ToolCallCancellationIDs) > 0
+	p.noteSpoken(message)
 	p.heardMu.Lock()
 	if message.Interrupted {
 		// Barge-in starts a new caller turn: leftovers must not prefix it.
@@ -199,8 +223,10 @@ func (p *registeredNativeProvider) delegateTurns(message *LiveMessage) bool {
 				p.heardStaleDones = append(p.heardStaleDones, p.boundTurnID)
 			}
 		}
-		p.heard, p.heardDone, p.heardTaken, p.heardTurnID = "", false, false, ""
+		p.heard, p.heardObserved, p.heardDone, p.heardTaken, p.heardTurnID = "", "", false, false, ""
 		p.heardReplySeen = false
+		p.heardEpoch++
+		p.clearActiveEscalation()
 	}
 	if message.InputTranscript != "" {
 		if full, ok := message.ProviderMetadata["transcript"].(string); ok {
@@ -211,6 +237,7 @@ func (p *registeredNativeProvider) delegateTurns(message *LiveMessage) bool {
 			}
 			p.heard += message.InputTranscript
 		}
+		p.heardObserved = p.heard
 		p.heardAt = time.Now()
 	}
 	if message.InputTranscriptDone {
@@ -223,7 +250,7 @@ func (p *registeredNativeProvider) delegateTurns(message *LiveMessage) bool {
 			// a later synthetic tool call with stale caller speech. The
 			// reply counts as started for this turn either way.
 			p.heardReplySeen = true
-			p.heard, p.heardDone, p.heardTaken, p.heardTurnID = "", false, false, ""
+			p.heard, p.heardObserved, p.heardDone, p.heardTaken, p.heardTurnID = "", "", false, false, ""
 		}
 		if message.Done {
 			// A Done that closes a superseded turn must not clear the
@@ -232,8 +259,10 @@ func (p *registeredNativeProvider) delegateTurns(message *LiveMessage) bool {
 			// tracker makes the same decision for delivery from its own
 			// queue; this provider-local record is consumed here only.
 			if !p.consumeHeardStaleDoneLocked(message) {
-				p.heard, p.heardDone, p.heardTaken, p.heardTurnID = "", false, false, ""
+				p.heard, p.heardObserved, p.heardDone, p.heardTaken, p.heardTurnID = "", "", false, false, ""
 				p.heardReplySeen = false
+				p.heardEpoch++
+				p.clearActiveEscalation()
 			}
 		}
 	}
@@ -258,13 +287,23 @@ func (p *registeredNativeProvider) delegateTurns(message *LiveMessage) bool {
 			// not on the context of the read that observed the vendor's tool
 			// call: the call outlives that read. p.ctx is written once, when
 			// Connect admits the session, before any read can reach it.
-			go p.answerDelegation(p.ctx, call)
+			p.work(func() { p.answerDelegation(p.ctx, call) })
 		case call.Name == nativeBackgroundTool && p.provider != "gemini":
-			go p.startBackgroundTask(p.ctx, call)
+			p.work(func() { p.startBackgroundTask(p.ctx, call) })
+		case call.Name == nativeVoiceTimerTool:
+			p.work(func() { p.answerVoiceTimer(call) })
+		case call.Name == nativeVoiceMediaTool:
+			p.work(func() { p.answerVoiceMedia(call) })
+		case call.Name == nativeVoiceHomeTool && p.binding.HomeEndpoint != "":
+			p.work(func() { p.answerVoiceHome(call) })
+		case call.Name == nativeSaveNoteTool && p.binding.notesToolAvailable():
+			p.work(func() { p.answerSaveNote(call) })
+		case call.Name == nativeSaveDialogueSummaryTool && p.binding.summaryToolAvailable():
+			p.work(func() { p.answerSaveDialogueSummary(call) })
 		case (call.Name == nativeWikiSearchTool || call.Name == nativeWikiReadTool) && p.binding.wikiToolsAvailable():
-			go p.answerWiki(call)
+			p.work(func() { p.answerWiki(call) })
 		case call.Name == replyLanguageTool && p.switchesSpeakLanguage():
-			go p.answerReplyLanguage(call)
+			p.work(func() { p.answerReplyLanguage(call) })
 		default:
 			remaining = append(remaining, call)
 		}
@@ -274,6 +313,19 @@ func (p *registeredNativeProvider) delegateTurns(message *LiveMessage) bool {
 		message.InputTranscript == "" && !message.InputTranscriptDone && !message.Done && !message.Interrupted &&
 		!message.GoAway && !message.SessionResumable && message.ErrorCode == "" && message.ErrorMessage == ""
 }
+
+// work runs a call whose result the person still waits for. It counts at once, so the end of the reply that announced
+// the call already sees it.
+func (p *registeredNativeProvider) work(run func()) {
+	p.workingCalls.Add(1)
+	go func() {
+		defer p.workingCalls.Add(-1)
+		run()
+	}()
+}
+
+// working reports whether a delegated turn or a background task still runs.
+func (p *registeredNativeProvider) working() bool { return p.workingCalls.Load() > 0 }
 
 func (p *registeredNativeProvider) registerDelegationCancel(id string, cancel context.CancelFunc) {
 	if id == "" || cancel == nil {
@@ -456,27 +508,97 @@ func nativeFailureLine(locale, code string) string {
 	}
 }
 
+func (p *registeredNativeProvider) normalizeCallerText(text string) string {
+	text = strings.TrimSpace(text)
+	if text == "" {
+		return ""
+	}
+	if p.binding.NormalizeTranscript != nil {
+		text = strings.TrimSpace(p.binding.NormalizeTranscript(text))
+	}
+	return text
+}
+
+func (p *registeredNativeProvider) currentHeardEpoch() uint64 {
+	p.heardMu.Lock()
+	defer p.heardMu.Unlock()
+	return p.heardEpoch
+}
+
 // takeHeard returns and clears the caller's transcript since the last
 // delegated turn. When the vendor's delegation arrives before or during
 // transcription it waits for a transcript-done event or a quiet pause after
 // the last fragment, bounded by nativeHeardWait.
 func (p *registeredNativeProvider) takeHeard(ctx context.Context) (string, bool) {
+	return p.takeHeardScoped(ctx, 0, false)
+}
+
+func (p *registeredNativeProvider) takeHeardForEpoch(ctx context.Context, expectedEpoch uint64) (string, bool) {
+	return p.takeHeardScoped(ctx, expectedEpoch, true)
+}
+
+// peekHeard waits for host-observed caller speech without consuming p.heard,
+// so built-in native utilities can authorize household actions on real caller
+// speech while leaving the transcript available for companion escalation in
+// the same turn. Unlike takeHeardForEpoch, it tolerates the initial turn-bind
+// epoch bump when the vendor emits ToolCall slightly ahead of InputTranscriptDone;
+// barge-in cancels ctx via cancelAllDelegations.
+func (p *registeredNativeProvider) peekHeard(ctx context.Context) (string, bool) {
 	deadline := time.Now().Add(nativeHeardWait)
 	for {
+		if ctx.Err() != nil {
+			return "", false
+		}
 		p.heardMu.Lock()
-		heard := strings.TrimSpace(p.heard)
-		now := time.Now()
-		settled := heard != "" && (p.heardDone || now.Sub(p.heardAt) >= nativeHeardQuiet)
-		if settled || !now.Before(deadline) || ctx.Err() != nil {
-			done := p.heardDone
-			p.heard, p.heardDone, p.heardTurnID = "", false, ""
-			p.heardTaken = heard != ""
+		if ctx.Err() != nil {
 			p.heardMu.Unlock()
-			return heard, done
+			return "", false
+		}
+		heard := strings.TrimSpace(p.heard)
+		if heard == "" && p.heardTaken {
+			heard = strings.TrimSpace(p.heardObserved)
+		}
+		now := time.Now()
+		settled := heard != "" && (p.heardDone || p.heardTaken || now.Sub(p.heardAt) >= nativeHeardQuiet)
+		if settled || !now.Before(deadline) {
+			done := p.heardDone
+			p.heardMu.Unlock()
+			return p.normalizeCallerText(heard), done
 		}
 		p.heardMu.Unlock()
 		select {
 		case <-ctx.Done():
+			return "", false
+		case <-time.After(25 * time.Millisecond):
+		}
+	}
+}
+
+func (p *registeredNativeProvider) takeHeardScoped(ctx context.Context, expectedEpoch uint64, checkEpoch bool) (string, bool) {
+	deadline := time.Now().Add(nativeHeardWait)
+	for {
+		if ctx.Err() != nil {
+			return "", false
+		}
+		p.heardMu.Lock()
+		if ctx.Err() != nil || (checkEpoch && p.heardEpoch != expectedEpoch) {
+			p.heardMu.Unlock()
+			return "", false
+		}
+		heard := strings.TrimSpace(p.heard)
+		now := time.Now()
+		settled := heard != "" && (p.heardDone || now.Sub(p.heardAt) >= nativeHeardQuiet)
+		if settled || !now.Before(deadline) {
+			done := p.heardDone
+			p.heard, p.heardDone, p.heardTurnID = "", false, ""
+			p.heardTaken = heard != ""
+			p.heardMu.Unlock()
+			return p.normalizeCallerText(heard), done
+		}
+		p.heardMu.Unlock()
+		select {
+		case <-ctx.Done():
+			return "", false
 		case <-time.After(25 * time.Millisecond):
 		}
 	}
@@ -651,12 +773,12 @@ func (p *registeredNativeProvider) startBackgroundTask(ctx context.Context, call
 	p.deliverBackground(answer)
 }
 
-// wikiHTTPClient is the bounded client for direct wiki reads; redirects are never followed with credentials.
+// wikiHTTPClient is the bounded client for direct wiki and notes calls over
+// the shared pooled Gateway transport; redirects are never followed with credentials.
 func (p *registeredNativeProvider) wikiHTTPClient() *http.Client {
 	p.wikiOnce.Do(func() {
-		client := netsec.NewClient(netsec.ClientOptions{Timeout: 4 * time.Second})
-		client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-		p.wikiClient = client
+		client := voiceGatewayClient(8 * time.Second)
+		p.wikiClient = &client
 	})
 	return p.wikiClient
 }
@@ -864,7 +986,7 @@ func modeTurnFrom(ctx context.Context) *modeTurnState {
 func (p *registeredNativeProvider) newPlatformThinkAgent(ctx context.Context, cfg LiveConfigFrame, secret string) (*modeChatAgent, *a2a.Agent, error) {
 	client := agentHTTPClient()
 	companion, err := a2a.New(a2a.Config{Endpoint: cfg.AgentEndpoint, TargetAgentID: cfg.AgentTargetID, SessionID: firstNonBlank(cfg.AISessionID, cfg.VoiceSessionID),
-		HTTPClient: client, Headers: registeredAgentHeaders(cfg, secret), Conversation: cfg.Conversation})
+		HTTPClient: client, Headers: registeredAgentHeaders(cfg, secret), Conversation: cfg.Conversation, TimeZone: cfg.Timezone})
 	if err != nil {
 		return nil, nil, err
 	}

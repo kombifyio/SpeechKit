@@ -160,7 +160,7 @@ func resourcePriority(uri string) float64 {
 func promptText(name string) string {
 	switch name {
 	case "speechkit_server_setup":
-		return "Hi Codex, go to speechkit.cc and install the SpeechKit Server on this server. First read https://speechkit.cc/llms.txt and https://speechkit.cc/install/server.md. For browser Docker Compose use https://speechkit.cc/install-server/docker-compose.example.yml and set SPEECHKIT_PUBLIC_URL. Use the stable channel unless the user explicitly asks for a preview build; for preview installs use https://speechkit.cc/install-server.sh with --channel preview. Do not create release tags or mutate GHCR latest for preview testing."
+		return "Hi Codex, go to speechkit.cc and install the SpeechKit Server on this server. First read https://speechkit.cc/llms.txt and https://speechkit.cc/install/server.md. For browser Docker Compose use https://speechkit.cc/install-server/docker-compose.example.yml and set SPEECHKIT_PUBLIC_URL."
 	case "speechkit_go_sdk_integration":
 		return "Hi Codex, add SpeechKit as a Go framework dependency and use the documented Dictation, Assist, and Voice Agent contracts. Hands-Free is an add-on layer, not a fourth mode: use pkg/speechkit/companion.NewHandsFree with target assist, voice_agent, or dictation_ui_assisted. Start with https://speechkit.cc/llms.txt and https://speechkit.cc/voice-companion.md, then prefer pkg/speechkit for embedded Go hosts, pkg/speechkit/x/client for a running SpeechKit Server, and speechkit_scaffold_templates for single-prompt companion starters."
 	case "speechkit_http_integration":

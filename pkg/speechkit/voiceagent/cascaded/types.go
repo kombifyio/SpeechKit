@@ -81,6 +81,11 @@ type Message struct {
 	Interrupted bool
 	// Done marks completion of a successful turn after all its audio.
 	Done bool
+	// NotUnderstood marks the Done of a reply that only asked the person to say
+	// it again: they clearly spoke and no recogniser found words. No
+	// InputTranscript came before it. Keep listening for the repeat, and do not
+	// count the turn as an answer.
+	NotUnderstood bool
 	// Metadata is diagnostic data a message may carry. The closing message of a
 	// turn carries the turn's phase durations in milliseconds ("stt_ms",
 	// "agent_first_delta_ms", "first_audio_ms", "total_ms", ...); never text.

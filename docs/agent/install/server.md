@@ -1,34 +1,46 @@
 # SpeechKit Server Install
 
-Install stable:
-
 ```sh
-curl -fsSL https://speechkit.cc/install-server.sh | sh
+curl -fsSL https://speechkit.cc/install-server.sh | sudo sh
 ```
 
-The canonical standalone script lives under `docs/agent/install-server/` in
-the public repository mirror (`kombifyio/SpeechKit`) once synced by
-`publish-oss.yml`; `Website/public/install-server.sh` stays aligned temporarily
-for zero-downtime release verification until the mirror raw URL serves 200:
-
-```text
-https://raw.githubusercontent.com/kombifyio/SpeechKit/main/docs/agent/install-server/install-server.sh
-```
+Needs Linux on a 64-bit Intel or AMD processor and Docker with the Compose
+plugin. It does not need a git clone, an account or a provider key: the speech
+model is inside the server image. The script pulls
+`ghcr.io/kombifyio/speechkit-server:latest`; when the registry refuses the
+image it builds the newest public source, which takes 5 to 15 minutes.
 
 Options:
 
 ```text
---channel stable|preview
---dir PATH
---public-url URL
---image IMAGE
---public-bind
---no-up
+--assistant        local language model and speech output for Assist and Voice Agent
+--dir PATH         install directory, default /opt/speechkit
+--port PORT        port on this machine, default 8080
+--public-url URL   address of the HTTPS reverse proxy
+--public-bind      listen on all interfaces
+--image IMAGE      use this image
+--no-up            write the files, start nothing
 --help
 ```
 
-The script creates a self-contained Docker Compose deployment. It does not
-require a git clone.
+Run the script again to update. The data, the configuration file, the port and
+every value in `.env` stay; only an option passed now changes its value. Own Compose changes belong into `docker-compose.override.yml`.
+
+The script waits until the server is ready and prints the address of the setup
+page. A browser gives the microphone only on `localhost` or HTTPS, so for a
+server in another place open the ssh tunnel it prints:
+
+```sh
+ssh -N -L 8080:localhost:8080 user@server
+```
+
+First sentence without a browser:
+
+```sh
+TOKEN=$(sudo sed -n 's/^SPEECHKIT_SERVER_TOKEN=//p' /opt/speechkit/.env)
+curl -fsS -H "Authorization: Bearer $TOKEN" \
+  -F audio=@sentence.wav http://localhost:8080/v1/dictation/transcribe
+```
 
 By default the generated Compose stack binds the server to `127.0.0.1:8080`.
 Use `--public-bind` only when the host is intentionally exposed through a TLS
@@ -49,18 +61,6 @@ Postgres is optional for dev stacks and production operators that want a
 separate database; provide `SPEECHKIT_POSTGRES_DSN` or `POSTGRES_DSN` only when
 you intentionally add a Postgres service.
 
-Stable image:
-
-```text
-ghcr.io/kombifyio/speechkit-server:latest
-```
-
-Preview image:
-
-```text
-ghcr.io/kombifyio/speechkit-server:v0.30-preview
-```
-
 After install:
 
 ```sh
@@ -70,18 +70,18 @@ curl -fsS http://localhost:8080/healthz
 curl -fsS http://localhost:8080/readyz
 ```
 
-Complete setup with the API. The base server image leaves admin
-username/password disabled, but public installs should enable it immediately
-unless an authenticated edge already protects `/setup`:
+The script prints the setup page as `/setup#token=<token>`. Until the first setup
+is complete the page opens without signing in, but saving always needs the token.
+It answers only on `localhost`, an IP address, a LAN name or the host in
+`SPEECHKIT_PUBLIC_URL`. With `--public-bind` or
+a public URL it is closed; finish the setup through the API with the token.
 
-Automation path: set `SPEECHKIT_SERVER_TOKEN` before first start when an agent
-needs a ready-to-call local server. Otherwise `/setup` is public only during
-first-run bootstrap; after setup is complete, settings writes require admin
-auth.
+Give the setup page an administrator:
 
 ```sh
 ADMIN_PASSWORD="$(openssl rand -base64 32)"
 curl -fsS -X PATCH http://localhost:8080/v1/server/settings \
+  -H "Authorization: Bearer $TOKEN" \
   -H 'Content-Type: application/json' \
   -d "{
     \"onboarding_complete\": true,

@@ -8,6 +8,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -289,6 +290,34 @@ func TestEdgeEnvelopeWrongRequestBindingRejected(t *testing.T) {
 
 	if code := serve(h, moved); code != http.StatusUnauthorized {
 		t.Fatalf("envelope bound to /api/v1/settings accepted for another path; got %d", code)
+	}
+
+	// Same envelope presented with another body: refused, and the nonce stays
+	// usable for the genuine request, whose handler reads every byte.
+	const body = `{"text":"first"}`
+	key := EdgeKey{ID: "primary", Secret: envelopeTestSecret}
+	digest := sha256.Sum256([]byte(body))
+	var read string
+	h = envelopeAuth(t, http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		read = string(raw)
+	}))
+	bound := signedEnvelopeRequest(t, http.MethodPost, "/api/v1/settings", key)
+	nonce := bound.Header.Get(EdgeAuthNonceHeader) + ".b1." + base64.RawURLEncoding.EncodeToString(digest[:])
+	bound.Header.Set(EdgeAuthNonceHeader, nonce)
+	bound.Header.Set(EdgeAuthSignatureHeader, "v2="+signEdgePayload(key.Secret, edgeEnvelopePayload(key.ID, http.MethodPost, "/api/v1/settings", "user-42", "org-1", "pro", "admin", "", bound.Header.Get(EdgeAuthTimestampHeader), nonce)))
+	for _, tc := range []struct {
+		body string
+		want int
+	}{{body + " ", http.StatusUnauthorized}, {"", http.StatusUnauthorized}, {body, http.StatusOK}} {
+		r := httptest.NewRequest(http.MethodPost, "/api/v1/settings", strings.NewReader(tc.body))
+		r.Header = bound.Header.Clone()
+		if code := serve(h, r); code != tc.want {
+			t.Fatalf("body %q: status %d, want %d", tc.body, code, tc.want)
+		}
+	}
+	if read != body {
+		t.Fatalf("handler read %q, want the complete body", read)
 	}
 }
 

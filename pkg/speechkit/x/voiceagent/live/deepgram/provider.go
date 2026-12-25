@@ -1,5 +1,5 @@
 // Package deepgram adapts the Deepgram Voice Agent API
-// (wss://agent.deepgram.com/v1/agent/converse) to [live.LiveProvider]: one
+// (wss://api.eu.deepgram.com/v1/agent/converse) to [live.LiveProvider]: one
 // WebSocket carries listen (Flux or Nova STT), think (a Deepgram-managed or
 // bring-your-own LLM) and speak (Aura-2 or Flux TTS). It needs a Deepgram
 // API key in the [live.LiveConfig].
@@ -24,9 +24,9 @@ import (
 // accepts directly on the input — no upsample needed. Output is requested at
 // 24 kHz to match the kernel's live.LiveMessage.Audio contract.
 const (
-	deepgramAgentURL = "wss://agent.deepgram.com/v1/agent/converse"
-	// deepgramAgentEUURL is the Voice Agent endpoint inside the EU.
-	deepgramAgentEUURL = "wss://api.eu.deepgram.com/v1/agent/converse"
+	// deepgramAgentURL is the Voice Agent endpoint inside the EU (Frankfurt), for every
+	// account: Deepgram's listen and speak run there.
+	deepgramAgentURL = "wss://api.eu.deepgram.com/v1/agent/converse"
 
 	deepgramListenModelDefault  = "flux-general-multi"
 	deepgramSpeakModelDefaultEN = "aura-2-thalia-en"

@@ -577,14 +577,16 @@ func noStoreSupport(provider, modality string) OptionSupport {
 		return providerDefault(OptionNoStore, TypeBool, label,
 			"Runs on this device or on a host the user operates, so no request content reaches a vendor.", "")
 	case "deepgram":
-		if modality == ModalitySTT {
-			return native(OptionNoStore, TypeBool, label, "mip_opt_out", deepgramMIP)
-		}
-		// The opt-out is documented for every Deepgram API request, but
-		// SpeechKit sends it only on the Listen surfaces so far. Claiming it
-		// here would describe an intention rather than a request.
-		return support(OptionNoStore, TypeBool, label, SupportUnsupported, "", deepgramMIP,
-			"Deepgram documents mip_opt_out for all API requests, but SpeechKit does not send it on this surface yet.")
+		// SpeechKit sends mip_opt_out=true on every Deepgram request that
+		// carries customer audio or text — Listen (batch, streaming, Flux),
+		// both speak legs, the Voice Agent Settings message and text
+		// summarization — regardless of the no_store option. The option
+		// therefore stays as an always-on provider default for Deepgram: a
+		// caller asking for no_store always gets it, and not asking no
+		// longer turns the opt-out off. Opted-out requests are billed at
+		// list price without the programme discount.
+		return support(OptionNoStore, TypeBool, label, SupportNative, "mip_opt_out", deepgramMIP,
+			"Always sent as mip_opt_out=true on every Deepgram request carrying customer content (query parameter; a top-level Settings field for the Voice Agent API), whether or not no_store was requested.")
 	case "google":
 		if modality == ModalitySTT {
 			return providerDefault(OptionNoStore, TypeBool, label,

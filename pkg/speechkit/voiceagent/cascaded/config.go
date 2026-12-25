@@ -4,7 +4,9 @@ package cascaded
 // NewProvider with sensible defaults via WithDefaults().
 type Config struct {
 	// SilenceRMSThreshold is the RMS level (0.0-1.0) below which a frame
-	// is considered silence. Default 0.02.
+	// is always considered silence. Default 0.02. In a room louder than that
+	// the provider learns the room's own level during the first second and
+	// asks a voice to stand 7 dB above it.
 	SilenceRMSThreshold float64
 	// SilenceTurnMs is the minimum silence duration before the current
 	// turn is committed. Default 800 ms.

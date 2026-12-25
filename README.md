@@ -14,6 +14,14 @@ server, or drive it from the included CLI and MCP server.
 > minor releases; pin versions. Breaking changes are called out in
 > [CHANGELOG.md](CHANGELOG.md).
 
+## Install
+
+| You have | Do this |
+| --- | --- |
+| Windows | Start [`SpeechKit-Setup.exe`](https://github.com/kombifyio/SpeechKit/releases/latest/download/SpeechKit-Setup.exe), choose a speech model, then hold **Ctrl+Win**, speak and let go |
+| Android | Install the APK as described in [android/README.md](android/README.md#install-the-app) |
+| A Linux server | `curl -fsSL https://speechkit.cc/install-server.sh \| sudo sh`, then open the address it prints |
+
 ## What is in this repository
 
 | Path | What it is |
@@ -86,9 +94,10 @@ OPENAI_API_KEY=... go run ./examples/voice-agent/in-process
 Run the self-hosted server:
 
 ```bash
-docker pull ghcr.io/kombifyio/speechkit-server:latest
+curl -fsSL https://speechkit.cc/install-server.sh | sudo sh
 ```
 
+It needs Linux with Docker, no account and no provider key.
 Compose files and configuration templates are in `deploy/`; the
 [server documentation](docs/server/README.md) and
 [deployment notes](docs/server/DEPLOY.md) cover modes, authentication and
@@ -131,9 +140,11 @@ a typed error when the dependency is absent.
 
 Windows and macOS desktop builds, the server image
 `ghcr.io/kombifyio/speechkit-server` and release notes are published on
-[GitHub Releases](https://github.com/kombifyio/SpeechKit/releases). Desktop
-builds are not code-signed yet; each release carries checksums and an
-`UNSIGNED-*-RELEASE.txt` notice. Download only from the official releases page.
+[GitHub Releases](https://github.com/kombifyio/SpeechKit/releases). On Windows,
+download and start `SpeechKit-Setup.exe`; it is Authenticode-signed. The macOS
+bundle is ad-hoc signed and not notarized, which its
+`UNSIGNED-MACOS-RELEASE.txt` explains. Each release carries checksums. Download
+only from the official releases page.
 
 ## Contributing and support
 

@@ -212,8 +212,12 @@ transcription, on `ParakeetOnDevice.onTrimMemory`, or before a delete.
 **Android-only contract amendment — `capturesOwnAudio` (B-M2b).**
 `StreamingSttSession.capturesOwnAudio` (default `false`) has no Go
 counterpart: the Go kernel always receives pushed PCM. A session that records
-microphone audio itself — the system `SpeechRecognizer` tier
-(`core/stt/system/SystemSpeechRecognizerSession.kt`) — returns `true`.
+microphone audio itself — the system `SpeechRecognizer` listening to the
+microphone (`core/stt/system/SystemSpeechRecognizerSession.kt`) — returns `true`.
+A host that records from the press opens the session with
+`DictationController(hostRecords = true)`; from API 33 on the recognizer then
+reads the host's recording (`FedSpeechRecognizerSession`, `false`) where the
+device's service supports it.
 Callers MUST skip their own AudioRecord capture for such sessions and treat
 `sendAudio` as a no-op; decorators (`KeepAliveSession`,
 `RetryingDictationSession`) forward the delegate's value instead of
@@ -239,12 +243,13 @@ These interfaces have no Go counterpart (Android-specific):
 | Kotlin | Status | Purpose |
 |---|---|---|
 | `assistant/service/SpeechKitAssistant.kt` | present | Android VoiceInteractionService |
-| `assistant/service/SpeechKitAssistantSession.kt` | present | The activation session. Hilt-injected through the session **service** (`@AndroidEntryPoint`) and handed to the session by constructor. Listen uses `UtteranceTranscriber` + `DictationController` (same streaming session as the keyboard); on-device skips `AudioCapture` because `capturesOwnAudio`. Overlay mounts via `ServiceWindowOwner`. |
+| `assistant/service/SpeechKitAssistantSession.kt` | present | The activation session. Hilt-injected through the session **service** (`@AndroidEntryPoint`) and handed to the session by constructor. Listen uses `UtteranceTranscriber` + `DictationController` (same streaming session as the keyboard); `AudioCapture` feeds every session except a system recognizer that cannot read it (`capturesOwnAudio`). Overlay mounts via `ServiceWindowOwner`. |
 | `voice-ui-compose/.../VoiceAuraOrb.kt` | present | Compose implementation of the canonical Voice Assistant orb. Not a Go mapping: its specification is `clients/typescript/packages/voice-ui/src/tokens/tokens.json` → `assistant` (layer stack, per-state colour pairs, animation periods, level formulas), shared with the web element `speechkit-voice-assistant`. Changing one without the other is visual drift. Session phases map onto `VoiceAuraState` only in `:ime` `toAuraState()` so `:voice-ui-compose` never depends on `:net`. |
 | `core/stt/SttRouter.kt` :: `connectivityCheck` | present | Android ConnectivityManager |
 | `keyboard/voicepanel` + HeliBoard fork integration | present | Inline dictation and Voice Agent via `SpeechKitVoiceBridge` in the HeliBoard fork; `:app` `InlineVoicePanel` hosts the IME panel. The fork is `:heliboard` in this Gradle build. The voice-only IME is removed from the system picker so onboarding selects the typing keyboard. |
 | `net/DictationWsClient.kt` | present | Client of the server's streaming Dictation WS (`docs/server/asyncapi.dictation-stream.v1.yaml`); implements `StreamingSttSession`, mirrors Go `speechkit.DictationStream` |
 | `core/stt/system/SystemSpeechRecognizerSession.kt` | present | System on-device STT tier (B-M2b): platform `SpeechRecognizer` behind `StreamingSttSession` (`capturesOwnAudio = true`); API 31+ on-device recognizer when available, `EXTRA_PREFER_OFFLINE` fallback below; unit-testable via the `SpeechRecognizerHandle` seam |
+| `core/stt/system/FedSpeechRecognizerSession.kt` + `SystemRecognizerSessions.kt` | present | API 33+ system STT over the host's own recording (`RecognizerIntent.EXTRA_AUDIO_SOURCE`, segmented session): speech from before the recognizer started is transcribed, pauses do not end the segment, and a failed recognizer run gets the segment again. Held speech is fed at one and a half times its spoken speed, because Google's recognizer drops audio it gets all at once. `SystemRecognizerSessions.open` asks the device's service once with a moment of silence and falls back to the microphone-owning session. |
 | `core/stt/system/SystemSttSupport.kt` | present | API 33+ `checkRecognitionSupport` / `triggerModelDownload` surface for the B-M4 onboarding language downloads (null / no-op below 33) |
 | `domain/ConnectionProfile.kt` + `ConnectionMode.kt` | present | Both distributions resolve the same connection selection. `StoredConnectionSelection` owns mode, execution policy and revision; remote admission checks the captured revision atomically. Unauthenticated fresh installs stay local on-device (`ON_DEVICE` / `DEVICE_ONLY`) with native keyboard transcription and text actions; signing in activates the hosted cloud connection mode with configurable hybrid defaults. |
 | Pairing/auth provisioning | present | Settings supports local-only, an own connection, and Kombify account connection. The own connection selects a canonical catalog profile and uses Firebase AI Logic, a supported direct key, or a SpeechKit endpoint. Hybrid keyboard tools and Opal UI are enabled by default in builds unless explicitly disabled. A signed-in Companion session is auto-adopted on unselected fresh installs (`revision == 0`) without overwriting explicit user choices or disconnects. Homelab discovery and pairing remain available. |

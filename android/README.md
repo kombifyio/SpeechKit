@@ -6,6 +6,28 @@ HeliBoard fork) that proves they work. The Go `pkg/speechkit` tree is the
 specification; [CONTRACT.md](CONTRACT.md) maps every Kotlin interface here to
 its Go source of truth.
 
+## Install the app
+
+Android 8 or newer.
+
+1. On the phone, open the
+   [releases](https://github.com/kombifyio/SpeechKit/releases) and download
+   `SpeechKit-Android-OSS.apk` from the newest release that lists it. Not every
+   release carries the Android files.
+2. Open the file. Android asks once whether your browser may install apps:
+   allow it, go back and tap **Install**.
+3. Open SpeechKit and follow the setup: turn on the SpeechKit keyboard, choose
+   it, allow the microphone.
+4. Tap the text field on the last page, tap the microphone on the keyboard and
+   say your first sentence.
+
+Dictation needs no account and no server. It starts with the speech recognizer
+of the phone. If the phone has none, or for dictation without a network,
+download a model under **Settings > Models**.
+
+If Android refuses the microphone, open **Settings > Apps > SpeechKit >
+Permissions** on the phone and allow it there.
+
 ## Which module do I need?
 
 | I want to… | Module | Coordinate |
@@ -153,9 +175,13 @@ retry the same bounded recording, before one final result is committed. Local fi
 exhausts the local chain before a permitted cloud attempt; cloud first can fall back
 to that chain. Exclusive modes never cross destinations. No retry downloads models.
 
-An explicit system-recognizer preference retains Android's microphone-owning live
-recognizer. It cannot replay captured audio after failure: retry starts a new
-recording. `capturesOwnAudio` stays fixed throughout each session. Google ML Kit
+A host that records from the press passes `hostRecords = true` to
+`DictationController` and ends each segment with `finishSegment()`. From Android 13
+on the system recognizer then reads that recording, so words spoken while the
+session opened are transcribed and a failed run gets the same audio again. Below
+Android 13, on a device whose service ignores the recording, and without
+`hostRecords`, the recognizer owns the microphone and cannot replay audio: retry
+starts a new recording. `capturesOwnAudio` stays fixed throughout each session. Google ML Kit
 requires a supported explicit locale; multi-language mode never silently becomes
 the device language. English-only Phonon requires an English selection. File import
 defaults to multi and offers an explicit language choice before starting.

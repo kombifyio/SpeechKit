@@ -48,6 +48,13 @@ type pcmStreamTTS interface {
 	streamPCM(ctx context.Context, text string, opts tts.SynthesizeOpts, emit func(pcm []byte) error) (streamed bool, err error)
 }
 
+// Preconnect forwards [tts.Preconnector] to the wrapped engine.
+func (t pcmOutputTTS) Preconnect(ctx context.Context) {
+	if pre, ok := t.inner.(tts.Preconnector); ok {
+		pre.Preconnect(ctx)
+	}
+}
+
 func (t pcmOutputTTS) streamPCM(ctx context.Context, text string, opts tts.SynthesizeOpts, emit func(pcm []byte) error) (bool, error) {
 	streamer, ok := t.inner.(tts.PCMStreamer)
 	if !ok {

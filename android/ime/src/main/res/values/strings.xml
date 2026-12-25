@@ -22,6 +22,10 @@
     <string name="speechkit_ime_error_generic">Dictation failed</string>
     <string name="speechkit_ime_error_not_configured">No server configured — open the SpeechKit app</string>
     <string name="speechkit_ime_error_mic_denied">Microphone permission denied</string>
+    <string name="speechkit_ime_mic_title">Allow microphone</string>
+    <string name="speechkit_ime_mic_body">SpeechKit writes down what you say. It listens only while you dictate or talk to the Voice Agent.</string>
+    <string name="speechkit_ime_mic_allow">Allow microphone</string>
+    <string name="speechkit_ime_mic_settings">Open app settings</string>
     <string name="speechkit_ime_error_limit">Dictation limit reached for now</string>
     <string name="speechkit_ime_error_outage">Dictation service unavailable. Try again shortly</string>
     <string name="speechkit_ime_error_right">Dictation is not included for this account</string>

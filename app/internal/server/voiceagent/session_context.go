@@ -75,24 +75,26 @@ var languageNames = map[string]string{
 	"zh": "Chinese",
 }
 
+// sessionClock tells a voice model the user's local date and time when the
+// session starts; a realtime model has no clock of its own.
+func sessionClock(now time.Time, timezone string) string {
+	loc := sessionTimezone(timezone)
+	return "Date and time at the start of this session: " + now.In(loc).Format("Monday, 2 January 2006, 15:04") +
+		" (" + loc.String() + "). Use it for questions about the time, date or day."
+}
+
 // appendSessionContext adds what a server-prompted session cannot know on
 // its own: the current local date and time, and, when the session has no
 // tools, that it must not announce checks or actions it cannot perform.
 // Sessions that bring their own agent prompt (registered agents, own
 // endpoints, providers running their own tools) are left untouched.
 func appendSessionContext(prompt string, now time.Time, timezone, locale string, hasTools bool) string {
-	loc := sessionTimezone(timezone)
-	local := now.In(loc)
 	var b strings.Builder
 	b.WriteString(strings.TrimSpace(prompt))
 	if b.Len() > 0 {
 		b.WriteString("\n\n")
 	}
-	b.WriteString("Date and time at the start of this session: ")
-	b.WriteString(local.Format("Monday, 2 January 2006, 15:04"))
-	b.WriteString(" (")
-	b.WriteString(loc.String())
-	b.WriteString("). Use it for questions about the time, date or day.")
+	b.WriteString(sessionClock(now, timezone))
 	b.WriteString(replyLanguageRule(locale))
 	b.WriteString(spokenLengthRule)
 	if !hasTools {

@@ -18,7 +18,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/kombifyio/SpeechKit/pkg/speechkit/netsec"
 	publiccascaded "github.com/kombifyio/SpeechKit/pkg/speechkit/voiceagent/cascaded"
 	"github.com/kombifyio/SpeechKit/pkg/speechkit/x/voiceagent/a2a"
 )
@@ -243,14 +242,59 @@ func newHomeDirect(cfg LiveConfigFrame, secret string) *homeDirect {
 		cfg.TurnReceiptStart != nil || cfg.Conversation == nil || cfg.OwnerUserID == "" {
 		return nil
 	}
-	client := netsec.NewClient(netsec.ClientOptions{Timeout: homeCommandTimeout + time.Second})
-	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-	h := &homeDirect{cfg: cfg, secret: secret, key: homeDirectoryKey(cfg), client: client}
+	c := voiceGatewayClient(homeCommandTimeout + time.Second)
+	h := &homeDirect{cfg: cfg, secret: secret, key: homeDirectoryKey(cfg), client: &c}
 	if h.oneShot() {
 		// The person is still speaking: the list is usually there before the transcript is.
 		homeDirectories.refresh(h.key, 15*time.Second, h.readDevices)
 	}
 	return h
+}
+
+// newHomeDirectForNative returns a homeDirect handle for Native Voice Agent
+// built-in voice_home and voice_media tools (works in conversation mode too).
+func newHomeDirectForNative(cfg LiveConfigFrame, secret string) *homeDirect {
+	if cfg.HomeEndpoint == "" || secret == "" || cfg.AgentTargetID == "" || cfg.DirectEndpoint != nil || cfg.OwnerUserID == "" {
+		return nil
+	}
+	c := voiceGatewayClient(homeCommandTimeout + time.Second)
+	h := &homeDirect{cfg: cfg, secret: secret, key: homeDirectoryKey(cfg), client: &c}
+	homeDirectories.refresh(h.key, 15*time.Second, h.readDevices)
+	return h
+}
+
+// runDirectTool executes a spoken smart-home command from Native Voice Agent
+// without requiring one-shot Assist mode or sharing Assist turn supersession.
+// Independent parallel Native tool calls cancel only via their own ctx.
+func (h *homeDirect) runDirectTool(ctx context.Context, utterance, locale string) (string, bool, error) {
+	if h == nil {
+		return "", false, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return "", true, err
+	}
+	start := time.Now()
+	timing := map[string]int64{}
+	german, ok := homeLanguage(locale)
+	if !ok {
+		german = false
+	}
+	intent, ok := parseHomeIntent(utterance)
+	if !ok {
+		return "", false, nil
+	}
+	devices, ok := homeDirectories.devices(ctx, h.key, homeListMaxAge(intent), homeDirectoryWait, h.readDevices)
+	if err := ctx.Err(); err != nil {
+		return "", true, err
+	}
+	if !ok || len(devices) == 0 {
+		return "", false, nil
+	}
+	resolution, ok := resolveHomeIntentInArea(intent, devices, h.cfg.RoomName, h.cfg.AreaID)
+	if !ok || resolution.plan == nil || len(resolution.question) > 0 {
+		return "", false, nil
+	}
+	return h.executePlan(ctx, 0, false, resolution.plan, german, nil, start, timing, "native_tool")
 }
 
 func (h *homeDirect) oneShot() bool {
@@ -304,7 +348,7 @@ func (h *homeDirect) complete(utterance, locale string) bool {
 	if !ok || len(devices) == 0 {
 		return false
 	}
-	resolution, ok := resolveHomeIntent(intent, devices)
+	resolution, ok := resolveHomeIntentInArea(intent, devices, h.cfg.RoomName, h.cfg.AreaID)
 	return ok && resolution.plan != nil && len(resolution.question) == 0
 }
 
@@ -357,7 +401,7 @@ func (h *homeDirect) answer(ctx context.Context, utterance, locale string, say f
 		h.log("fallback", "no_device_list", timing)
 		return "", false, nil
 	}
-	resolution, ok := resolveHomeIntent(intent, devices)
+	resolution, ok := resolveHomeIntentInArea(intent, devices, h.cfg.RoomName, h.cfg.AreaID)
 	if !ok {
 		h.log("fallback", "not_matched", timing)
 		return "", false, nil
@@ -386,18 +430,25 @@ func (h *homeDirect) answer(ctx context.Context, utterance, locale string, say f
 	return h.finish(ctx, turn, resolution.plan, german, say, start, timing, "executed")
 }
 
-// finish runs a plan's commands together and returns the spoken confirmation. A turn cancelled before its commands
-// are sent sends none; once sent they run to their end, and a turn cancelled meanwhile says nothing more.
+// finish runs an Assist turn plan's commands together and returns the spoken confirmation. A turn cancelled before its
+// commands are sent sends none; once sent they run to their end, and a turn cancelled meanwhile says nothing more.
 func (h *homeDirect) finish(ctx context.Context, turn uint64, plan *homePlan, german bool, say func(string) error,
+	start time.Time, timing map[string]int64, outcome string) (string, bool, error) {
+	return h.executePlan(ctx, turn, true, plan, german, say, start, timing, outcome)
+}
+
+func (h *homeDirect) executePlan(ctx context.Context, turn uint64, trackTurn bool, plan *homePlan, german bool, say func(string) error,
 	start time.Time, timing map[string]int64, outcome string) (string, bool, error) {
 	if err := ctx.Err(); err != nil {
 		return "", true, err
 	}
-	h.mu.Lock()
-	superseded := h.turn != turn
-	h.mu.Unlock()
-	if superseded {
-		return "", true, errHomeSuperseded
+	if trackTurn {
+		h.mu.Lock()
+		superseded := h.turn != turn
+		h.mu.Unlock()
+		if superseded {
+			return "", true, errHomeSuperseded
+		}
 	}
 	type result struct {
 		command homeCommand
@@ -444,12 +495,14 @@ func (h *homeDirect) finish(ctx context.Context, turn uint64, plan *homePlan, ge
 	timing["home_command_ms"] = time.Since(commandStart).Milliseconds()
 	timing["home_total_ms"] = time.Since(start).Milliseconds()
 	homeDirectories.update(h.key, done)
-	h.mu.Lock()
-	if h.turn == turn {
-		h.answered = true
-		h.timing = timing
+	if trackTurn {
+		h.mu.Lock()
+		if h.turn == turn {
+			h.answered = true
+			h.timing = timing
+		}
+		h.mu.Unlock()
 	}
-	h.mu.Unlock()
 	switch {
 	case failed == 0 && uncertain == 0:
 		h.log(outcome, "", timing)

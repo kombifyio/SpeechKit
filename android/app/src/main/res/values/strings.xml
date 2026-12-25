@@ -141,8 +141,9 @@
     <string name="onboarding_next">Next</string>
     <string name="onboarding_skip">Skip</string>
     <string name="onboarding_mic_title">Allow microphone</string>
-    <string name="onboarding_mic_body">SpeechKit needs microphone access to dictate and talk to Voice Agent directly from the keyboard.</string>
+    <string name="onboarding_mic_body">SpeechKit writes down what you say. It listens only while you dictate or talk to the Voice Agent.</string>
     <string name="onboarding_mic_action">Allow microphone</string>
+    <string name="onboarding_mic_settings">Open app settings</string>
     <string name="onboarding_mic_granted">Microphone access granted</string>
     <string name="onboarding_connection_title">Local &amp; Cloud mode</string>
     <string name="onboarding_connection_body">On-device dictation and text tools work immediately without an account. Connect kombify Cloud to also use cloud dictation and the Voice Agent.</string>

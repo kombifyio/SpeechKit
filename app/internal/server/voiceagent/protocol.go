@@ -3,6 +3,8 @@
 package voiceagent
 
 import (
+	"strings"
+
 	"github.com/kombifyio/SpeechKit/app/internal/store"
 	"github.com/kombifyio/SpeechKit/pkg/speechkit/speaker"
 	"github.com/kombifyio/SpeechKit/pkg/speechkit/x/voiceagent/a2a"
@@ -84,6 +86,7 @@ const (
 	EventTurnEnd          = "turn_end"
 	EventSessionResumable = "session_resumable"
 	EventSessionEnd       = "session_end"
+	EventDeviceAction     = "device_action"
 )
 
 // StartFrame is the mandatory first client frame. Fields marked optional
@@ -149,6 +152,75 @@ type StartFrame struct {
 	// own is Assist: it runs on the Companion route (STT, Companion, TTS) where
 	// the server has one, not on the account's Voice Agent model.
 	Wake *WakeCandidate `json:"wake,omitempty"`
+	// DeviceCapabilities advertises the client's audio format, duplex mode,
+	// supported local device_action kinds ("timer", "volume", "mute"), and
+	// local timer capacity so the server adapts negotiation and fallbacks.
+	DeviceCapabilities *DeviceCapabilities `json:"device_capabilities,omitempty"`
+	// DeviceID identifies the speaking edge device for multi-device wake arbitration.
+	DeviceID string `json:"device_id,omitempty"`
+	// AreaID is the structured room/area slug where the speaking device sits (e.g. "kitchen").
+	AreaID string `json:"area_id,omitempty"`
+	// RoomName is the human-readable room name where the speaking device sits (e.g. "Küche").
+	RoomName string `json:"room_name,omitempty"`
+}
+
+// DeviceAudioFormat declares one audio direction's codec and PCM parameters.
+type DeviceAudioFormat struct {
+	Codec      string `json:"codec,omitempty"` // "pcm16" | "opus"
+	SampleRate int    `json:"sample_rate,omitempty"`
+	Channels   int    `json:"channels,omitempty"`
+}
+
+// DeviceCapabilities declares the connected client's hardware and local action capabilities.
+type DeviceCapabilities struct {
+	AudioIn        *DeviceAudioFormat `json:"audio_in,omitempty"`
+	AudioOut       *DeviceAudioFormat `json:"audio_out,omitempty"`
+	Duplex         string             `json:"duplex,omitempty"` // "full_aec" | "full_energy" | "half_duplex"
+	Actions        []string           `json:"actions,omitempty"`
+	MaxLocalTimers int                `json:"max_local_timers,omitempty"`
+}
+
+// SupportsAction reports whether the client explicitly advertised support for
+// the given local device action family (e.g. "timer", "volume", "mute"). Nil
+// capabilities fail closed so clients without a device_action handler never
+// receive false confirmations.
+func (c *DeviceCapabilities) SupportsAction(name string) bool {
+	if c == nil {
+		return false
+	}
+	needle := strings.ToLower(strings.TrimSpace(name))
+	for _, a := range c.Actions {
+		if strings.EqualFold(strings.TrimSpace(a), needle) {
+			return true
+		}
+	}
+	return false
+}
+
+// EffectiveTimerLimit clamps serverMax to the device's advertised local timer
+// capacity when positive and lower than serverMax.
+func (c *DeviceCapabilities) EffectiveTimerLimit(serverMax int) int {
+	if c != nil && c.MaxLocalTimers > 0 && c.MaxLocalTimers < serverMax {
+		return c.MaxLocalTimers
+	}
+	return serverMax
+}
+
+// sanitizeDeviceLabel trims and bounds client-supplied device/room labels and
+// strips control characters so room hints stay safe in prompts and logs.
+func sanitizeDeviceLabel(raw string) string {
+	var b strings.Builder
+	for _, r := range strings.TrimSpace(raw) {
+		if r < 0x20 || r == 0x7f {
+			b.WriteByte(' ')
+			continue
+		}
+		b.WriteRune(r)
+		if b.Len() >= 64 {
+			break
+		}
+	}
+	return strings.TrimSpace(strings.Join(strings.Fields(b.String()), " "))
 }
 
 // WakeCandidate is the device's stage-one detection.
@@ -164,6 +236,12 @@ type WakeCandidate struct {
 	// Silent says that the device gave no sign of listening yet. It waits for
 	// the verdict and stays idle when the phrase is missing.
 	Silent bool `json:"silent,omitempty"`
+	// DeviceID optionally identifies the waking satellite when omitted on StartFrame.
+	DeviceID string `json:"device_id,omitempty"`
+	// RMSDB is the speech energy in dBFS around detection (used for multi-device arbitration).
+	RMSDB *float64 `json:"rms_db,omitempty"`
+	// SNRDB is the signal-to-noise ratio in dB above ambient floor (used for multi-device arbitration).
+	SNRDB *float64 `json:"snr_db,omitempty"`
 }
 
 // WakeResultFrame is wake_verified or wake_rejected. Phrase is the canonical
@@ -174,6 +252,8 @@ type WakeResultFrame struct {
 	// Matched on wake_verified says whether the phrase was found. A device
 	// that tunes its own cutoff learns from it, not from the frame type.
 	Matched *bool `json:"matched,omitempty"`
+	// Reason optionally explains why a wake candidate was rejected (e.g. "arbitrated_to_closer_device").
+	Reason string `json:"reason,omitempty"`
 }
 
 type ConversationControlStart struct {
@@ -289,12 +369,21 @@ type SequenceStepFrame struct {
 	Reason     string `json:"reason,omitempty"`
 }
 
+// DeviceActionReceipt carries a built-in voice/edge device utility action
+// (timer_set, timer_cancel, timer_ring, volume_set, volume_delta, mute) for
+// local execution on edge, desktop, and mobile clients (D-2026-12-20-02).
+type DeviceActionReceipt struct {
+	Action  string         `json:"action"`
+	Payload map[string]any `json:"payload,omitempty"`
+}
+
 type EventFrame struct {
 	Type string `json:"type"` // "event"
 	EventFrameFields
 	Conversation *a2a.VoiceModeReceipt   `json:"conversation,omitempty"`
 	Route        *RouteSwitchReceipt     `json:"route,omitempty"`
 	Turn         *store.VoiceTurnReceipt `json:"turn,omitempty"`
+	DeviceAction *DeviceActionReceipt    `json:"device_action,omitempty"`
 }
 
 type InterruptedFrame struct {

@@ -284,6 +284,36 @@ func (r *Router) ReadyHealthCheck(ctx context.Context) map[string]error {
 	return results
 }
 
+// Preconnector is an optional [Provider] extension for live playback: it opens
+// the provider's connection ahead of the first request, so a reply's first
+// sentence does not pay DNS, TCP and TLS setup before its audio. It
+// synthesizes nothing and reports nothing; a failure leaves the first request
+// to dial as before.
+type Preconnector interface {
+	Preconnect(ctx context.Context)
+}
+
+// Preconnect implements [Preconnector] for the provider a live request tries
+// first, the one [Router.SynthesizePCMStream] streams from.
+func (r *Router) Preconnect(ctx context.Context) {
+	if r == nil {
+		return
+	}
+	r.mu.RLock()
+	providers := make([]Provider, len(r.providers))
+	copy(providers, r.providers)
+	r.mu.RUnlock()
+	for _, p := range providers {
+		if !r.isAllowed(p) {
+			continue
+		}
+		if pre, ok := p.(Preconnector); ok {
+			pre.Preconnect(ctx)
+		}
+		return
+	}
+}
+
 // CloseIdleConnections asks HTTP-backed providers to drop idle connection pools.
 func (r *Router) CloseIdleConnections() {
 	if r == nil {
