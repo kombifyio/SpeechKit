@@ -40,7 +40,7 @@ This file owns the module cut and the dependency rules; CONTRACT maps types.
 ## Published artifacts
 
 Every module in the public table is published as an Apache-2.0 AAR, versioned
-from `.kombify/VERSION` like every other release artifact:
+with the release tag `speechkit-v<version>` like every other release artifact:
 
 | Coordinate | Module | Why it is published |
 |---|---|---|
@@ -128,6 +128,12 @@ not this APK starts from the public modules, not by copying `:app`.
    flat, and no test in this repo can hear that. The rate the track opened at
    is logged next to the capture rate, so `adb logcat -s sk.voice` is the
    diagnosis when a surface sounds wrong.
+   The player retains at least 400 ms of output capacity. On Android 12
+   and newer it can lower the [streaming start threshold](https://developer.android.com/reference/android/media/AudioTrack#setStartThresholdInFrames(int))
+   to 320 ms on a fresh track. The driver must accept that much audio in
+   160 ms across at least three arrivals spaced 20 ms or more apart.
+   A single burst, a larger route buffer, a slower stream or an unsupported
+   call keeps the platform setting. Hosts should send available PCM immediately.
    Turn taking for a duplex conversation is `io.kombify.speechkit.turn`
    `TurnEngine`, not a per-host state machine either. A surface that mutes the
    microphone during playback, adds a tail after it, or decides for itself

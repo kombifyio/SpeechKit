@@ -103,6 +103,7 @@ type transcribeResponse struct {
 	SourceInfo           *sourceMeta                     `json:"source,omitempty"`
 	Speakers             *speaker.DiarizationResult      `json:"speakers,omitempty"`
 	CustomizationActions []speechkit.CustomizationAction `json:"customization_actions,omitempty"`
+	persistenceDegraded  bool
 }
 
 type sourceMeta struct {

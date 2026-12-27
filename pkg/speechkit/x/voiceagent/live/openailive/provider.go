@@ -153,6 +153,9 @@ type Provider struct {
 	// outputOpen marks an assistant transcript that no turn end has closed
 	// yet. Only the Receive goroutine touches it.
 	outputOpen bool
+	// Remaining pause allowed after audio without an open transcript.
+	// Zero until audio starts. Like outputOpen, owned by Receive.
+	outputTailBytes int
 	// outputQuietAt is when the open transcript counts as finished; only
 	// output transcript deltas move it, not the continuous audio stream.
 	outputQuietAt time.Time

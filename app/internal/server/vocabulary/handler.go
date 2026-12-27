@@ -9,6 +9,7 @@ import (
 
 	"github.com/kombifyio/SpeechKit/app/internal/server/httpx"
 	"github.com/kombifyio/SpeechKit/app/internal/server/middleware"
+	"github.com/kombifyio/SpeechKit/app/internal/server/storageauth"
 	"github.com/kombifyio/SpeechKit/app/internal/store"
 	speechcustomize "github.com/kombifyio/SpeechKit/pkg/speechkit/customize"
 )
@@ -37,13 +38,15 @@ func (h *Handler) dictionary(w http.ResponseWriter, r *http.Request) {
 	}
 	switch r.Method {
 	case http.MethodGet:
-		if !validateScopeQuery(w, r) {
+		ctx, scopeErr := storageauth.ResolveCustomizationScopeContext(r.Context(), r, speechcustomize.ScopeRef{}, h.store, storageauth.ScopeTargetDictionary, false)
+		if scopeErr != nil {
+			httpx.WriteError(w, scopeErr.Status, scopeErr.Code, scopeErr.Message)
 			return
 		}
 		language := strings.TrimSpace(r.URL.Query().Get("language"))
-		entries, err := h.store.ListUserDictionaryEntries(r.Context(), language)
+		entries, err := h.store.ListUserDictionaryEntries(ctx, language)
 		if err != nil {
-			httpx.WriteError(w, http.StatusInternalServerError, "dictionary_read_failed", err.Error())
+			storageauth.WriteStoreError(w, http.StatusInternalServerError, "dictionary_read_failed", err)
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"entries": entries})
@@ -59,51 +62,24 @@ func (h *Handler) dictionary(w http.ResponseWriter, r *http.Request) {
 		if body.Language == "" {
 			body.Language = strings.TrimSpace(r.URL.Query().Get("language"))
 		}
-		if err := h.store.ReplaceUserDictionaryEntries(r.Context(), body.Language, body.Entries); err != nil {
-			httpx.WriteError(w, http.StatusInternalServerError, "dictionary_write_failed", err.Error())
+		ctx, scopeErr := storageauth.ResolveCustomizationScopeContext(r.Context(), r, speechcustomize.ScopeRef{}, h.store, storageauth.ScopeTargetDictionary, true)
+		if scopeErr != nil {
+			httpx.WriteError(w, scopeErr.Status, scopeErr.Code, scopeErr.Message)
 			return
 		}
-		entries, _ := h.store.ListUserDictionaryEntries(r.Context(), body.Language)
+		if err := h.store.ReplaceUserDictionaryEntries(ctx, body.Language, body.Entries); err != nil {
+			storageauth.WriteStoreError(w, http.StatusInternalServerError, "dictionary_write_failed", err)
+			return
+		}
+		entries, err := h.store.ListUserDictionaryEntries(ctx, body.Language)
+		if err != nil {
+			storageauth.WriteStoreError(w, http.StatusInternalServerError, "dictionary_read_failed", err)
+			return
+		}
 		writeJSON(w, http.StatusOK, map[string]any{"entries": entries})
 	default:
 		w.Header().Set("Allow", http.MethodGet+", "+http.MethodPost)
 		httpx.WriteError(w, http.StatusMethodNotAllowed, "method_not_allowed", "method not allowed on this resource")
-	}
-}
-
-func validateScopeQuery(w http.ResponseWriter, r *http.Request) bool {
-	query := r.URL.Query()
-	if query.Has("scope_key") && query.Get("scope_key") == "" {
-		httpx.WriteError(w, http.StatusBadRequest, "invalid_scope", "scope_key must not be empty; omit it for unkeyed scopes")
-		return false
-	}
-	values, exists := query["scope"]
-	if !exists {
-		return true
-	}
-	scope := ""
-	if len(values) > 0 {
-		scope = values[0]
-	}
-	if isPublishedScopeKind(speechcustomize.ScopeKind(scope)) {
-		return true
-	}
-	httpx.WriteError(w, http.StatusBadRequest, "invalid_scope", "scope must be one of builtin, app, install, org, workspace, user, session")
-	return false
-}
-
-func isPublishedScopeKind(kind speechcustomize.ScopeKind) bool {
-	switch kind {
-	case speechcustomize.ScopeBuiltin,
-		speechcustomize.ScopeApp,
-		speechcustomize.ScopeInstall,
-		speechcustomize.ScopeOrg,
-		speechcustomize.ScopeWorkspace,
-		speechcustomize.ScopeUser,
-		speechcustomize.ScopeSession:
-		return true
-	default:
-		return false
 	}
 }
 

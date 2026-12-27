@@ -20,9 +20,14 @@ type StoreConfig struct {
 	// migration role. Off (the default), a self-hosted server migrates its
 	// own database at start.
 	PostgresRuntimeRole bool `toml:"postgres_runtime_role"`
-	SaveAudio           bool `toml:"save_audio"`
-	AudioRetentionDays  int  `toml:"audio_retention_days"`
-	MaxAudioStorageMB   int  `toml:"max_audio_storage_mb"`
+	// PostgresEnforceDBContext fails closed on runtime-role Postgres queries
+	// that do not carry a verified database context token. Default false
+	// during Phase 1/2 expand rollout; enable once the edge proxy issues tokens
+	// for 100% of hosted requests and Phase 3 forced RLS is applied.
+	PostgresEnforceDBContext bool `toml:"postgres_enforce_db_context"`
+	SaveAudio                bool `toml:"save_audio"`
+	AudioRetentionDays       int  `toml:"audio_retention_days"`
+	MaxAudioStorageMB        int  `toml:"max_audio_storage_mb"`
 	// MeetingRetentionDays discards finished meetings older than this many
 	// days. Zero, the default, keeps them: a meeting is work someone did, not
 	// a by-product, so nothing is thrown away unless it is asked for. Pinned

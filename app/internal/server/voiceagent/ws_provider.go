@@ -178,7 +178,7 @@ type LiveConfigFrame struct {
 	StartSensitivity  string
 	EndSensitivity    string
 	PrefixPaddingMs   int32
-	SilenceDurationMs int32
+	SilenceDurationMs *int32 // nil defers to the actual provider, including a failover
 	ActivityHandling  string
 	TurnCoverage      string
 	// Thinking, affective dialog, context compression and proactivity
@@ -309,8 +309,9 @@ type SessionVocabulary struct {
 // VocabularyResolver returns the resolved vocabulary for one session: the
 // deployment's customization (builtin templates, operator vocabulary and the
 // owner's own words) for the session owner, narrowed by the signed vocabulary
-// preference captured at session mint.
-type VocabularyResolver func(ctx context.Context, userID, orgID string, prefs VoicePrefs, locale string) SessionVocabulary
+// preference captured at session mint. Database-context rejections are returned
+// so HTTP session mint fails closed.
+type VocabularyResolver func(ctx context.Context, userID, orgID string, prefs VoicePrefs, locale string) (SessionVocabulary, error)
 
 // PersonaResolver derives a LiveConfigFrame from a StartFrame. The server's
 // persona registry implements this in M5; for M4 a stub resolver is used

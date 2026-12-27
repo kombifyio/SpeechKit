@@ -8,6 +8,7 @@ import (
 
 	"github.com/kombifyio/SpeechKit/app/internal/server/httpx"
 	"github.com/kombifyio/SpeechKit/app/internal/server/middleware"
+	"github.com/kombifyio/SpeechKit/app/internal/server/storageauth"
 )
 
 func requireAdmin(w http.ResponseWriter, r *http.Request) bool {
@@ -30,7 +31,7 @@ func decodeJSON(w http.ResponseWriter, r *http.Request, dst any) bool {
 
 func writeList(w http.ResponseWriter, key string, value any, err error) {
 	if err != nil {
-		httpx.WriteError(w, http.StatusInternalServerError, key+"_read_failed", err.Error())
+		storageauth.WriteStoreError(w, http.StatusInternalServerError, key+"_read_failed", err)
 		return
 	}
 	writeJSON(w, map[string]any{key: value})

@@ -45,9 +45,10 @@ const (
 	// endpoint speaks the OpenAI chat-completions protocol.
 	deepgramThinkProviderDefault = "open_ai"
 
-	// Flux listen tuning ranges from the Voice Agent Settings schema. Values
-	// outside these bounds are rejected by Deepgram, so a misconfigured
-	// deployment must not be able to fail the handshake.
+	// https://developers.deepgram.com/docs/configure-voice-agent
+	// Keep the host's 0.9 ceiling for natural speech. With 1.0, turns
+	// depend on ForceEndTurn or the hard timeout.
+	deepgramEOTThresholdDefault  = 0.8 // Voice Agent API, distinct from standalone Flux STT
 	deepgramEOTThresholdMin      = 0.5
 	deepgramEOTThresholdMax      = 0.9
 	deepgramEagerEOTThresholdMin = 0.3

@@ -7,6 +7,8 @@ import (
 	"log/slog"
 	"net/http"
 	"runtime/debug"
+
+	"go.opentelemetry.io/otel/propagation"
 )
 
 // Recover turns panics in downstream handlers into 500 responses with a JSON
@@ -20,7 +22,10 @@ func Recover() Middleware {
 				if rec == nil {
 					return
 				}
-				slog.Error("handler panic", // #nosec G706 -- slog writes panic details as structured attributes, not interpolated log text.
+				// Recover surrounds RequestID. Extract just the W3C trace so
+				// a recovered panic can still be correlated with the inbound call.
+				ctx := propagation.TraceContext{}.Extract(r.Context(), propagation.HeaderCarrier(r.Header))
+				slog.ErrorContext(ctx, "handler panic", // #nosec G706 -- slog writes panic details as structured attributes, not interpolated log text.
 					"err", rec,
 					"method", r.Method,
 					"path", r.URL.Path,

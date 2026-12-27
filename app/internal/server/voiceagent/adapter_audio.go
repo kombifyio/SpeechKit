@@ -207,16 +207,22 @@ func (a *Adapter) relayQueuedOutput(ctx context.Context, q *providerOutputQueue)
 	}
 	if len(item.msg.Audio) > item.offset {
 		if bridge := a.activeMediaBridge(); bridge != nil {
-			// Preserve the existing LiveKit PCM bridge and its SDK pacing;
-			// WebSocket fragmentation applies only to the default transport.
+			// The SDK enqueues PCM locally and paces it on its own goroutine.
+			// Fence the enqueue with ClearQueue so an interrupted fragment
+			// cannot slip back into the queue after the acknowledgement.
 			a.writeMu.Lock()
-			muted := item.epoch <= a.mutedThrough
-			a.writeMu.Unlock()
-			if muted {
+			if a.mediaBridgeDone.Load() {
+				a.writeMu.Unlock()
+				return true // the next pump iteration uses the WebSocket
+			}
+			if item.epoch <= a.mutedThrough {
+				a.writeMu.Unlock()
 				q.muteThrough(item.epoch)
 				return true
 			}
-			if err := bridge.SendAudio(item.msg.Audio); err != nil {
+			err := bridge.SendAudio(item.msg.Audio)
+			a.writeMu.Unlock()
+			if err != nil {
 				a.sendProviderError(ctx, "audio_downstream_failed", err, true)
 				return false
 			}

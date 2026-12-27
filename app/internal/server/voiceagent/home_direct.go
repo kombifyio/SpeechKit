@@ -43,8 +43,6 @@ const (
 	homeDirectoryRead = 4 * time.Second
 	// homeCommandTimeout bounds one device command.
 	homeCommandTimeout = 4 * time.Second
-	// homeHoldOn is when a command still running gets a spoken "one moment".
-	homeHoldOn = 1200 * time.Millisecond
 	// homeQuestionTTL is how long the answer to "which room?" is awaited.
 	homeQuestionTTL   = 30 * time.Second
 	homeResponseLimit = 96 * 1024
@@ -61,10 +59,16 @@ type homeDirectoryCache struct {
 
 type homeDirectoryEntry struct {
 	devices []homeDevice // never changed in place: a command stores a changed copy
-	read    time.Time    // when the home last answered; zero before the first answer
+	read    time.Time    // start of the last successful read
+	changed time.Time    // a command invalidated previously read levels
 	loading chan struct{}
 	failed  time.Time // the last read failed: no new read before backoff has passed
 	backoff time.Duration
+}
+
+func (entry *homeDirectoryEntry) fresh(maxAge time.Duration) bool {
+	return !entry.read.IsZero() && time.Since(entry.read) < maxAge &&
+		(maxAge != homeLevelTTL || !entry.changed.After(entry.read))
 }
 
 func homeDirectoryKey(cfg LiveConfigFrame) string {
@@ -87,7 +91,7 @@ func (c *homeDirectoryCache) refresh(key string, fresh time.Duration, read func(
 	if entry.loading != nil {
 		return entry.loading
 	}
-	if !entry.read.IsZero() && time.Since(entry.read) < fresh {
+	if entry.fresh(fresh) {
 		return nil
 	}
 	if !entry.failed.IsZero() && time.Since(entry.failed) < entry.backoff {
@@ -96,15 +100,16 @@ func (c *homeDirectoryCache) refresh(key string, fresh time.Duration, read func(
 	loading := make(chan struct{})
 	entry.loading = loading
 	go func() {
+		started := time.Now()
 		ctx, cancel := context.WithTimeout(context.Background(), homeDirectoryRead)
 		devices, err := read(ctx)
 		cancel()
 		c.mu.Lock()
 		if err == nil {
-			entry.devices, entry.read, entry.failed = prepareHomeDevices(devices), time.Now(), time.Time{}
+			entry.devices, entry.read, entry.failed = prepareHomeDevices(devices), started, time.Time{}
 		} else {
-			if errors.Is(err, errHomeListPartial) {
-				// The household outgrew the list: an older full list no longer names every device either.
+			if errors.Is(err, errHomeListPartial) || errors.Is(err, errHomeSourceUnavailable) {
+				// A stale list no longer proves a unique match.
 				entry.devices, entry.read = nil, time.Time{}
 			}
 			entry.failed, entry.backoff = time.Now(), homeReadBackoff(err)
@@ -153,7 +158,7 @@ func (c *homeDirectoryCache) current(key string, maxAge time.Duration) ([]homeDe
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	entry := c.entries[key]
-	if entry == nil || entry.read.IsZero() || time.Since(entry.read) > maxAge {
+	if entry == nil || !entry.fresh(maxAge) {
 		return nil, false
 	}
 	return entry.devices, true
@@ -180,33 +185,29 @@ func (c *homeDirectoryCache) devices(ctx context.Context, key string, maxAge, wa
 	return nil, false
 }
 
-// update stores the state a command left behind, on a copy of the list it was planned on.
-func (c *homeDirectoryCache) update(key string, done []homeCommand) {
+// Keep confirmed state only. An accepted or ambiguous command invalidates
+// the previous level so a subsequent "brighter" cannot start from a guess.
+func (c *homeDirectoryCache) update(key string, changes map[string]string) {
+	if len(changes) == 0 {
+		return
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	entry := c.entries[key]
-	if entry == nil || len(done) == 0 {
+	if entry == nil {
 		return
 	}
 	devices := append([]homeDevice(nil), entry.devices...)
-	for _, command := range done {
-		for i := range devices {
-			if devices[i].EntityID != command.device.EntityID {
-				continue
-			}
-			switch command.action {
-			case "light.turn_on":
-				devices[i].State = "on"
-			case "light.turn_off":
-				devices[i].State = "off"
-			case "light.brightness":
-				devices[i].State = "on"
-				level := *command.brightnessPct
-				devices[i].BrightnessPct = &level
-			}
+	for i := range devices {
+		if state, changed := changes[devices[i].EntityID]; changed {
+			devices[i].State = state
+			devices[i].BrightnessPct = nil
 		}
 	}
 	entry.devices = devices
+	// Absolute commands can still use the directory. Only a relative
+	// command needs a level read that began after this acknowledgement.
+	entry.changed = time.Now()
 }
 
 // homeDirect is one voice session's direct home path.
@@ -263,38 +264,50 @@ func newHomeDirectForNative(cfg LiveConfigFrame, secret string) *homeDirect {
 	return h
 }
 
+// A handled turn is never delegated again, even if its outcome is uncertain.
+type homeResult struct {
+	text   string
+	status string
+}
+
 // runDirectTool executes a spoken smart-home command from Native Voice Agent
 // without requiring one-shot Assist mode or sharing Assist turn supersession.
 // Independent parallel Native tool calls cancel only via their own ctx.
-func (h *homeDirect) runDirectTool(ctx context.Context, utterance, locale string) (string, bool, error) {
+func (h *homeDirect) runDirectTool(ctx context.Context, utterance, locale string, warmOnly bool) (homeResult, error) {
 	if h == nil {
-		return "", false, nil
+		return homeResult{}, nil
 	}
 	if err := ctx.Err(); err != nil {
-		return "", true, err
+		return homeResult{}, err
 	}
 	start := time.Now()
 	timing := map[string]int64{}
 	german, ok := homeLanguage(locale)
 	if !ok {
-		german = false
+		return homeResult{}, nil
 	}
 	intent, ok := parseHomeIntent(utterance)
 	if !ok {
-		return "", false, nil
+		return homeResult{}, nil
 	}
-	devices, ok := homeDirectories.devices(ctx, h.key, homeListMaxAge(intent), homeDirectoryWait, h.readDevices)
+	var devices []homeDevice
+	if warmOnly {
+		devices, ok = homeDirectories.current(h.key, homeListMaxAge(intent))
+	} else {
+		devices, ok = homeDirectories.devices(ctx, h.key, homeListMaxAge(intent), homeDirectoryWait, h.readDevices)
+	}
+	timing["home_directory_ms"] = time.Since(start).Milliseconds()
 	if err := ctx.Err(); err != nil {
-		return "", true, err
+		return homeResult{}, err
 	}
 	if !ok || len(devices) == 0 {
-		return "", false, nil
+		return homeResult{}, nil
 	}
 	resolution, ok := resolveHomeIntentInArea(intent, devices, h.cfg.RoomName, h.cfg.AreaID)
 	if !ok || resolution.plan == nil || len(resolution.question) > 0 {
-		return "", false, nil
+		return homeResult{}, nil
 	}
-	return h.executePlan(ctx, 0, false, resolution.plan, german, nil, start, timing, "native_tool")
+	return h.executePlan(ctx, 0, false, resolution.plan, german, start, timing, "native_tool")
 }
 
 func (h *homeDirect) oneShot() bool {
@@ -335,11 +348,6 @@ func (h *homeDirect) complete(utterance, locale string) bool {
 	if _, ok := homeLanguage(locale); !ok {
 		return false
 	}
-	// "Licht an im" parses as "Licht an" (the parser skips such words), but the person is still naming the room.
-	words := homeWords(utterance)
-	if len(words) == 0 || homeOpenEnd[words[len(words)-1]] {
-		return false
-	}
 	intent, ok := parseHomeIntent(utterance)
 	if !ok {
 		return false
@@ -352,10 +360,9 @@ func (h *homeDirect) complete(utterance, locale string) bool {
 	return ok && resolution.plan != nil && len(resolution.question) == 0
 }
 
-// answer runs a spoken home command; handled is false when the turn belongs to the agent. say speaks a sentence
-// ahead of the answer (nil when the caller cannot). err ends a handled turn that was cancelled or overtaken before it
-// acted.
-func (h *homeDirect) answer(ctx context.Context, utterance, locale string, say func(string) error) (string, bool, error) {
+// answer runs a spoken home command. Only turns with no attempted
+// command and no clarification are handed to the agent.
+func (h *homeDirect) answer(ctx context.Context, utterance, locale string) (string, bool, error) {
 	if h == nil {
 		return "", false, nil
 	}
@@ -384,7 +391,7 @@ func (h *homeDirect) answer(ctx context.Context, utterance, locale string, say f
 		if chosen, ok := pickHomeGroup(utterance, pending.intent.class, pending.groups); ok {
 			plan, planned := planHomeCommands(pending.intent, chosen)
 			if planned {
-				return h.finish(ctx, turn, plan, german, say, start, timing, "answered_question")
+				return h.finish(ctx, turn, plan, german, start, timing, "answered_question")
 			}
 		}
 	}
@@ -427,74 +434,100 @@ func (h *homeDirect) answer(ctx context.Context, utterance, locale string, say f
 		h.log("asked", "", timing)
 		return homeQuestion(intent.class, resolution.question, german), true, nil
 	}
-	return h.finish(ctx, turn, resolution.plan, german, say, start, timing, "executed")
+	return h.finish(ctx, turn, resolution.plan, german, start, timing, "executed")
 }
 
 // finish runs an Assist turn plan's commands together and returns the spoken confirmation. A turn cancelled before its
 // commands are sent sends none; once sent they run to their end, and a turn cancelled meanwhile says nothing more.
-func (h *homeDirect) finish(ctx context.Context, turn uint64, plan *homePlan, german bool, say func(string) error,
+func (h *homeDirect) finish(ctx context.Context, turn uint64, plan *homePlan, german bool,
 	start time.Time, timing map[string]int64, outcome string) (string, bool, error) {
-	return h.executePlan(ctx, turn, true, plan, german, say, start, timing, outcome)
+	result, err := h.executePlan(ctx, turn, true, plan, german, start, timing, outcome)
+	return result.text, true, err
 }
 
-func (h *homeDirect) executePlan(ctx context.Context, turn uint64, trackTurn bool, plan *homePlan, german bool, say func(string) error,
-	start time.Time, timing map[string]int64, outcome string) (string, bool, error) {
+func (h *homeDirect) executePlan(ctx context.Context, turn uint64, trackTurn bool, plan *homePlan, german bool,
+	start time.Time, timing map[string]int64, outcome string) (homeResult, error) {
 	if err := ctx.Err(); err != nil {
-		return "", true, err
+		return homeResult{}, err
 	}
 	if trackTurn {
 		h.mu.Lock()
 		superseded := h.turn != turn
 		h.mu.Unlock()
 		if superseded {
-			return "", true, errHomeSuperseded
+			return homeResult{}, errHomeSuperseded
 		}
 	}
-	type result struct {
+	// Prepare every body-bound proof before committing the batch. A
+	// cancellation or signing failure here must leave every light alone.
+	// Once committed, all independent requests finish under their own
+	// timeouts even if a barge-in suppresses the spoken result.
+	commandStart := time.Now()
+	requests := make([]*http.Request, len(plan.commands))
+	for i, command := range plan.commands {
+		request, err := h.prepare(ctx, command.payload())
+		if err != nil {
+			requests = nil
+			break
+		}
+		requests[i] = request
+	}
+	if err := ctx.Err(); err != nil {
+		return homeResult{}, err
+	}
+	type commandResult struct {
 		command homeCommand
+		state   string
 		err     error
 	}
-	results := make(chan result, len(plan.commands))
-	commandStart := time.Now()
-	for _, command := range plan.commands {
-		go func() { results <- result{command: command, err: h.runCommand(ctx, command)} }()
+	results := make(chan commandResult, len(plan.commands))
+	for i, command := range plan.commands {
+		if requests == nil {
+			results <- commandResult{command: command, err: errHomeNotSent}
+			continue
+		}
+		go func() {
+			state, err := h.dispatch(requests[i], command.device.EntityID, command.action)
+			results <- commandResult{command, state, err}
+		}()
 	}
-	var done []homeCommand
-	failed, uncertain := 0, 0
-	holdOn := time.NewTimer(homeHoldOn)
-	defer holdOn.Stop()
-	for received := 0; received < len(plan.commands); {
+	changes := make(map[string]string, len(plan.commands))
+	confirmed, accepted, uncertain := 0, 0, 0
+	observe := func(r commandResult) {
+		switch {
+		case r.err != nil:
+			if !homeOutcomeUncertain(r.err) {
+				return
+			}
+			uncertain++
+		case r.state != "":
+			confirmed++
+		default:
+			accepted++
+		}
+		if r.command.device.Kind == "light" {
+			changes[r.command.device.EntityID] = r.state
+		}
+	}
+	for pending := len(plan.commands); pending > 0; pending-- {
 		select {
 		case r := <-results:
-			received++
-			switch {
-			case r.err == nil:
-				done = append(done, r.command)
-			case homeOutcomeUncertain(r.err):
-				uncertain++
-			default:
-				failed++
-			}
-		case <-holdOn.C:
-			if say != nil && ctx.Err() == nil {
-				_ = say(homeHoldOnText(german))
-			}
+			observe(r)
 		case <-ctx.Done():
-			// The commands still running keep the device list current when they end.
-			go func(pending int) {
-				for ; pending > 0; pending-- {
-					if r := <-results; r.err == nil {
-						homeDirectories.update(h.key, []homeCommand{r.command})
-					}
+			// Already dispatched commands finish, without speaking over
+			// the next turn. Transfer sole ownership of changes to the drain.
+			go func() {
+				for range pending {
+					observe(<-results)
 				}
-			}(len(plan.commands) - received)
-			homeDirectories.update(h.key, done)
-			return "", true, ctx.Err()
+				homeDirectories.update(h.key, changes)
+			}()
+			return homeResult{}, ctx.Err()
 		}
 	}
 	timing["home_command_ms"] = time.Since(commandStart).Milliseconds()
 	timing["home_total_ms"] = time.Since(start).Milliseconds()
-	homeDirectories.update(h.key, done)
+	homeDirectories.update(h.key, changes)
 	if trackTurn {
 		h.mu.Lock()
 		if h.turn == turn {
@@ -503,20 +536,21 @@ func (h *homeDirect) executePlan(ctx context.Context, turn uint64, trackTurn boo
 		}
 		h.mu.Unlock()
 	}
+	var result homeResult
 	switch {
-	case failed == 0 && uncertain == 0:
-		h.log(outcome, "", timing)
-		return homeConfirmation(plan, german), true, nil
-	case len(done) > 0:
-		h.log(outcome, "partial", timing)
-		return homeText(german, "Das hat nur teilweise geklappt.", "That only partly worked."), true, nil
+	case confirmed == len(plan.commands):
+		result = homeResult{homeConfirmation(plan, german), "confirmed"}
+	case confirmed+accepted == len(plan.commands):
+		result = homeResult{homeText(german, "Befehl angenommen.", "Command accepted."), "accepted"}
+	case confirmed+accepted > 0:
+		result = homeResult{homeText(german, "Nur ein Teil wurde bestätigt.", "Only some commands were acknowledged."), "partial"}
 	case uncertain > 0:
-		h.log(outcome, "uncertain", timing)
-		return homeText(german, "Ich bin nicht sicher, ob das geklappt hat.", "I'm not sure that worked."), true, nil
+		result = homeResult{homeText(german, "Die Bestätigung fehlt.", "No confirmation received."), "uncertain"}
 	default:
-		h.log(outcome, "failed", timing)
-		return homeText(german, "Das hat nicht geklappt.", "That didn't work."), true, nil
+		result = homeResult{homeText(german, "Das hat nicht geklappt.", "That didn't work."), "failed"}
 	}
+	h.log(outcome, result.status, timing)
+	return result, nil
 }
 
 func (h *homeDirect) log(outcome, detail string, timing map[string]int64) {
@@ -574,6 +608,7 @@ var errHomeNotSent = errors.New("voiceagent: home request not sent")
 
 // errHomeListPartial is a device list the route cut short: without every device, "Licht an" could miss the room meant.
 var errHomeListPartial = errors.New("voiceagent: home device list partial")
+var errHomeSourceUnavailable = errors.New("voiceagent: home source unavailable")
 
 func homeErrorCode(err error) string {
 	var route *homeRouteError
@@ -591,34 +626,88 @@ func homeErrorCode(err error) string {
 
 func (h *homeDirect) readDevices(ctx context.Context) ([]homeDevice, error) {
 	var state struct {
+		Op        string       `json:"op"`
 		Devices   []homeDevice `json:"devices"`
 		Truncated bool         `json:"truncated"`
+		Reason    string       `json:"reason"`
 	}
-	if err := h.call(ctx, map[string]any{"op": "state"}, &state); err != nil {
+	request, err := h.prepare(ctx, map[string]any{"op": "state"})
+	if err != nil {
 		return nil, err
 	}
-	if state.Truncated {
+	if err := h.send(request, &state); err != nil {
+		return nil, err
+	}
+	if state.Reason == "home_sources_unavailable" {
+		return nil, errHomeSourceUnavailable
+	}
+	if state.Truncated || state.Op != "state" {
 		return nil, errHomeListPartial
+	}
+	seen := make(map[string]bool, len(state.Devices))
+	for _, device := range state.Devices {
+		if device.EntityID == "" || seen[device.EntityID] {
+			return nil, errHomeListPartial
+		}
+		seen[device.EntityID] = true
 	}
 	return state.Devices, nil
 }
 
-func (h *homeDirect) runCommand(ctx context.Context, command homeCommand) error {
-	// A command the person gave runs to its end even when they speak again meanwhile.
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), homeCommandTimeout)
+func (h *homeDirect) command(ctx context.Context, body map[string]any) (string, error) {
+	request, err := h.prepare(ctx, body)
+	if err != nil {
+		return "", err
+	}
+	if ctx.Err() != nil {
+		return "", errHomeNotSent
+	}
+	entity, _ := body["entity_id"].(string)
+	action, _ := body["action_type"].(string)
+	return h.dispatch(request, entity, action)
+}
+
+// dispatch checks the receipt even for a 2xx. Only the exact device
+// and action in the signed request can acknowledge this command.
+func (h *homeDirect) dispatch(request *http.Request, entity, action string) (string, error) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(request.Context()), homeCommandTimeout)
 	defer cancel()
+	var receipt struct {
+		Op     string `json:"op"`
+		Entity string `json:"entity_id"`
+		Action string `json:"action_type"`
+		State  string `json:"new_state"`
+	}
+	if err := h.send(request.WithContext(ctx), &receipt); err != nil {
+		return "", err
+	}
+	if receipt.Op != "command" || receipt.Entity != entity || receipt.Action != action {
+		return "", &homeRouteError{status: http.StatusBadGateway, code: "home_receipt_invalid"}
+	}
+	// A scene receipt or an "on" result for brightness is no proof of
+	// a scene's effects or a specific level. No extra read or retry.
+	if (action == "light.turn_on" && receipt.State == "on") || (action == "light.turn_off" && receipt.State == "off") {
+		return receipt.State, nil
+	}
+	return "", nil
+}
+
+func (command homeCommand) payload() map[string]any {
 	body := map[string]any{"op": "command", "entity_id": command.device.EntityID, "action_type": command.action}
 	if command.brightnessPct != nil {
 		body["brightness_pct"] = *command.brightnessPct
 	}
-	return h.call(ctx, body, nil)
+	return body
 }
 
-// call sends one request to the voice home route with a fresh single-use turn proof bound to its body.
-func (h *homeDirect) call(ctx context.Context, payload map[string]any, into any) error {
+// prepare signs one request to the voice home route with a fresh single-use turn proof bound to its body.
+func (h *homeDirect) prepare(ctx context.Context, payload map[string]any) (*http.Request, error) {
+	if ctx.Err() != nil {
+		return nil, errHomeNotSent
+	}
 	body, err := json.Marshal(payload)
 	if err != nil {
-		return errHomeNotSent
+		return nil, errHomeNotSent
 	}
 	// The delegation's request binding covers the path it is sent to: sign for the home endpoint.
 	signed := h.cfg
@@ -626,15 +715,19 @@ func (h *homeDirect) call(ctx context.Context, payload map[string]any, into any)
 	headers, err := registeredAgentHeaders(signed, h.secret)(ctx, a2a.RequestContext{
 		TargetAgentID: h.cfg.AgentTargetID, SessionID: firstNonBlank(h.cfg.AISessionID, h.cfg.VoiceSessionID), RequestBody: body})
 	if err != nil {
-		return errors.Join(errHomeNotSent, err)
+		return nil, errors.Join(errHomeNotSent, err)
 	}
 	request, err := http.NewRequestWithContext(ctx, http.MethodPost, h.cfg.HomeEndpoint, bytes.NewReader(body))
 	if err != nil {
-		return errHomeNotSent
+		return nil, errHomeNotSent
 	}
 	request.Header = headers.Clone()
 	request.Header.Set("Content-Type", "application/json")
 	request.Header.Set("Accept", "application/json")
+	return request, nil
+}
+
+func (h *homeDirect) send(request *http.Request, into any) error {
 	response, err := h.client.Do(request)
 	if err != nil {
 		var dial *net.OpError
@@ -657,9 +750,6 @@ func (h *homeDirect) call(ctx context.Context, payload map[string]any, into any)
 		_ = json.Unmarshal(data, &denial)
 		return &homeRouteError{status: response.StatusCode, code: firstNonBlank(denial.Reason, http.StatusText(response.StatusCode))}
 	}
-	if into == nil {
-		return nil
-	}
 	if json.Unmarshal(data, into) != nil {
 		return &homeRouteError{status: http.StatusBadGateway, code: "home_response_invalid"}
 	}
@@ -673,58 +763,20 @@ func homeText(german bool, de, en string) string {
 	return en
 }
 
-func homeHoldOnText(german bool) string { return homeText(german, "Einen Moment.", "One moment.") }
-
-// homeConfirmation is the one short sentence a done command gets.
+// homeConfirmation is reserved for observed on/off state.
 func homeConfirmation(plan *homePlan, german bool) string {
 	many := len(plan.commands) > 1
-	switch plan.class {
-	case homeClassCover:
-		subject := homeText(german, "Rollo", "The blind")
-		if many {
-			subject = homeText(german, "Rollos", "The blinds")
-		}
-		switch plan.verb {
-		case homeVerbOpen:
-			if many {
-				return subject + homeText(german, " fahren hoch.", " are going up.")
-			}
-			return subject + homeText(german, " fährt hoch.", " is going up.")
-		case homeVerbClose:
-			if many {
-				return subject + homeText(german, " fahren runter.", " are going down.")
-			}
-			return subject + homeText(german, " fährt runter.", " is going down.")
-		default:
-			return subject + homeText(german, " gestoppt.", " stopped.")
-		}
-	case homeClassScene:
-		name := strings.TrimSpace(plan.commands[0].device.Name)
-		if name == "" {
-			return homeText(german, "Szene ist aktiv.", "Scene is on.")
-		}
-		return homeText(german, "Szene "+name+" ist aktiv.", "Scene "+name+" is on.")
+	off := plan.commands[0].action == "light.turn_off"
+	switch {
+	case many && off:
+		return homeText(german, "Lichter sind aus.", "Lights are off.")
+	case many:
+		return homeText(german, "Lichter sind an.", "Lights are on.")
+	case off:
+		return homeText(german, "Licht ist aus.", "Light is off.")
+	default:
+		return homeText(german, "Licht ist an.", "Light is on.")
 	}
-	subject, verb := homeText(german, "Licht", "Light"), homeText(german, " ist", " is")
-	if many {
-		subject, verb = homeText(german, "Lichter", "Lights"), homeText(german, " sind", " are")
-	}
-	switch plan.verb {
-	case homeVerbOff:
-		return subject + verb + homeText(german, " aus.", " off.")
-	case homeVerbLevel, homeVerbBrighter, homeVerbDimmer:
-		if plan.verb == homeVerbLevel && plan.level == 0 {
-			return subject + verb + homeText(german, " aus.", " off.")
-		}
-		if many && plan.verb != homeVerbLevel {
-			if plan.verb == homeVerbBrighter {
-				return homeText(german, "Lichter sind heller.", "Lights are brighter.")
-			}
-			return homeText(german, "Lichter sind gedimmt.", "Lights are dimmed.")
-		}
-		return subject + homeText(german, fmt.Sprintf(" auf %d Prozent.", plan.level), fmt.Sprintf(" at %d percent.", plan.level))
-	}
-	return subject + verb + homeText(german, " an.", " on.")
 }
 
 // homeQuestion asks once which room a command means, naming at most four of them.
@@ -761,14 +813,14 @@ func newHomeDirectAgent(inner publiccascaded.Agent, home *homeDirect) publiccasc
 }
 
 func (a *homeDirectAgent) Run(ctx context.Context, input publiccascaded.AgentInput) (publiccascaded.AgentOutput, error) {
-	if text, ok, err := a.home.answer(ctx, input.Utterance, input.Locale, nil); ok {
+	if text, ok, err := a.home.answer(ctx, input.Utterance, input.Locale); ok {
 		return publiccascaded.AgentOutput{Text: text}, err
 	}
 	return a.inner.Run(ctx, input)
 }
 
 func (a *homeDirectAgent) Stream(ctx context.Context, input publiccascaded.AgentInput, emit func(string) error) (publiccascaded.AgentOutput, error) {
-	if text, ok, err := a.home.answer(ctx, input.Utterance, input.Locale, homeSay(emit)); ok {
+	if text, ok, err := a.home.answer(ctx, input.Utterance, input.Locale); ok {
 		if err != nil {
 			return publiccascaded.AgentOutput{}, err
 		}
@@ -800,14 +852,6 @@ func (a *homeDirectAgent) LastTurnTiming() map[string]int64 {
 	return nil
 }
 
-// homeSay speaks a sentence of its own, ending it so it is spoken at once.
-func homeSay(emit func(string) error) func(string) error {
-	if emit == nil {
-		return nil
-	}
-	return func(text string) error { return emit(text + " ") }
-}
-
 // nativeHomeDirectAgent is homeDirectAgent behind a native media callback.
 type nativeHomeDirectAgent struct {
 	inner a2a.TurnStreamer
@@ -822,7 +866,7 @@ func newNativeHomeDirectAgent(inner a2a.TurnStreamer, home *homeDirect) a2a.Turn
 }
 
 func (n *nativeHomeDirectAgent) StreamTurn(ctx context.Context, input publiccascaded.AgentInput, turnID string, emit func(string) error) (publiccascaded.AgentOutput, error) {
-	if text, ok, err := n.home.answer(ctx, input.Utterance, input.Locale, homeSay(emit)); ok {
+	if text, ok, err := n.home.answer(ctx, input.Utterance, input.Locale); ok {
 		if err != nil {
 			return publiccascaded.AgentOutput{}, err
 		}

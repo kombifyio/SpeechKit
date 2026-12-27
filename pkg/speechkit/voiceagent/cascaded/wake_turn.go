@@ -152,18 +152,19 @@ func (p *Provider) recognizeEarlyLocked(silentFor int64) {
 	wake := p.wake
 	// Until the room is known every sound in it counts as heard, and no recognition would stay the turn's.
 	if wake == nil || silentFor < recognitionFlushSilenceMs || !p.room.known() || wake.asked >= wakeEarlyLimit ||
-		p.earlyLocked(wake) != nil {
+		p.awaitingVoiceConfirmLocked() || p.earlyLocked(wake) != nil {
 		return
 	}
 	if wake.early != nil {
 		wake.early.cancel() // the speaker went on: its words are not the turn's any more
 	}
 	ctx, cancel := context.WithCancel(p.sessionCtx)
-	early := &earlyRecognition{upTo: len(p.buffer), cancel: cancel, done: make(chan struct{}), err: errNotRecognized}
+	upTo := len(p.buffer) &^ 1
+	early := &earlyRecognition{upTo: upTo, cancel: cancel, done: make(chan struct{}), err: errNotRecognized}
 	wake.early = early
 	wake.asked++
 	opts, heard := p.transcribeOptsLocked(), wake.forAudio(p.heardFrom)
-	pcm := append([]byte(nil), p.buffer...)
+	pcm := append([]byte(nil), p.buffer[:upTo]...)
 	complete, normalize, locale := p.complete, p.normalizeTranscript, p.locale
 	go func() {
 		defer cancel()
@@ -192,7 +193,7 @@ func (p *Provider) recognizeEarlyLocked(silentFor int64) {
 // earlyLocked is the wake turn's early recognition while it still has every word: nothing was heard since it was asked
 // for. Called with p.mu held.
 func (p *Provider) earlyLocked(wake *wakeTurn) *earlyRecognition {
-	if wake == nil || wake.early == nil || max(p.voicedUntil, p.soundedUntil) > wake.early.upTo {
+	if wake == nil || wake.early == nil || max(p.voicedUntil, p.soundedUntil, p.pendingUntil) > wake.early.upTo {
 		return nil
 	}
 	const block = roomBlockMs * 32 // 16 kHz mono signed 16-bit: 32 bytes per millisecond

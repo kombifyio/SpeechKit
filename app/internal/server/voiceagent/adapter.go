@@ -39,6 +39,9 @@ type Adapter struct {
 	// WakeVerifier checks start frames that carry a wake candidate before any
 	// provider connects (wake_verify.go). Nil skips the stage.
 	WakeVerifier WakeVerifier
+	// PersonalWake returns the session owner's own wake calibration for the
+	// verifier (wake_personal.go). Nil uses none.
+	PersonalWake PersonalWakeLookup
 	// Vocabulary resolves the session's recognition keyterms. Nil sends none.
 	Vocabulary          VocabularyResolver
 	normalizeTranscript func(string) string
@@ -186,6 +189,8 @@ type Adapter struct {
 	// (providerSwitched); readPump reads it per frame, so it is an atomic.
 	mediaTransportNow atomic.Value // string
 	mediaBridge       MediaBridge
+	// Immutable before the LiveKit control pump starts.
+	bridgeAutomatic bool
 	// mediaBridgeDone marks the bridge closed. A failover that ends LiveKit
 	// media mid-session moves the session to its WebSocket audio, so the
 	// pumps read the bridge through activeMediaBridge and never write into a
@@ -201,16 +206,16 @@ type Adapter struct {
 // The turn/task ID snapshot comes from the mutex-guarded turn tracker and is
 // a copy, so it is safe from any goroutine; the IDs join this ledger row to
 // the per-turn delivery records without changing the reported minutes.
-func (a *Adapter) voiceSegmentUsage(segment voiceBudgetSegment) VoiceUsage {
+func (a *Adapter) voiceSegmentUsage(segment wssession.VoiceBudgetSegment) VoiceUsage {
 	a.dialog.turnRecords.bind(a.Session.ID)
 	// Each settlement carries only its own segment's delta turn/task IDs:
 	// a renewal reports the turns since the last settled segment, and the
 	// final settlement only the turns after it — never cumulative totals.
 	turnIDs, taskIDs, pairings, late := a.dialog.turnRecords.deltaReport()
-	return VoiceUsage{SessionID: a.Session.ID, AISessionID: a.Session.AISessionID, Provider: segment.provider,
-		Duration: segment.duration, OwnerUserID: a.Session.Owner.UserID, OwnerOrgID: a.Session.Owner.OrgID,
-		ReservationID: segment.budget.ReservationID, ReceiptToken: segment.budget.ReceiptToken, Segment: segment.segment,
-		Overage: segment.budget.Grace, TurnIDs: turnIDs, TaskIDs: taskIDs, TurnTasks: pairings, LateTurnTasks: late}
+	return VoiceUsage{SessionID: a.Session.ID, AISessionID: a.Session.AISessionID, Provider: segment.Provider,
+		Duration: segment.Duration, OwnerUserID: a.Session.Owner.UserID, OwnerOrgID: a.Session.Owner.OrgID,
+		ReservationID: segment.Budget.ReservationID, ReceiptToken: segment.Budget.ReceiptToken, Segment: segment.Segment,
+		Overage: segment.Budget.Grace, TurnIDs: turnIDs, TaskIDs: taskIDs, TurnTasks: pairings, LateTurnTasks: late}
 }
 
 // activateVoiceBudget holds the minutes of a prepared reservation from now and
@@ -218,7 +223,7 @@ func (a *Adapter) voiceSegmentUsage(segment voiceBudgetSegment) VoiceUsage {
 // authority cannot verify never refuses the conversation (D-2026-12-09-02):
 // the prepared hold settles at zero, the session continues on the 60-minute
 // grace window, and the minutes it produces settle afterwards as overage.
-func (a *Adapter) activateVoiceBudget(ctx context.Context, lease *voiceBudgetLease) {
+func (a *Adapter) activateVoiceBudget(ctx context.Context, lease *wssession.VoiceBudgetLease) {
 	activationCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	if a.ActivateVoiceBudget == nil {
@@ -229,7 +234,7 @@ func (a *Adapter) activateVoiceBudget(ctx context.Context, lease *voiceBudgetLea
 	if err == nil {
 		now := a.now()
 		activated, activateErr := activatedVoiceBudget(a.Session.VoiceBudget, grant, now)
-		if activateErr == nil && lease != nil && lease.activate(activated, now) == nil {
+		if activateErr == nil && lease != nil && lease.Activate(activated, now) == nil {
 			return
 		}
 		if activateErr != nil {
@@ -243,7 +248,7 @@ func (a *Adapter) activateVoiceBudget(ctx context.Context, lease *voiceBudgetLea
 // cannot be verified, on the 60-minute grace window of D-2026-12-09-02. The
 // prepared hold is settled at zero so Cloud releases it, and the connected
 // minutes that follow are recorded as overage for post-hoc settlement.
-func (a *Adapter) failOpenVoiceBudget(lease *voiceBudgetLease, cause error) {
+func (a *Adapter) failOpenVoiceBudget(lease *wssession.VoiceBudgetLease, cause error) {
 	if a.Session == nil {
 		return
 	}
@@ -254,12 +259,12 @@ func (a *Adapter) failOpenVoiceBudget(lease *voiceBudgetLease, cause error) {
 	a.graceOnce.Do(func() {
 		if a.OnUsage != nil && a.Session.VoiceBudget.ReservationID != "" {
 			// The prepared hold keeps no minutes for this conversation.
-			a.OnUsage(a.voiceSegmentUsage(voiceBudgetSegment{budget: a.Session.VoiceBudget}))
+			a.OnUsage(a.voiceSegmentUsage(wssession.VoiceBudgetSegment{Budget: a.Session.VoiceBudget}))
 		}
 	})
 	now := a.now()
 	if lease != nil {
-		if err := lease.grace(wssession.GraceBudget(now), now); err != nil {
+		if err := lease.Grace(wssession.GraceBudget(now), now); err != nil {
 			slog.Warn("voiceagent: Voice grace window not installed", "session_id", a.Session.ID, "code", code) // #nosec G706 -- IDs are structured attributes.
 			return
 		}
@@ -282,16 +287,21 @@ func (a *Adapter) Run(parent context.Context) {
 	defer cancel()
 	endReason := "error"
 	var connectedAt time.Time
-	var budget *voiceBudgetLease
+	var budget *wssession.VoiceBudgetLease
 	// Reserved sessions settle through a trusted final receipt even when
 	// provider admission fails. Local sessions meter only successful connects.
 	defer func() {
-		if a.OnUsage == nil || a.Session == nil || (connectedAt.IsZero() && a.Session.VoiceBudget.ReservationID == "") {
-			return
-		}
 		endedAt := a.now()
 		if budget != nil {
-			a.OnUsage(a.voiceSegmentUsage(budget.finish(endedAt)))
+			// A grace-only session still owns a timer, even when it never
+			// connected or has no usage reporter.
+			segment := budget.Finish(endedAt)
+			if a.OnUsage != nil && (!connectedAt.IsZero() || segment.Budget.ReservationID != "") {
+				a.OnUsage(a.voiceSegmentUsage(segment))
+			}
+			return
+		}
+		if a.OnUsage == nil || a.Session == nil || connectedAt.IsZero() {
 			return
 		}
 		duration := time.Duration(0)
@@ -302,7 +312,7 @@ func (a *Adapter) Run(parent context.Context) {
 		if a.Provider != nil {
 			provider = normalizeProviderName(a.Provider.Name())
 		}
-		a.OnUsage(a.voiceSegmentUsage(voiceBudgetSegment{budget: a.Session.VoiceBudget, provider: provider, duration: duration}))
+		a.OnUsage(a.voiceSegmentUsage(wssession.VoiceBudgetSegment{Budget: a.Session.VoiceBudget, Provider: provider, Duration: duration}))
 	}()
 	defer func() {
 		if a.OnEnd != nil {
@@ -310,15 +320,16 @@ func (a *Adapter) Run(parent context.Context) {
 		}
 		a.sendSessionEnd(context.WithoutCancel(parent), endReason)
 	}()
-	if a.Session != nil && a.Session.VoiceBudget.ReservationID != "" {
+	mediaOnly := a.mediaOnly()
+	if !mediaOnly && a.Session != nil && (a.Session.VoiceBudget.ReservationID != "" || a.Session.VoiceBudget.Grace) {
 		var expire context.CancelCauseFunc
 		ctx, expire = context.WithCancelCause(ctx)
-		budget = newVoiceBudgetLease(a.Session.VoiceBudget, func() { expire(errVoiceBudgetExpired) })
-		// A paid window that lapses mid-conversation settles its own segment and
-		// continues on the grace window; that overage is reported here.
+		// Install the settlement callback before arming a possibly short deadline.
+		var settle func(wssession.VoiceBudgetSegment)
 		if a.OnUsage != nil {
-			budget.onSegment = func(segment voiceBudgetSegment) { a.OnUsage(a.voiceSegmentUsage(segment)) }
+			settle = func(segment wssession.VoiceBudgetSegment) { a.OnUsage(a.voiceSegmentUsage(segment)) }
 		}
+		budget = wssession.NewVoiceBudgetLease(a.Session.VoiceBudget, func() { expire(errVoiceBudgetExpired) }, settle)
 		defer expire(nil)
 		// The budget reservation and the delegated authorization are two
 		// independent lifetimes. A registered-agent or own-endpoint session
@@ -332,7 +343,7 @@ func (a *Adapter) Run(parent context.Context) {
 		// had reserved a later budget window.
 		if !a.Session.AnonymousGuide && a.SetVoiceBudgetRenewer != nil {
 			a.SetVoiceBudgetRenewer(func(next wssession.VoiceBudget) error {
-				previous, err := budget.renew(next, a.now())
+				previous, err := budget.Renew(next, a.now())
 				if err == nil && a.OnUsage != nil {
 					a.OnUsage(a.voiceSegmentUsage(previous))
 				}
@@ -341,7 +352,7 @@ func (a *Adapter) Run(parent context.Context) {
 			defer a.SetVoiceBudgetRenewer(nil)
 		}
 	}
-	budgetEnded := budget.ended
+	budgetEnded := budget.Ended
 	var authorizationExpiry time.Time
 	var renewableEnded func() bool
 	if a.Session != nil && (a.Session.VoiceAgentBinding.TargetAgentID != "" || a.Session.VoiceAgentBinding.DirectEndpoint != nil || a.Session.VoiceAgentBinding.ModeBinding != "") {
@@ -416,7 +427,14 @@ func (a *Adapter) Run(parent context.Context) {
 		// tools, instructions, recognition profile or media transport.
 		start = StartFrame{Type: MsgStart, Provider: "anonymous-guide", Locale: a.Session.AnonymousLocale, MediaTransport: MediaTransportWebSocket}
 	}
-	if a.Session != nil && a.Session.Owner.VoiceInDoubt {
+	if mediaOnly {
+		// Prepared tickets and standby sockets use no provider minutes.
+		// Start the single, non-renewable hour only on the accepted start.
+		var expire context.CancelCauseFunc
+		ctx, expire = context.WithCancelCause(ctx)
+		defer expire(nil)
+		budget = wssession.NewVoiceBudgetLease(wssession.GraceBudget(time.Now()), func() { expire(errVoiceBudgetExpired) }, nil)
+		budgetEnded = budget.Ended
 		// Installed clients can still request agent-specific capabilities.
 		// Only language and media preferences carry into the standalone voice session.
 		var safeWake *WakeCandidate
@@ -438,6 +456,13 @@ func (a *Adapter) Run(parent context.Context) {
 	// session without a redeploy.
 	if a.Provider == nil {
 		requested := start.Provider
+		if mediaOnly {
+			requested = a.standaloneProvider()
+			if requested == "" {
+				a.sendFatalError(ctx, "provider_unavailable", "No standalone voice provider is configured.")
+				return
+			}
+		}
 		mediaProvider := normalizeProviderName(start.MediaProvider)
 		if mediaProvider == "" && a.native != nil && a.Session != nil && a.Session.VoiceAgentBinding.TargetAgentID != "" && a.Session.VoiceAgentBinding.DirectEndpoint == nil && a.Session.VoiceBudget.ReservationID != "" && a.Session.VoiceAgentBinding.ConsentVerified && a.Session.VoiceAgentBinding.CloudProcessing {
 			candidate := normalizeProviderName(requested)
@@ -585,14 +610,14 @@ func (a *Adapter) Run(parent context.Context) {
 	cfg.ThinkMode = thinkMode
 	cfg.DeviceCapabilities = start.DeviceCapabilities
 	signedDeviceID := ""
-	if a.Session != nil {
+	if a.Session != nil && !mediaOnly {
 		signedDeviceID = strings.TrimSpace(a.Session.Owner.DeviceID)
 	}
 	cfg.DeviceID = firstNonBlank(signedDeviceID, sanitizeDeviceLabel(start.DeviceID))
 	cfg.AreaID = sanitizeDeviceLabel(start.AreaID)
 	cfg.RoomName = sanitizeDeviceLabel(start.RoomName)
 	a.locale = cfg.Locale
-	if a.Session != nil {
+	if a.Session != nil && !mediaOnly {
 		binding := a.Session.VoiceAgentBinding
 		credential := a.Session.DelegatedCredential
 		cfg.KnowledgeBriefing, cfg.KnowledgeKeyterms = binding.KnowledgeBriefing, binding.KnowledgeKeyterms
@@ -624,8 +649,31 @@ func (a *Adapter) Run(parent context.Context) {
 		if cfg.DirectEndpoint != nil {
 			cfg.SystemPrompt, cfg.RefinementPrompt = "", ""
 		}
-		if a.Vocabulary != nil && !a.Session.Owner.VoiceInDoubt {
-			vocab := a.Vocabulary(ctx, a.Session.Owner.UserID, a.Session.Owner.OrgID, a.Session.VoicePrefs, cfg.Locale)
+		if a.Session.Vocabulary != nil || a.Vocabulary != nil {
+			var vocab SessionVocabulary
+			if a.Session.Vocabulary != nil {
+				// Use the mint-time vocabulary snapshot so the ticketed,
+				// long-lived WebSocket never issues unauthenticated or
+				// expired-token Postgres reads.
+				if cfg.Locale != "" && a.Session.Vocabulary.Locale != "" && !strings.EqualFold(a.Session.Vocabulary.Locale, cfg.Locale) {
+					slog.Warn("voiceagent: start locale differs from mint-time vocabulary snapshot locale",
+						"session_id", a.Session.ID,
+						"mint_locale", a.Session.Vocabulary.Locale,
+						"start_locale", cfg.Locale)
+				}
+				vocab = SessionVocabulary{
+					Keyterms:  append([]string(nil), a.Session.Vocabulary.Keyterms...),
+					Prompt:    a.Session.Vocabulary.Prompt,
+					Hint:      a.Session.Vocabulary.Hint,
+					Normalize: a.Session.Vocabulary.Normalize,
+				}
+			} else {
+				var vocabErr error
+				vocab, vocabErr = a.Vocabulary(ctx, a.Session.Owner.UserID, a.Session.Owner.OrgID, a.Session.VoicePrefs, cfg.Locale)
+				if vocabErr != nil {
+					slog.Warn("voiceagent: fallback vocabulary resolution failed", "session_id", a.Session.ID, "err", vocabErr)
+				}
+			}
 			cfg.Keyterms = vocab.Keyterms
 			cfg.VocabularyPrompt = vocab.Prompt
 			cfg.VocabularyHint = vocab.Hint
@@ -688,6 +736,8 @@ func (a *Adapter) Run(parent context.Context) {
 				a.dialog.turnRecords.bind(session)
 				a.dialog.turnRecords.noteVerified(turnID, "turn_receipt_completed")
 				a.sendJSON(finishCtx, EventFrame{Type: MsgEvent, EventFrameFields: EventFrameFields{EventType: "turn_receipt"}, Turn: &receipt})
+			} else {
+				slog.Warn("voiceagent: complete turn receipt failed", "session_id", session, "turn_id", turnID, "err", err)
 			}
 		}
 		cfg.TurnReceiptDispatched = func(turnID string) {
@@ -698,21 +748,30 @@ func (a *Adapter) Run(parent context.Context) {
 			receipt := store.VoiceTurnReceipt{SessionID: session, TurnID: turnID, Status: "dispatched"}
 			if err := a.native.turnReceipts.MarkVoiceTurnDispatched(updateCtx, user, org, receipt); err == nil {
 				a.sendJSON(updateCtx, EventFrame{Type: MsgEvent, EventFrameFields: EventFrameFields{EventType: "turn_receipt"}, Turn: &receipt})
+			} else {
+				slog.Warn("voiceagent: mark turn receipt dispatched failed", "session_id", session, "turn_id", turnID, "err", err)
 			}
 		}
 	}
-	cfg.OnDeviceActionAlive = func() bool {
-		return ctx.Err() == nil
-	}
-	cfg.OnDeviceAction = func(action string, payload map[string]any) bool {
-		if strings.TrimSpace(action) == "" || ctx.Err() != nil {
-			return false
+	if mediaOnly {
+		// A provider may still emit a tool call even with an empty catalogue.
+		// The message pump enforces the same boundary in both directions.
+		cfg.Tools = nil
+		cfg.OnDeviceAction, cfg.OnDeviceActionAlive = nil, nil
+	} else {
+		cfg.OnDeviceActionAlive = func() bool {
+			return ctx.Err() == nil
 		}
-		return a.sendJSON(ctx, EventFrame{
-			Type:             MsgEvent,
-			EventFrameFields: EventFrameFields{EventType: EventDeviceAction},
-			DeviceAction:     &DeviceActionReceipt{Action: action, Payload: payload},
-		})
+		cfg.OnDeviceAction = func(action string, payload map[string]any) bool {
+			if strings.TrimSpace(action) == "" || ctx.Err() != nil {
+				return false
+			}
+			return a.sendJSON(ctx, EventFrame{
+				Type:             MsgEvent,
+				EventFrameFields: EventFrameFields{EventType: EventDeviceAction},
+				DeviceAction:     &DeviceActionReceipt{Action: action, Payload: payload},
+			})
+		}
 	}
 	a.configureFrontDoor(start, &cfg)
 	if err := a.configureConversation(start, &cfg); err != nil {
@@ -723,7 +782,7 @@ func (a *Adapter) Run(parent context.Context) {
 		if err := a.OnStart(); err != nil {
 			// A device cap never ends a speaking conversation
 			// (D-2026-12-09-02); only the server's own capacity does.
-			if !errors.Is(err, ErrIdentityLimitExceeded) {
+			if !errors.Is(err, ErrIdentityLimitExceeded) || (a.Session != nil && a.Session.AnonymousGuide) {
 				code := "session_unavailable"
 				message := "No active voice conversation slot is available. Try again when the current conversation ends."
 				if errors.Is(err, ErrGlobalLimitExceeded) {
@@ -738,7 +797,7 @@ func (a *Adapter) Run(parent context.Context) {
 	}
 	// Merge the front door's server-executed control tools into the
 	// provider config before Connect.
-	if cfg.DirectEndpoint == nil {
+	if !mediaOnly && cfg.DirectEndpoint == nil {
 		a.mergeServerTools(&cfg)
 	}
 	// Server-prompted sessions learn the local time and, without tools, that
@@ -918,7 +977,7 @@ func (a *Adapter) Run(parent context.Context) {
 	connectedAt = a.now()
 	a.dialog.providerConnected.Store(true)
 	if budget != nil {
-		budget.markConnected(connectedAt, normalizeProviderName(a.Provider.Name()))
+		budget.MarkConnected(connectedAt, normalizeProviderName(a.Provider.Name()))
 	}
 	if transport == MediaTransportLiveKit {
 		bridge, err := a.MediaBridge.Start(ctx, MediaBridgeRequest{
@@ -931,6 +990,7 @@ func (a *Adapter) Run(parent context.Context) {
 			return
 		}
 		a.mediaBridge = bridge
+		a.bridgeAutomatic = cfg.Automatic
 		defer a.closeMediaBridge()
 	}
 	connectTimer.Stop()
@@ -1106,9 +1166,15 @@ func (a *Adapter) closeProvider() {
 
 func (a *Adapter) closeMediaBridge() {
 	if a.mediaBridge != nil {
-		a.mediaClose.Do(func() { _ = a.mediaBridge.Close() })
+		a.mediaClose.Do(func() {
+			// Retire the queue under the same fence as SendAudio. Network
+			// teardown can block and must run outside that fence.
+			a.writeMu.Lock()
+			a.mediaBridgeDone.Store(true)
+			a.writeMu.Unlock()
+			_ = a.mediaBridge.Close()
+		})
 	}
-	a.mediaBridgeDone.Store(true)
 }
 
 // activeMediaBridge is the session's media bridge, or nil once it is closed.

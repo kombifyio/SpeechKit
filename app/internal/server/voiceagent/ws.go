@@ -84,6 +84,9 @@ type HandlerOptions struct {
 	// WakeVerifier enables the two-stage wake word check for start frames
 	// that carry a wake candidate. Nil leaves such sessions unverified.
 	WakeVerifier WakeVerifier
+	// PersonalWake looks up a session owner's own wake calibration. Nil uses
+	// none.
+	PersonalWake PersonalWakeLookup
 	// Vocabulary resolves each session's recognition keyterms. Nil sends none.
 	Vocabulary VocabularyResolver
 	// NoticeTTS speaks a short neutral line when a provider failure ends a
@@ -116,6 +119,7 @@ type Handler struct {
 	settlement         *usageSettlement
 	native             *nativeVoiceSessions
 	wakeVerifier       WakeVerifier
+	personalWake       PersonalWakeLookup
 	vocabulary         VocabularyResolver
 	outcome            func(SessionOutcome)
 	noticeTTS          CascadedTTS
@@ -198,6 +202,7 @@ func New(opts HandlerOptions) (*Handler, error) {
 		settlement:         newUsageSettlement(),
 		native:             newNativeVoiceSessions(opts.PublicURL, opts.Store, opts.AssemblyAIKey, opts.RegisteredAgentSigningSecret, opts.NativeConsentReader, opts.NativeCallbackHeaders),
 		wakeVerifier:       opts.WakeVerifier,
+		personalWake:       opts.PersonalWake,
 		vocabulary:         opts.Vocabulary,
 		noticeTTS:          opts.NoticeTTS,
 	}, nil

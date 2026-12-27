@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 	"os"
 	"strings"
@@ -37,10 +38,6 @@ func (s *sqlStore) scanQuickNote(sc interface{ Scan(...any) error }) (QuickNote,
 }
 
 func (s *sqlStore) SaveQuickNote(ctx context.Context, text, language, provider string, durationMs, latencyMs int64, audioData []byte) (int64, error) {
-	scopeID, err := s.scopeID(ctx)
-	if err != nil {
-		return 0, err
-	}
 	audioPath, err := s.persistAudio(audioAssetInputFromBytes(audioData), "qn_")
 	if err != nil {
 		return 0, err
@@ -48,12 +45,16 @@ func (s *sqlStore) SaveQuickNote(ctx context.Context, text, language, provider s
 	committed := false
 	defer func() { s.discardUncommittedAudio(ctx, audioPath, committed) }()
 
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.beginTx(ctx, nil)
 	if err != nil {
 		return 0, err
 	}
 	defer tx.Rollback() //nolint:errcheck // rollback after commit is harmless
 
+	scopeID, err := s.scopeIDIn(ctx, tx)
+	if err != nil {
+		return 0, err
+	}
 	id, err := s.dialect.insertReturningID(ctx, tx,
 		`INSERT INTO quick_notes (scope_id, text, language, language_base, provider, duration_ms, latency_ms, word_count)
 		 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
@@ -67,7 +68,7 @@ func (s *sqlStore) SaveQuickNote(ctx context.Context, text, language, provider s
 			return 0, fmt.Errorf("record audio asset: %w", err)
 		}
 	}
-	if err := refreshStoreStats(ctx, tx, s.dialect, scopeID); err != nil {
+	if err := s.refreshScopeStats(ctx, tx, scopeSet{own: scopeID, ids: []int64{scopeID}}); err != nil {
 		return 0, fmt.Errorf("refresh stats: %w", err)
 	}
 	if err := tx.Commit(); err != nil {
@@ -80,14 +81,21 @@ func (s *sqlStore) SaveQuickNote(ctx context.Context, text, language, provider s
 }
 
 func (s *sqlStore) GetQuickNote(ctx context.Context, id int64) (*QuickNote, error) {
-	scopes, err := s.scopes(ctx)
-	if err != nil {
-		return nil, err
-	}
-	inScope, scopeArgs := scopes.where("q.scope_id")
-	query := fmt.Sprintf(quickNoteSelectSQL, s.dialect.boolLit(false)) + ` WHERE q.id = ? AND ` + inScope
-	row := s.db.QueryRowContext(ctx, s.dialect.rebind(query), scopedArgs(scopeArgs, id)...)
-	n, err := s.scanQuickNote(row)
+	var n QuickNote
+	err := s.withQuery(ctx, true, func(q sqlExecutor) error {
+		scopes, found, err := s.readScopesIn(ctx, q)
+		if err != nil {
+			return err
+		}
+		if !found {
+			return sql.ErrNoRows
+		}
+		inScope, scopeArgs := scopes.where("q.scope_id")
+		query := fmt.Sprintf(quickNoteSelectSQL, s.dialect.boolLit(false)) + ` WHERE q.id = ? AND ` + inScope
+		row := q.QueryRowContext(ctx, s.dialect.rebind(query), scopedArgs(scopeArgs, id)...)
+		n, err = s.scanQuickNote(row)
+		return err
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -95,73 +103,75 @@ func (s *sqlStore) GetQuickNote(ctx context.Context, id int64) (*QuickNote, erro
 }
 
 func (s *sqlStore) ListQuickNotes(ctx context.Context, opts ListOpts) ([]QuickNote, error) {
-	scopes, err := s.scopes(ctx)
-	if err != nil {
-		return nil, err
-	}
-	limit, offset := normalizedListPagination(opts)
-
-	query := fmt.Sprintf(quickNoteSelectSQL, s.dialect.boolLit(false))
-	inScope, args := scopes.where("q.scope_id")
-	clauses := []string{inScope}
-	clauses, args = appendNormalizedLanguageFilter(clauses, args, opts.Language)
-	if !opts.After.IsZero() {
-		clauses = append(clauses, "q.created_at > ?")
-		args = append(args, s.dialect.timeArg(opts.After))
-	}
-	if len(clauses) > 0 {
-		query += " WHERE " + strings.Join(clauses, " AND ") // #nosec G202 -- clauses are fixed internal snippets; values are parameterized.
-	}
-	query += " ORDER BY q.pinned DESC, q.created_at DESC, q.id DESC LIMIT ? OFFSET ?"
-	args = append(args, limit, offset)
-
-	rows, err := s.db.QueryContext(ctx, s.dialect.rebind(query), args...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close() //nolint:errcheck // deferred rows close, error not actionable
-
 	results := make([]QuickNote, 0)
-	for rows.Next() {
-		n, err := s.scanQuickNote(rows)
+	err := s.withQuery(ctx, true, func(q sqlExecutor) error {
+		scopes, found, err := s.readScopesIn(ctx, q)
 		if err != nil {
-			return nil, err
+			return err
 		}
-		results = append(results, n)
+		if !found {
+			return nil
+		}
+		limit, offset := normalizedListPagination(opts)
+
+		query := fmt.Sprintf(quickNoteSelectSQL, s.dialect.boolLit(false))
+		inScope, args := scopes.where("q.scope_id")
+		clauses := []string{inScope}
+		clauses, args = appendNormalizedLanguageFilter(clauses, args, opts.Language)
+		if !opts.After.IsZero() {
+			clauses = append(clauses, "q.created_at > ?")
+			args = append(args, s.dialect.timeArg(opts.After))
+		}
+		if len(clauses) > 0 {
+			query += " WHERE " + strings.Join(clauses, " AND ") // #nosec G202 -- clauses are fixed internal snippets; values are parameterized.
+		}
+		query += " ORDER BY q.pinned DESC, q.created_at DESC, q.id DESC LIMIT ? OFFSET ?"
+		args = append(args, limit, offset)
+
+		rows, err := q.QueryContext(ctx, s.dialect.rebind(query), args...)
+		if err != nil {
+			return err
+		}
+		defer rows.Close() //nolint:errcheck // deferred rows close, error not actionable
+
+		for rows.Next() {
+			n, err := s.scanQuickNote(rows)
+			if err != nil {
+				return err
+			}
+			results = append(results, n)
+		}
+		return rows.Err()
+	})
+	if err != nil {
+		return nil, err
 	}
-	return results, rows.Err()
+	return results, nil
 }
 
 func (s *sqlStore) UpdateQuickNote(ctx context.Context, id int64, text string) error {
-	scopes, err := s.scopes(ctx)
-	if err != nil {
-		return fmt.Errorf("%s: resolve scope: %w", s.dialect.name, err)
-	}
-	inScope, scopeArgs := scopes.where("scope_id")
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return fmt.Errorf("%s: begin tx: %w", s.dialect.name, err)
-	}
-	defer tx.Rollback() //nolint:errcheck // rollback after commit is harmless
-
-	result, err := tx.ExecContext(ctx,
-		s.dialect.rebind(fmt.Sprintf(`UPDATE quick_notes SET text = ?, word_count = ?, updated_at = %s WHERE id = ? AND `, s.dialect.now())+inScope),
-		scopedArgs(scopeArgs, text, countWords(text), id)...,
-	)
-	if err != nil {
-		return fmt.Errorf("update quick note: %w", err)
-	}
-	rows, _ := result.RowsAffected()
-	if rows == 0 {
-		return fmt.Errorf("quick note %d not found", id)
-	}
-	if err := s.refreshScopeStats(ctx, tx, scopes); err != nil {
-		return fmt.Errorf("refresh stats: %w", err)
-	}
-	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("commit quick note update: %w", err)
-	}
-	return nil
+	return s.withTx(ctx, nil, func(tx *sql.Tx) error {
+		scopes, err := s.scopesIn(ctx, tx)
+		if err != nil {
+			return fmt.Errorf("%s: resolve scope: %w", s.dialect.name, err)
+		}
+		inScope, scopeArgs := scopes.where("scope_id")
+		result, err := tx.ExecContext(ctx,
+			s.dialect.rebind(fmt.Sprintf(`UPDATE quick_notes SET text = ?, word_count = ?, updated_at = %s WHERE id = ? AND `, s.dialect.now())+inScope),
+			scopedArgs(scopeArgs, text, countWords(text), id)...,
+		)
+		if err != nil {
+			return fmt.Errorf("update quick note: %w", err)
+		}
+		rows, _ := result.RowsAffected()
+		if rows == 0 {
+			return fmt.Errorf("quick note %d not found", id)
+		}
+		if err := s.refreshScopeStats(ctx, tx, scopes); err != nil {
+			return fmt.Errorf("refresh stats: %w", err)
+		}
+		return nil
+	})
 }
 
 // quickNoteAudioPathSQL fetches the current source-audio path for a note.
@@ -179,19 +189,13 @@ const quickNoteAudioPathSQL = `SELECT COALESCE(a.path, '')
 	LIMIT 1`
 
 func (s *sqlStore) UpdateQuickNoteCapture(ctx context.Context, id int64, text, provider string, durationMs, latencyMs int64, audioData []byte) error {
-	scopes, err := s.scopes(ctx)
-	if err != nil {
-		return fmt.Errorf("%s: resolve scope: %w", s.dialect.name, err)
-	}
-	inScope, scopeArgs := scopes.where("scope_id")
-	qScope, qArgs := scopes.where("q.scope_id")
 	// The file is written before the write transaction opens: no disk I/O while
 	// holding the write lock an erasure may be waiting for.
 	persistedAudioPath, err := s.persistAudio(audioAssetInputFromBytes(audioData), "qn_")
 	if err != nil {
 		return fmt.Errorf("%s: persist quicknote audio: %w", s.dialect.name, err)
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.beginTx(ctx, nil)
 	if err != nil {
 		if persistedAudioPath != "" {
 			_ = os.Remove(persistedAudioPath)
@@ -204,6 +208,17 @@ func (s *sqlStore) UpdateQuickNoteCapture(ctx context.Context, id int64, text, p
 			_ = tx.Rollback()
 		}
 	}()
+
+	scopes, err := s.scopesIn(ctx, tx)
+	if err != nil {
+		_ = tx.Rollback()
+		if persistedAudioPath != "" {
+			_ = os.Remove(persistedAudioPath)
+		}
+		return fmt.Errorf("%s: resolve scope: %w", s.dialect.name, err)
+	}
+	inScope, scopeArgs := scopes.where("scope_id")
+	qScope, qArgs := scopes.where("q.scope_id")
 
 	var currentAudioPath string
 	lookupSQL := strings.Replace(quickNoteAudioPathSQL, "q.scope_id = ?", qScope, 1)
@@ -269,30 +284,29 @@ func (s *sqlStore) UpdateQuickNoteCapture(ctx context.Context, id int64, text, p
 }
 
 func (s *sqlStore) PinQuickNote(ctx context.Context, id int64, pinned bool) error {
-	scopes, err := s.scopes(ctx)
-	if err != nil {
-		return fmt.Errorf("%s: resolve scope: %w", s.dialect.name, err)
-	}
-	inScope, scopeArgs := scopes.where("scope_id")
-	result, err := s.db.ExecContext(ctx, s.dialect.rebind(`UPDATE quick_notes SET pinned = ? WHERE id = ? AND `+inScope), scopedArgs(scopeArgs, pinned, id)...)
-	if err != nil {
-		return fmt.Errorf("pin quick note: %w", err)
-	}
-	rows, _ := result.RowsAffected()
-	if rows == 0 {
-		return fmt.Errorf("quick note %d not found", id)
-	}
-	return nil
+	return s.withQuery(ctx, false, func(q sqlExecutor) error {
+		scopes, found, err := s.readScopesIn(ctx, q)
+		if err != nil {
+			return fmt.Errorf("%s: resolve scope: %w", s.dialect.name, err)
+		}
+		if !found {
+			return fmt.Errorf("quick note %d not found", id)
+		}
+		inScope, scopeArgs := scopes.where("scope_id")
+		result, err := q.ExecContext(ctx, s.dialect.rebind(`UPDATE quick_notes SET pinned = ? WHERE id = ? AND `+inScope), scopedArgs(scopeArgs, pinned, id)...)
+		if err != nil {
+			return fmt.Errorf("pin quick note: %w", err)
+		}
+		rows, _ := result.RowsAffected()
+		if rows == 0 {
+			return fmt.Errorf("quick note %d not found", id)
+		}
+		return nil
+	})
 }
 
 func (s *sqlStore) DeleteQuickNote(ctx context.Context, id int64) error {
-	scopes, err := s.scopes(ctx)
-	if err != nil {
-		return fmt.Errorf("%s: resolve scope: %w", s.dialect.name, err)
-	}
-	inScope, scopeArgs := scopes.where("scope_id")
-	qScope, qArgs := scopes.where("q.scope_id")
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.beginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("%s: begin tx: %w", s.dialect.name, err)
 	}
@@ -302,6 +316,16 @@ func (s *sqlStore) DeleteQuickNote(ctx context.Context, id int64) error {
 			_ = tx.Rollback()
 		}
 	}()
+
+	scopes, found, err := s.readScopesIn(ctx, tx)
+	if err != nil {
+		return fmt.Errorf("%s: resolve scope: %w", s.dialect.name, err)
+	}
+	if !found {
+		return fmt.Errorf("quick note %d not found", id)
+	}
+	inScope, scopeArgs := scopes.where("scope_id")
+	qScope, qArgs := scopes.where("q.scope_id")
 
 	var audioPath string
 	_ = tx.QueryRowContext(ctx, s.dialect.rebind(strings.Replace(quickNoteAudioPathSQL, "q.scope_id = ?", qScope, 1)), scopedArgs(qArgs, id)...).Scan(&audioPath)
@@ -334,12 +358,17 @@ func (s *sqlStore) DeleteQuickNote(ctx context.Context, id int64) error {
 }
 
 func (s *sqlStore) QuickNoteCount(ctx context.Context) (int, error) {
-	scopes, err := s.scopes(ctx)
-	if err != nil {
-		return 0, err
-	}
-	inScope, scopeArgs := scopes.where("scope_id")
 	var count int
-	err = s.db.QueryRowContext(ctx, s.dialect.rebind(`SELECT COUNT(*) FROM quick_notes WHERE `+inScope), scopeArgs...).Scan(&count)
+	err := s.withQuery(ctx, true, func(q sqlExecutor) error {
+		scopes, found, err := s.readScopesIn(ctx, q)
+		if err != nil {
+			return err
+		}
+		if !found {
+			return nil
+		}
+		inScope, scopeArgs := scopes.where("scope_id")
+		return q.QueryRowContext(ctx, s.dialect.rebind(`SELECT COUNT(*) FROM quick_notes WHERE `+inScope), scopeArgs...).Scan(&count)
+	})
 	return count, err
 }

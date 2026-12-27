@@ -401,6 +401,16 @@ func TestSessionManager_HouseholdDevicesAdmittedIndependently(t *testing.T) {
 	if err := m.StartConversation(hall.ID); err != nil {
 		t.Fatalf("ceiling not released by a finished conversation: %v", err)
 	}
+	if err := m.StartVoiceMedia(kitchenSpare.ID); err != ErrGlobalLimitExceeded {
+		t.Fatalf("a soft device cap bypassed the global ceiling: %v", err)
+	}
+	m.FinishConversation(hall.ID)
+	if err := m.StartVoiceMedia(kitchenSpare.ID); err != nil {
+		t.Fatalf("a device quota refused the speaking socket: %v", err)
+	}
+	if err := m.StartVoiceMedia(open("dev_porch").ID); err != ErrGlobalLimitExceeded {
+		t.Fatalf("a soft device admission did not count against global capacity: %v", err)
+	}
 }
 
 // Device ids cannot multiply the per-device caps without limit: an account
@@ -717,7 +727,7 @@ func TestAnonymousVoiceContinuityBoundsOneNetworkAcrossDeviceHints(t *testing.T)
 		t.Cleanup(func() { manager.Remove(session.ID) })
 		return session.ID
 	}
-	for i := range maxVoiceContinuityActivePerNetwork {
+	for i := range maxVoiceContinuityActivePerSubject {
 		id := create(network, i)
 		if err := manager.Attach(id); err != nil {
 			t.Fatal(err)
@@ -730,9 +740,19 @@ func TestAnonymousVoiceContinuityBoundsOneNetworkAcrossDeviceHints(t *testing.T)
 	if err := manager.Attach(extra); err != nil {
 		t.Fatal(err)
 	}
-	if err := manager.StartConversation(extra); !errors.Is(err, ErrIdentityLimitExceeded) {
+	if err := manager.StartConversation(extra); !errors.Is(err, ErrGlobalLimitExceeded) || SoftQuotaFailOpen(err) {
 		t.Fatalf("extra device bypassed the network cap: %v", err)
 	}
+	// Pending tickets never charge a provider slot. Check the same
+	// network can prepare a whole burst while the rooms are active.
+	for i := 1; i < maxVoiceContinuityPreparedPerSubject; i++ {
+		create(network, 100+i)
+	}
+	if _, _, err := manager.Create(network); !errors.Is(err, ErrGlobalLimitExceeded) || SoftQuotaFailOpen(err) {
+		t.Fatalf("prepared burst did not enforce capacity: %v", err)
+	}
+	manager.Remove(extra)
+	create(network, 100)
 	otherNetwork := network
 	otherNetwork.UserID = "anonymous:voice:other-network"
 	other := create(otherNetwork, 100)
@@ -741,5 +761,62 @@ func TestAnonymousVoiceContinuityBoundsOneNetworkAcrossDeviceHints(t *testing.T)
 	}
 	if err := manager.StartConversation(other); err != nil {
 		t.Fatalf("another network lost capacity: %v", err)
+	}
+
+	// A verified user whose private binding was unavailable uses the
+	// same pool. Neither device rotation nor changing subjects can fill
+	// the service with isolated media at the expense of bound calls.
+	signed := Identity{UserID: "verified", VoiceInDoubt: true}
+	start := func(owner Identity, n int) error {
+		id := create(owner, n)
+		if err := manager.Attach(id); err != nil {
+			t.Fatal(err)
+		}
+		return manager.StartVoiceMedia(id)
+	}
+	for i := range maxVoiceContinuityActivePerSubject {
+		if err := start(signed, i); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := start(signed, 99); !errors.Is(err, ErrGlobalLimitExceeded) {
+		t.Fatalf("signed standalone caller bypassed the subject cap: %v", err)
+	}
+	for i := 1; i <= 5; i++ {
+		if err := start(otherNetwork, i); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := start(otherNetwork, 6); !errors.Is(err, ErrGlobalLimitExceeded) {
+		t.Fatalf("isolated callers took a reserved slot: %v", err)
+	}
+	for i := range 10 {
+		if err := start(Identity{UserID: fmt.Sprintf("registered-%d", i)}, 0); err != nil {
+			t.Fatalf("registered room %d lost capacity: %v", i, err)
+		}
+	}
+	// Count pending sockets and unused tickets together, separately from
+	// active conversations. One subject already has 120, two starts failed.
+	for i := maxVoiceContinuityPreparedPerSubject + 2; i < maxVoiceContinuityPrepared; i++ {
+		create(Identity{UserID: fmt.Sprintf("pending-%d", i), VoiceInDoubt: true}, 0)
+	}
+	if _, _, err := manager.Create(otherNetwork); !errors.Is(err, ErrGlobalLimitExceeded) {
+		t.Fatalf("standalone tickets grew past the global bound: %v", err)
+	}
+	create(Identity{UserID: "registered-spare"}, 1)
+
+	// Surfaces with one pool for tickets and running sessions reserve
+	// room for other networks even before any ticket attaches.
+	shared := mustManager(t, Options{MaxGlobalSessions: 40})
+	for range 10 {
+		if _, _, err := shared.Create(network); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, _, err := shared.Create(network); !errors.Is(err, ErrGlobalLimitExceeded) {
+		t.Fatalf("one network can monopolise the shared pool: %v", err)
+	}
+	if _, _, err := shared.Create(otherNetwork); err != nil {
+		t.Fatalf("another network lost a shared slot: %v", err)
 	}
 }

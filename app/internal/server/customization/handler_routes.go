@@ -9,6 +9,7 @@ import (
 
 	customtemplates "github.com/kombifyio/SpeechKit/app/internal/customize/templates"
 	"github.com/kombifyio/SpeechKit/app/internal/server/httpx"
+	"github.com/kombifyio/SpeechKit/app/internal/server/storageauth"
 	"github.com/kombifyio/SpeechKit/app/internal/store"
 	speechcustomize "github.com/kombifyio/SpeechKit/pkg/speechkit/customize"
 )
@@ -20,11 +21,10 @@ func (h *Handler) words(w http.ResponseWriter, r *http.Request) {
 	}
 	switch r.Method {
 	case http.MethodGet:
-		ref, ok := requestScopeRef(w, r, speechcustomize.ScopeRef{})
+		ctx, ok := h.requestScopeContext(w, r, speechcustomize.ScopeRef{}, false)
 		if !ok {
 			return
 		}
-		ctx := customizationScopeContext(r.Context(), ref)
 		words, err := h.store.ListWords(ctx, listOpts(r))
 		writeList(w, "words", words, err)
 	case http.MethodPost:
@@ -38,16 +38,19 @@ func (h *Handler) words(w http.ResponseWriter, r *http.Request) {
 		if body.Language == "" {
 			body.Language = r.URL.Query().Get("language")
 		}
-		ref, ok := requestScopeRef(w, r, body.Scope)
+		ctx, ok := h.requestScopeContext(w, r, body.Scope, true)
 		if !ok {
 			return
 		}
-		ctx := customizationScopeContext(r.Context(), ref)
 		if err := replaceWords(ctx, h.store, store.CustomizationReplaceOpts{Language: body.Language, Source: body.Source}, body.Words); err != nil {
-			httpx.WriteError(w, http.StatusBadRequest, "words_write_failed", err.Error())
+			storageauth.WriteStoreError(w, http.StatusBadRequest, "words_write_failed", err)
 			return
 		}
-		words, _ := h.store.ListWords(ctx, store.CustomizationListOpts{Language: body.Language})
+		words, err := h.store.ListWords(ctx, store.CustomizationListOpts{Language: body.Language})
+		if err != nil {
+			storageauth.WriteStoreError(w, http.StatusInternalServerError, "words_read_failed", err)
+			return
+		}
 		writeJSON(w, map[string]any{"words": words})
 	default:
 		methodNotAllowed(w)
@@ -61,20 +64,19 @@ func (h *Handler) vocabulary(w http.ResponseWriter, r *http.Request) {
 	}
 	switch r.Method {
 	case http.MethodGet:
-		ref, ok := requestScopeRef(w, r, speechcustomize.ScopeRef{})
+		ctx, ok := h.requestScopeContext(w, r, speechcustomize.ScopeRef{}, false)
 		if !ok {
 			return
 		}
-		ctx := customizationScopeContext(r.Context(), ref)
 		opts := listOpts(r)
 		words, err := h.store.ListWords(ctx, opts)
 		if err != nil {
-			httpx.WriteError(w, http.StatusInternalServerError, "words_list_failed", err.Error())
+			storageauth.WriteStoreError(w, http.StatusInternalServerError, "words_list_failed", err)
 			return
 		}
 		replacements, err := h.store.ListReplacements(ctx, opts)
 		if err != nil {
-			httpx.WriteError(w, http.StatusInternalServerError, "replacements_list_failed", err.Error())
+			storageauth.WriteStoreError(w, http.StatusInternalServerError, "replacements_list_failed", err)
 			return
 		}
 		folded, extras := speechcustomize.FoldVocabulary(words, replacements)
@@ -90,18 +92,25 @@ func (h *Handler) vocabulary(w http.ResponseWriter, r *http.Request) {
 		if body.Language == "" {
 			body.Language = r.URL.Query().Get("language")
 		}
-		ref, ok := requestScopeRef(w, r, body.Scope)
+		ctx, ok := h.requestScopeContext(w, r, body.Scope, true)
 		if !ok {
 			return
 		}
-		ctx := customizationScopeContext(r.Context(), ref)
 		if err := replaceVocabulary(ctx, h.store, store.CustomizationReplaceOpts{Language: body.Language, Source: body.Source}, body.Words, body.Replacements); err != nil {
-			httpx.WriteError(w, http.StatusBadRequest, "vocabulary_write_failed", err.Error())
+			storageauth.WriteStoreError(w, http.StatusBadRequest, "vocabulary_write_failed", err)
 			return
 		}
 		opts := store.CustomizationListOpts{Language: body.Language, Source: body.Source, IncludeDisabled: true}
-		words, _ := h.store.ListWords(ctx, opts)
-		replacements, _ := h.store.ListReplacements(ctx, opts)
+		words, err := h.store.ListWords(ctx, opts)
+		if err != nil {
+			storageauth.WriteStoreError(w, http.StatusInternalServerError, "words_list_failed", err)
+			return
+		}
+		replacements, err := h.store.ListReplacements(ctx, opts)
+		if err != nil {
+			storageauth.WriteStoreError(w, http.StatusInternalServerError, "replacements_list_failed", err)
+			return
+		}
 		folded, extras := speechcustomize.FoldVocabulary(words, replacements)
 		writeJSON(w, map[string]any{"words": folded, "replacements": extras})
 	default:
@@ -116,11 +125,10 @@ func (h *Handler) replacements(w http.ResponseWriter, r *http.Request) {
 	}
 	switch r.Method {
 	case http.MethodGet:
-		ref, ok := requestScopeRef(w, r, speechcustomize.ScopeRef{})
+		ctx, ok := h.requestScopeContext(w, r, speechcustomize.ScopeRef{}, false)
 		if !ok {
 			return
 		}
-		ctx := customizationScopeContext(r.Context(), ref)
 		replacements, err := h.store.ListReplacements(ctx, listOpts(r))
 		writeList(w, "replacements", replacements, err)
 	case http.MethodPost:
@@ -134,16 +142,19 @@ func (h *Handler) replacements(w http.ResponseWriter, r *http.Request) {
 		if body.Language == "" {
 			body.Language = r.URL.Query().Get("language")
 		}
-		ref, ok := requestScopeRef(w, r, body.Scope)
+		ctx, ok := h.requestScopeContext(w, r, body.Scope, true)
 		if !ok {
 			return
 		}
-		ctx := customizationScopeContext(r.Context(), ref)
 		if err := replaceReplacements(ctx, h.store, store.CustomizationReplaceOpts{Language: body.Language, Source: body.Source}, body.Replacements); err != nil {
-			httpx.WriteError(w, http.StatusBadRequest, "replacements_write_failed", err.Error())
+			storageauth.WriteStoreError(w, http.StatusBadRequest, "replacements_write_failed", err)
 			return
 		}
-		replacements, _ := h.store.ListReplacements(ctx, store.CustomizationListOpts{Language: body.Language})
+		replacements, err := h.store.ListReplacements(ctx, store.CustomizationListOpts{Language: body.Language})
+		if err != nil {
+			storageauth.WriteStoreError(w, http.StatusInternalServerError, "replacements_read_failed", err)
+			return
+		}
 		writeJSON(w, map[string]any{"replacements": replacements})
 	default:
 		methodNotAllowed(w)
@@ -157,11 +168,10 @@ func (h *Handler) lexicons(w http.ResponseWriter, r *http.Request) {
 	}
 	switch r.Method {
 	case http.MethodGet:
-		ref, ok := requestScopeRef(w, r, speechcustomize.ScopeRef{})
+		ctx, ok := h.requestScopeContext(w, r, speechcustomize.ScopeRef{}, false)
 		if !ok {
 			return
 		}
-		ctx := customizationScopeContext(r.Context(), ref)
 		lexicons, err := h.store.ListLexicons(ctx, listOpts(r))
 		writeList(w, "lexicons", lexicons, err)
 	case http.MethodPost:
@@ -172,13 +182,12 @@ func (h *Handler) lexicons(w http.ResponseWriter, r *http.Request) {
 		if !decodeJSON(w, r, &body) {
 			return
 		}
-		ref, ok := requestScopeRef(w, r, body.Scope)
+		ctx, ok := h.requestScopeContext(w, r, body.Scope, true)
 		if !ok {
 			return
 		}
-		ctx := customizationScopeContext(r.Context(), ref)
 		if err := replaceLexicons(ctx, h.store, store.CustomizationReplaceOpts{Language: firstNonEmpty(body.Language, r.URL.Query().Get("language")), Source: body.Source}, body.Lexicons); err != nil {
-			httpx.WriteError(w, http.StatusBadRequest, "lexicons_write_failed", err.Error())
+			storageauth.WriteStoreError(w, http.StatusBadRequest, "lexicons_write_failed", err)
 			return
 		}
 		writeJSON(w, map[string]any{"lexicons": body.Lexicons})
@@ -194,11 +203,10 @@ func (h *Handler) rulesets(w http.ResponseWriter, r *http.Request) {
 	}
 	switch r.Method {
 	case http.MethodGet:
-		ref, ok := requestScopeRef(w, r, speechcustomize.ScopeRef{})
+		ctx, ok := h.requestScopeContext(w, r, speechcustomize.ScopeRef{}, false)
 		if !ok {
 			return
 		}
-		ctx := customizationScopeContext(r.Context(), ref)
 		rulesets, err := h.store.ListRulesets(ctx, listOpts(r))
 		writeList(w, "rulesets", rulesets, err)
 	case http.MethodPost:
@@ -209,13 +217,12 @@ func (h *Handler) rulesets(w http.ResponseWriter, r *http.Request) {
 		if !decodeJSON(w, r, &body) {
 			return
 		}
-		ref, ok := requestScopeRef(w, r, body.Scope)
+		ctx, ok := h.requestScopeContext(w, r, body.Scope, true)
 		if !ok {
 			return
 		}
-		ctx := customizationScopeContext(r.Context(), ref)
 		if err := replaceRulesets(ctx, h.store, store.CustomizationReplaceOpts{Language: firstNonEmpty(body.Language, r.URL.Query().Get("language")), Source: body.Source}, body.Rulesets); err != nil {
-			httpx.WriteError(w, http.StatusBadRequest, "rulesets_write_failed", err.Error())
+			storageauth.WriteStoreError(w, http.StatusBadRequest, "rulesets_write_failed", err)
 			return
 		}
 		writeJSON(w, map[string]any{"rulesets": body.Rulesets})
@@ -232,23 +239,30 @@ func (h *Handler) pack(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodGet:
 		opts := listOpts(r)
-		ref, ok := requestScopeRef(w, r, speechcustomize.ScopeRef{})
+		ctx, ok := h.requestScopeContext(w, r, speechcustomize.ScopeRef{}, false)
 		if !ok {
 			return
 		}
-		ctx := customizationScopeContext(r.Context(), ref)
 		words, err := h.store.ListWords(ctx, opts)
 		if err != nil {
-			httpx.WriteError(w, http.StatusInternalServerError, "pack_read_failed", err.Error())
+			storageauth.WriteStoreError(w, http.StatusInternalServerError, "pack_read_failed", err)
 			return
 		}
 		replacements, err := h.store.ListReplacements(ctx, opts)
 		if err != nil {
-			httpx.WriteError(w, http.StatusInternalServerError, "pack_read_failed", err.Error())
+			storageauth.WriteStoreError(w, http.StatusInternalServerError, "pack_read_failed", err)
 			return
 		}
-		lexicons, _ := h.store.ListLexicons(ctx, opts)
-		rulesets, _ := h.store.ListRulesets(ctx, opts)
+		lexicons, err := h.store.ListLexicons(ctx, opts)
+		if err != nil {
+			storageauth.WriteStoreError(w, http.StatusInternalServerError, "pack_read_failed", err)
+			return
+		}
+		rulesets, err := h.store.ListRulesets(ctx, opts)
+		if err != nil {
+			storageauth.WriteStoreError(w, http.StatusInternalServerError, "pack_read_failed", err)
+			return
+		}
 		writeJSON(w, speechcustomize.Pack{
 			SchemaVersion: speechcustomize.PackSchemaVersion,
 			Words:         words,
@@ -269,13 +283,12 @@ func (h *Handler) pack(w http.ResponseWriter, r *http.Request) {
 			httpx.WriteError(w, http.StatusBadRequest, "pack_invalid", err.Error())
 			return
 		}
-		ref, ok := requestScopeRef(w, r, speechcustomize.ScopeRef{})
+		ctx, ok := h.requestScopeContext(w, r, speechcustomize.ScopeRef{}, true)
 		if !ok {
 			return
 		}
-		ctx := customizationScopeContext(r.Context(), ref)
 		if err := importPack(ctx, h.store, body, firstNonEmpty(r.URL.Query().Get("source"), packSource(body))); err != nil {
-			httpx.WriteError(w, http.StatusBadRequest, "pack_import_failed", err.Error())
+			storageauth.WriteStoreError(w, http.StatusBadRequest, "pack_import_failed", err)
 			return
 		}
 		writeJSON(w, map[string]any{"status": "imported"})

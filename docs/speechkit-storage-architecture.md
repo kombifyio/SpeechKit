@@ -69,30 +69,65 @@ Stats are maintained per scope in `store_stats`; `Stats()` reads that aggregate 
 
 SQLite remains the simplest OSS path and should be the documented default. Postgres is the BYO database path for hosts that need shared infrastructure or stronger operational controls.
 
-### Postgres runtime role
+### Postgres runtime role & verified tenant context
 
-A shared Postgres deployment can separate the serving role from the role that
-owns the schema. With `store.postgres_runtime_role = true` the server:
+A shared Postgres deployment can separate the serving role from both the
+schema-owning migration role and the cross-tenant maintenance/erasure system
+role. Rollout follows a 4-phase expand-then-contract sequence (see
+`docs/runbooks/hosted-postgres-runtime-role.md` for Phases 1–4):
+
+With `store.postgres_runtime_role = true` the server:
 
 - never runs DDL: it checks that every migration up to its schema floor
-  (`store.PostgresSchemaFloor`, the newest migration the code needs) is
-  recorded in `schema_migrations` and none of them is left incomplete, and
-  refuses to start on a schema below the floor. A newer schema (versions the
-  binary does not know, or migrations above the floor not recorded yet) passes,
-  so the binary and the schema roll out in any order. `/healthz` reports
-  `schema: {floor, embedded_max, applied_max}`;
+  (`store.PostgresSchemaFloor`, `postgres:045_tenant_rls_enforcement` in
+  Phase 4) is recorded in `schema_migrations` and none of them is left
+  incomplete, and refuses to start on a schema below the floor. A newer schema
+  (versions the binary does not know, or migrations above the floor not
+  recorded yet) passes, so the binary and the schema roll out in any order.
+  `/healthz` reports `schema: {floor, embedded_max, applied_max}`;
 - refuses to start unless its login role is NOSUPERUSER and NOBYPASSRLS, has no
   CREATEROLE, CREATEDB or REPLICATION, owns no database, schema, table,
   sequence, view or function, has no CREATE on the database or a schema, is a
-  member of no role (no SET ROLE), has no TRUNCATE or TRIGGER on any table, and
-  no row-level security policy reads an `app.service_scope` escape setting.
+  member of no role (no SET ROLE), has no TRUNCATE or TRIGGER on any table,
+  cannot read `kombify_ctx.keys`, cannot write `kombify_ctx.role_class`, is not
+  classified as `system`, and has no `app.service_scope` escape policy, holds zero
+  effective table or column privileges on `subject_erasure_fences` (direct,
+  inherited, or via `PUBLIC`), and every one of the 25 tenant tables and 2
+  erasure protocol tables enforces `FORCE ROW LEVEL SECURITY` after
+  `045_tenant_rls_enforcement.sql` (verified at boot against `session_user`,
+  while legitimate separate `speechkit_system` and single-role self-hosted
+  access remain unaffected);
+- binds and verifies every present signed database context token
+  (`v1.<kid>.<b64url json>.<b64url hmac>`) inside its Postgres transaction via
+  `kombify_ctx.verified_context()`, always failing closed on malformed, forged,
+  expired, wrong-audience, or identity-mismatched tokens. During Phase 1/2
+  expand rollout (`store.postgres_enforce_db_context = false`, default),
+  requests without a token remain observable (`DBContextStats`) and hosted
+  retention/subject-rights continue on `app.Store`; enabling
+  `store.postgres_enforce_db_context = true` in Phase 3 fails closed on absent
+  tokens and moves cross-tenant retention and subject erasure exclusively to
+  the dedicated `speechkit_system` role.
 
-`speechkit-server migrate -runtime-role <role>`, with the migration role's DSN
-in `SPEECHKIT_MIGRATION_POSTGRES_DSN`, applies the chain and grants the runtime
-role `SELECT, INSERT, UPDATE, DELETE` on the tables, `USAGE, SELECT` on the
-sequences and only `SELECT` on `schema_migrations`. With the option off (the
-default) a server that owns its database keeps migrating at start.
-`app/internal/store/postgres_runtime_role_test.go` proves both refusals.
+`speechkit-server migrate -runtime-role <role> -system-role <system_role>`,
+with the migration role's DSN in `SPEECHKIT_MIGRATION_POSTGRES_DSN`, applies
+the schema chain (through `045_tenant_rls_enforcement.sql`), grants the
+runtime role least-privilege row access + `kombify_ctx` verification functions
+(excluding `kombify_ctx.keys`), and grants the optional dedicated system role
+cross-tenant maintenance and erasure privileges + `kombify_ctx` `EXECUTE`
+grants (classified `system` in `kombify_ctx.role_class`, refusing silent class
+flips and never permitted to open a runtime serving store). Out-of-band
+system-role retention sweeps are available via `speechkit-server
+retention-sweep [--config path]` using `SPEECHKIT_SYSTEM_POSTGRES_DSN`. With
+`postgres_runtime_role` off (the default) a single-role Postgres server that
+owns its database keeps migrating at start and retains full owner access.
+`app/internal/store/postgres_runtime_role_test.go` verifies these invariants.
+
+Use separate environment files for serving, migrations, voice operations and
+system commands. The serving process refuses a mounted migration, system,
+journal or voice-turn rights login and any database context signing key.
+Run `subject-rights` and `retention-sweep` with the system login alone. Both
+refuse a serving login, any of the other privileged logins or a signing key
+for database contexts. The automatic local maintenance policy is unchanged.
 
 Additional cloud backends should:
 

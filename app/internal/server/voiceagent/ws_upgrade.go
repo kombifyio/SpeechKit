@@ -105,20 +105,16 @@ func (h *Handler) upgradeWS(w http.ResponseWriter, r *http.Request, sessionID st
 		native:           h.native,
 		MediaBridge:      h.mediaBridge,
 		WakeVerifier:     h.wakeVerifier,
+		PersonalWake:     h.personalWake,
 		Vocabulary:       h.vocabulary,
 		IdleTimeout:      h.idleTimeout,
 		MaxDuration:      h.maxSessionDuration,
 		Heartbeat:        h.heartbeat,
 		OnStart: func() error {
-			return h.manager.StartConversation(sessionID)
+			return h.manager.StartVoiceMedia(sessionID)
 		},
 		OnUsage: func(usage VoiceUsage) {
-			credential := session.DelegatedCredential
-			if session.AgentAuthority != nil {
-				// A renewed delegation replaces the mint credential for every later report.
-				credential = session.AgentAuthority.Current().Credential
-			}
-			h.reportVoiceUsage(context.WithoutCancel(ctx), credential, usage)
+			h.reportSessionUsage(context.WithoutCancel(ctx), session, usage)
 		},
 		SetVoiceBudgetRenewer: func(renew func(wssession.VoiceBudget) error) {
 			h.manager.SetVoiceBudgetRenewer(sessionID, renew)

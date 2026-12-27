@@ -8,6 +8,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -369,6 +370,12 @@ func (b *fakeMediaBridge) SendAudio(data []byte) error {
 	defer b.mu.Unlock()
 	b.audio = append(b.audio, append([]byte(nil), data...))
 	return nil
+}
+
+func (b *fakeMediaBridge) ClearQueue() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.audio = nil
 }
 
 func (b *fakeMediaBridge) Close() error {
@@ -1160,6 +1167,312 @@ func TestStalledEarlyRecognitionDoesNotHoldTheTurn(t *testing.T) {
 		t.Fatalf("%d recognitions, want the stalled one and one for the whole turn", asked)
 	}
 }
+
+// TestShortNoisePeaksDoNotHoldTurnClosing proves that isolated 20 ms noise
+// peaks during trailing silence do not reset turn closing across chunk borders
+// (20, 60, 100 ms and odd-byte chunks), while turn start stays as sensitive as
+// main and continuations at the 800 ms deadline are never cut off or answered
+// with a stale early recognition.
+func TestShortNoisePeaksDoNotHoldTurnClosing(t *testing.T) {
+	room := func(ms int) []byte { return squareWave(ms, 60) }
+	voice := func(ms int) []byte { return squareWave(ms, 6000) }
+	click := func() []byte { return squareWave(20, 12000) }
+	join := func(parts ...[]byte) []byte { return bytes.Join(parts, nil) }
+
+	sendChunked := func(t *testing.T, p *CascadedProvider, pcm []byte, chunkBytes int, oddFirst bool) {
+		t.Helper()
+		for off := 0; off < len(pcm); {
+			sz := chunkBytes
+			if oddFirst && off == 0 && sz > 1 {
+				sz--
+			}
+			end := min(len(pcm), off+sz)
+			if err := p.SendAudio(pcm[off:end]); err != nil {
+				t.Fatal(err)
+			}
+			off = end
+		}
+	}
+
+	t.Run("isolated 20ms peaks do not reset trailing silence across chunk sizes", func(t *testing.T) {
+		t.Parallel()
+		for _, tc := range []struct {
+			name       string
+			chunkBytes int
+			oddFirst   bool
+		}{
+			{"20ms", 640, false},
+			{"60ms", 1920, false},
+			{"100ms", 3200, false},
+			{"20ms-odd", 640, true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				batch := &wakeTurnSTT{answer: func([]byte) *stt.Result {
+					return &stt.Result{Text: "Was ist die Hauptstadt von Frankreich?"}
+				}}
+				provider := NewCascadedProvider(CascadedDeps{STT: batch, Agent: echoAgent{}, Recognizer: noLiveRecognition{t}})
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				if err := provider.Connect(ctx, LiveConfigFrame{Locale: "de"}); err != nil {
+					t.Fatal(err)
+				}
+				defer provider.Close() //nolint:errcheck // best effort
+				if !provider.StartWake(cascaded.WakeStart{}) {
+					t.Fatal("the provider took no wake turn")
+				}
+				// 900 ms speech followed by 800 ms silence containing isolated 20 ms
+				// clicks (including one misaligned by 5 ms across 10 ms windows).
+				// Send only through 900 + 820 ms so the turn can only commit here
+				// if the 20 ms peaks did NOT reset the 800 ms silence timer.
+				stream := join(
+					voice(900),
+					room(205), click(),
+					room(275), click(),
+					room(300),
+				)
+				sendChunked(t, provider, stream, tc.chunkBytes, tc.oddFirst)
+				msg, err := provider.Receive(ctx)
+				if err != nil || msg.InputTranscript != "Was ist die Hauptstadt von Frankreich?" {
+					t.Fatalf("turn after isolated peaks = %+v (%v)", msg, err)
+				}
+			})
+		}
+	})
+
+	t.Run("quiet alternating speech starts wake and ordinary turns", func(t *testing.T) {
+		t.Parallel()
+		stream := join(
+			squareWave(1100, 1000),
+			squareWave(20, 2700), squareWave(20, 1800), squareWave(20, 2700), squareWave(20, 1800), squareWave(20, 2700),
+			squareWave(1100, 1000),
+		)
+		for _, wake := range []bool{true, false} {
+			for _, chunkBytes := range []int{640, 1920, 3200} {
+				name := fmt.Sprintf("wake=%v-%dms", wake, chunkBytes/32)
+				t.Run(name, func(t *testing.T) {
+					t.Parallel()
+					batch := &wakeTurnSTT{answer: func([]byte) *stt.Result {
+						return &stt.Result{Text: "quiet speech"}
+					}}
+					var rec cascaded.RecognitionStreamer
+					if wake {
+						rec = noLiveRecognition{t}
+					}
+					provider := NewCascadedProvider(CascadedDeps{STT: batch, Agent: echoAgent{}, Recognizer: rec})
+					ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+					defer cancel()
+					if err := provider.Connect(ctx, LiveConfigFrame{Locale: "de"}); err != nil {
+						t.Fatal(err)
+					}
+					defer provider.Close() //nolint:errcheck // best effort
+					if wake && !provider.StartWake(cascaded.WakeStart{}) {
+						t.Fatal("the provider took no wake turn")
+					}
+					sendChunked(t, provider, stream, chunkBytes, false)
+					msg, err := provider.Receive(ctx)
+					if err != nil || msg.InputTranscript != "quiet speech" {
+						t.Fatalf("quiet speech turn = %+v (%v)", msg, err)
+					}
+				})
+			}
+		}
+	})
+
+	t.Run("continuation at 780ms pause is not cut off on wake or ordinary turns", func(t *testing.T) {
+		t.Parallel()
+		prefix := join(room(1100), voice(900), room(780), voice(200))
+		stream := join(prefix, room(1000))
+		for _, wake := range []bool{true, false} {
+			for _, tc := range []struct {
+				name       string
+				chunkBytes int
+				oddFirst   bool
+			}{
+				{"20ms", 640, false},
+				{"60ms", 1920, false},
+				{"100ms", 3200, false},
+				{"20ms-odd", 640, true},
+			} {
+				name := fmt.Sprintf("wake=%v-%s", wake, tc.name)
+				t.Run(name, func(t *testing.T) {
+					t.Parallel()
+					// Answer deterministically from the audio content so racing
+					// early recognitions never affect the assertion.
+					batch := &wakeTurnSTT{answer: func(audio []byte) *stt.Result {
+						if len(audio) >= len(prefix) {
+							return &stt.Result{Text: "Was ist die Hauptstadt von Frankreich?"}
+						}
+						return &stt.Result{Text: "Was ist die Hauptstadt"}
+					}}
+					var rec cascaded.RecognitionStreamer
+					if wake {
+						rec = noLiveRecognition{t}
+					}
+					provider := NewCascadedProvider(CascadedDeps{STT: batch, Agent: echoAgent{}, Recognizer: rec})
+					ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+					defer cancel()
+					if err := provider.Connect(ctx, LiveConfigFrame{Locale: "de"}); err != nil {
+						t.Fatal(err)
+					}
+					defer provider.Close() //nolint:errcheck // best effort
+					if wake && !provider.StartWake(cascaded.WakeStart{}) {
+						t.Fatal("the provider took no wake turn")
+					}
+					sendChunked(t, provider, stream, tc.chunkBytes, tc.oddFirst)
+					msg, err := provider.Receive(ctx)
+					if err != nil || msg.InputTranscript != "Was ist die Hauptstadt von Frankreich?" {
+						t.Fatalf("delivered transcript = %+v (%v), want full continuation", msg, err)
+					}
+				})
+			}
+		}
+	})
+
+	t.Run("audio_end during pending continuation does not use stale early recognition", func(t *testing.T) {
+		t.Parallel()
+		// 1100 ms room + 900 ms speech + 400 ms pause (triggers early STT at 250 ms)
+		// + 20 ms continuation onset, immediately followed by SendAudioStreamEnd.
+		beforeTail := join(room(1100), voice(900), room(400))
+		tail := voice(20)
+		fullLen := len(beforeTail) + len(tail)
+		earlyDone := make(chan struct{})
+		var earlyOnce sync.Once
+		batch := &wakeTurnSTT{answer: func(audio []byte) *stt.Result {
+			if len(audio) < fullLen {
+				earlyOnce.Do(func() { close(earlyDone) })
+				return &stt.Result{Text: "stale early"}
+			}
+			return &stt.Result{Text: "with continuation"}
+		}}
+		provider := NewCascadedProvider(CascadedDeps{STT: batch, Agent: echoAgent{}, Recognizer: noLiveRecognition{t}})
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := provider.Connect(ctx, LiveConfigFrame{Locale: "de"}); err != nil {
+			t.Fatal(err)
+		}
+		defer provider.Close() //nolint:errcheck // best effort
+		if !provider.StartWake(cascaded.WakeStart{}) {
+			t.Fatal("the provider took no wake turn")
+		}
+		sendChunked(t, provider, beforeTail, 640, false)
+		select {
+		case <-earlyDone:
+		case <-ctx.Done():
+			t.Fatal("early recognition did not run")
+		}
+		sendChunked(t, provider, tail, 640, false)
+		if err := provider.SendAudioStreamEnd(); err != nil {
+			t.Fatal(err)
+		}
+		msg, err := provider.Receive(ctx)
+		if err != nil || msg.InputTranscript != "with continuation" {
+			t.Fatalf("audio_end transcript = %+v (%v), want %q", msg, err, "with continuation")
+		}
+	})
+
+	t.Run("bounded hold closes turn when stream stops on a peak at the deadline", func(t *testing.T) {
+		t.Parallel()
+		batch := &wakeTurnSTT{answer: func([]byte) *stt.Result {
+			return &stt.Result{Text: "bounded close"}
+		}}
+		provider := NewCascadedProvider(CascadedDeps{STT: batch, Agent: echoAgent{}, Recognizer: noLiveRecognition{t}})
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := provider.Connect(ctx, LiveConfigFrame{Locale: "de"}); err != nil {
+			t.Fatal(err)
+		}
+		defer provider.Close() //nolint:errcheck // best effort
+		if !provider.StartWake(cascaded.WakeStart{}) {
+			t.Fatal("the provider took no wake turn")
+		}
+		// 900 ms speech + 780 ms quiet + 20 ms peak right at the 800 ms deadline, then stream stops.
+		stream := join(voice(900), room(780), click())
+		sendChunked(t, provider, stream, 640, false)
+		msg, err := provider.Receive(ctx)
+		if err != nil || msg.InputTranscript != "bounded close" {
+			t.Fatalf("bounded hold transcript = %+v (%v), want %q", msg, err, "bounded close")
+		}
+	})
+
+	t.Run("live recognizer does not reuse stale flush on pending continuation", func(t *testing.T) {
+		t.Parallel()
+		rec := &flushingLiveRec{opened: make(chan struct{}), flushed: make(chan struct{})}
+		batch := &wakeTurnSTT{answer: func([]byte) *stt.Result { return &stt.Result{Text: "batch fallback"} }}
+		provider := NewCascadedProvider(CascadedDeps{
+			STT: batch, Agent: echoAgent{}, Recognizer: rec,
+			CompleteUtterance: func(text, _ string) bool { return text == "Licht aus" },
+		})
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := provider.Connect(ctx, LiveConfigFrame{Locale: "de"}); err != nil {
+			t.Fatal(err)
+		}
+		defer provider.Close() //nolint:errcheck // best effort
+		// 100 ms speech starts live recognition; wait until it opens and catches up
+		// with that 100 ms burst before sending 260 ms of pause (>= 250 ms flush,
+		// < 300 ms earlyCommitSilenceMs).
+		sendChunked(t, provider, voice(100), 640, false)
+		select {
+		case <-rec.opened:
+		case <-ctx.Done():
+			t.Fatal("live recognizer did not open")
+		}
+		time.Sleep(120 * time.Millisecond)
+		sendChunked(t, provider, room(260), 640, false)
+		select {
+		case <-rec.flushed:
+		case <-ctx.Done():
+			t.Fatal("live recognizer flush did not trigger")
+		}
+		// Inject 20 ms continuation onset and immediately send audio_end: must NOT return stale "Licht aus"!
+		sendChunked(t, provider, voice(20), 640, false)
+		if err := provider.SendAudioStreamEnd(); err != nil {
+			t.Fatal(err)
+		}
+		msg, err := provider.Receive(ctx)
+		if err != nil || msg.InputTranscript != "Licht aus im Wohnzimmer" {
+			t.Fatalf("live audio_end transcript = %+v (%v), want %q", msg, err, "Licht aus im Wohnzimmer")
+		}
+	})
+}
+
+type flushingLiveRec struct {
+	mu       sync.Mutex
+	opts     cascaded.RecognitionOptions
+	onFinal  func()
+	opened   chan struct{}
+	openOnce sync.Once
+	flushed  chan struct{}
+	once     sync.Once
+}
+
+func (r *flushingLiveRec) OpenRecognition(_ context.Context, opts cascaded.RecognitionOptions, onFinal func()) (cascaded.Recognition, error) {
+	r.mu.Lock()
+	r.opts = opts
+	r.onFinal = onFinal
+	r.mu.Unlock()
+	r.openOnce.Do(func() { close(r.opened) })
+	return r, nil
+}
+
+func (*flushingLiveRec) SendPCM(context.Context, []byte) error { return nil }
+
+func (r *flushingLiveRec) Flush(context.Context) error {
+	r.mu.Lock()
+	complete := r.opts.Complete
+	r.mu.Unlock()
+	if complete != nil {
+		complete("Licht aus")
+	}
+	r.once.Do(func() { close(r.flushed) })
+	return nil
+}
+
+func (*flushingLiveRec) Finish(context.Context) (string, error) {
+	return "Licht aus im Wohnzimmer", nil
+}
+func (*flushingLiveRec) Close() error { return nil }
 
 // wakeTranscriberStub only makes a verifier; StripWake recognises nothing.
 type wakeTranscriberStub struct{}

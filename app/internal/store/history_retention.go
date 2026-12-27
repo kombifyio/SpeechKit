@@ -52,37 +52,48 @@ const orphanAudioMinAge = time.Hour
 // DeleteTranscription removes one transcript of the current scope and its
 // audio. Meeting segments that referenced it keep their own text.
 func (s *sqlStore) DeleteTranscription(ctx context.Context, id int64) error {
-	scopes, err := s.scopes(ctx)
+	var paths []string
+	err := s.withTx(ctx, nil, func(tx *sql.Tx) error {
+		scopes, found, err := s.readScopesIn(ctx, tx)
+		if err != nil {
+			return fmt.Errorf("%s: resolve scope: %w", s.dialect.name, err)
+		}
+		if !found {
+			return sql.ErrNoRows
+		}
+		inScope, scopeArgs := scopes.where("scope_id")
+		var exists int
+		if err := tx.QueryRowContext(ctx, s.dialect.rebind(`SELECT 1 FROM transcriptions WHERE id = ? AND `+inScope), scopedArgs(scopeArgs, id)...).Scan(&exists); err != nil {
+			if err == sql.ErrNoRows {
+				return sql.ErrNoRows
+			}
+			return fmt.Errorf("check transcription: %w", err)
+		}
+		// Collect and remove audio_assets before deleting the parent
+		// transcription so audio_assets RLS (which delegates to transcriptions)
+		// still sees the owning row during cleanup.
+		paths, err = queryStrings(ctx, tx, s.dialect.rebind(
+			`SELECT path FROM audio_assets WHERE owner_kind = 'transcription' AND owner_id = ? AND path <> ''`), id)
+		if err != nil {
+			return fmt.Errorf("collect transcription audio: %w", err)
+		}
+		if err := deleteAudioAssetsForOwner(ctx, tx, s.dialect.name, "transcription", id); err != nil {
+			return fmt.Errorf("delete transcription audio assets: %w", err)
+		}
+		result, err := tx.ExecContext(ctx, s.dialect.rebind(`DELETE FROM transcriptions WHERE id = ? AND `+inScope), scopedArgs(scopeArgs, id)...)
+		if err != nil {
+			return fmt.Errorf("delete transcription: %w", err)
+		}
+		if rows, _ := result.RowsAffected(); rows == 0 {
+			return sql.ErrNoRows
+		}
+		if err := s.refreshScopeStats(ctx, tx, scopes); err != nil {
+			return fmt.Errorf("refresh stats: %w", err)
+		}
+		return nil
+	})
 	if err != nil {
-		return fmt.Errorf("%s: resolve scope: %w", s.dialect.name, err)
-	}
-	inScope, scopeArgs := scopes.where("scope_id")
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return fmt.Errorf("%s: begin tx: %w", s.dialect.name, err)
-	}
-	defer tx.Rollback() //nolint:errcheck // rollback after commit is harmless
-
-	result, err := tx.ExecContext(ctx, s.dialect.rebind(`DELETE FROM transcriptions WHERE id = ? AND `+inScope), scopedArgs(scopeArgs, id)...)
-	if err != nil {
-		return fmt.Errorf("delete transcription: %w", err)
-	}
-	if rows, _ := result.RowsAffected(); rows == 0 {
-		return sql.ErrNoRows
-	}
-	paths, err := queryStrings(ctx, tx, s.dialect.rebind(
-		`SELECT path FROM audio_assets WHERE owner_kind = 'transcription' AND owner_id = ? AND path <> ''`), id)
-	if err != nil {
-		return fmt.Errorf("collect transcription audio: %w", err)
-	}
-	if err := deleteAudioAssetsForOwner(ctx, tx, s.dialect.name, "transcription", id); err != nil {
-		return fmt.Errorf("delete transcription audio assets: %w", err)
-	}
-	if err := s.refreshScopeStats(ctx, tx, scopes); err != nil {
-		return fmt.Errorf("refresh stats: %w", err)
-	}
-	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("commit transcription delete: %w", err)
+		return err
 	}
 	s.removeAudioFiles(ctx, paths)
 	return nil
@@ -92,37 +103,33 @@ func (s *sqlStore) DeleteTranscription(ctx context.Context, id int64) error {
 // current scope. The children are named explicitly, as in DeleteScope, so
 // nothing depends on the cascade being enforced.
 func (s *sqlStore) DeleteVoiceAgentSession(ctx context.Context, id int64) error {
-	scopes, err := s.scopes(ctx)
-	if err != nil {
-		return fmt.Errorf("%s: resolve scope: %w", s.dialect.name, err)
-	}
-	inScope, scopeArgs := scopes.where("scope_id")
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return fmt.Errorf("%s: begin tx: %w", s.dialect.name, err)
-	}
-	defer tx.Rollback() //nolint:errcheck // rollback after commit is harmless
-
-	owned := `SELECT id FROM voice_agent_sessions WHERE id = ? AND ` + inScope
-	for _, q := range []string{
-		`DELETE FROM voice_agent_session_turns WHERE session_id IN (` + owned + `)`,
-		`DELETE FROM voice_agent_session_summary_items WHERE session_id IN (` + owned + `)`,
-	} {
-		if _, err := tx.ExecContext(ctx, s.dialect.rebind(q), scopedArgs(scopeArgs, id)...); err != nil {
-			return fmt.Errorf("delete voice agent session children: %w", err)
+	return s.withTx(ctx, nil, func(tx *sql.Tx) error {
+		scopes, found, err := s.readScopesIn(ctx, tx)
+		if err != nil {
+			return fmt.Errorf("%s: resolve scope: %w", s.dialect.name, err)
 		}
-	}
-	result, err := tx.ExecContext(ctx, s.dialect.rebind(`DELETE FROM voice_agent_sessions WHERE id = ? AND `+inScope), scopedArgs(scopeArgs, id)...)
-	if err != nil {
-		return fmt.Errorf("delete voice agent session: %w", err)
-	}
-	if rows, _ := result.RowsAffected(); rows == 0 {
-		return sql.ErrNoRows
-	}
-	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("commit voice agent session delete: %w", err)
-	}
-	return nil
+		if !found {
+			return sql.ErrNoRows
+		}
+		inScope, scopeArgs := scopes.where("scope_id")
+		owned := `SELECT id FROM voice_agent_sessions WHERE id = ? AND ` + inScope
+		for _, q := range []string{
+			`DELETE FROM voice_agent_session_turns WHERE session_id IN (` + owned + `)`,
+			`DELETE FROM voice_agent_session_summary_items WHERE session_id IN (` + owned + `)`,
+		} {
+			if _, err := tx.ExecContext(ctx, s.dialect.rebind(q), scopedArgs(scopeArgs, id)...); err != nil {
+				return fmt.Errorf("delete voice agent session children: %w", err)
+			}
+		}
+		result, err := tx.ExecContext(ctx, s.dialect.rebind(`DELETE FROM voice_agent_sessions WHERE id = ? AND `+inScope), scopedArgs(scopeArgs, id)...)
+		if err != nil {
+			return fmt.Errorf("delete voice agent session: %w", err)
+		}
+		if rows, _ := result.RowsAffected(); rows == 0 {
+			return sql.ErrNoRows
+		}
+		return nil
+	})
 }
 
 // CloseStaleRecordingSessions ends sessions a previous process left running.
@@ -131,28 +138,37 @@ func (s *sqlStore) DeleteVoiceAgentSession(ctx context.Context, id int64) error 
 // it was never deleted. Its end time is its last activity, which keeps the
 // retention clock honest.
 func (s *sqlStore) CloseStaleRecordingSessions(ctx context.Context, before time.Time) (int, error) {
-	scopeSQL, scopeArgs, err := s.ownScopeSQL(ctx, "scope_id")
-	if err != nil {
-		return 0, err
+	if s.postgresRuntimeRole && s.postgresEnforceDBContext {
+		// Once forced DB context enforcement is active (Phase 3+), cross-tenant
+		// stale session recovery runs via the dedicated system role.
+		return 0, nil
 	}
-	result, err := s.db.ExecContext(ctx, s.dialect.rebind(
-		`UPDATE recording_sessions
-		 SET status = ?, capture_status = ?,
-		     capture_stopped_at = COALESCE(capture_stopped_at, updated_at),
-		     ended_at = COALESCE(ended_at, capture_stopped_at, updated_at)
-		 WHERE status = ? AND updated_at < ?`+scopeSQL),
-		append([]any{
-			string(RecordingSessionStatusFinished),
-			string(RecordingSessionCaptureStopped),
-			string(RecordingSessionStatusActive),
-			s.dialect.timeArg(before),
-		}, scopeArgs...)...,
-	)
-	if err != nil {
-		return 0, fmt.Errorf("close stale recording sessions: %w", err)
-	}
-	closed, _ := result.RowsAffected()
-	return int(closed), nil
+	var closed int64
+	err := s.withQuery(ctx, false, func(q sqlExecutor) error {
+		scopeSQL, scopeArgs, err := s.ownScopeSQLIn(ctx, q, "scope_id")
+		if err != nil {
+			return err
+		}
+		result, err := q.ExecContext(ctx, s.dialect.rebind(
+			`UPDATE recording_sessions
+			 SET status = ?, capture_status = ?,
+			     capture_stopped_at = COALESCE(capture_stopped_at, updated_at),
+			     ended_at = COALESCE(ended_at, capture_stopped_at, updated_at)
+			 WHERE status = ? AND updated_at < ?`+scopeSQL),
+			append([]any{
+				string(RecordingSessionStatusFinished),
+				string(RecordingSessionCaptureStopped),
+				string(RecordingSessionStatusActive),
+				s.dialect.timeArg(before),
+			}, scopeArgs...)...,
+		)
+		if err != nil {
+			return fmt.Errorf("close stale recording sessions: %w", err)
+		}
+		closed, _ = result.RowsAffected()
+		return nil
+	})
+	return int(closed), err
 }
 
 // enforceTranscriptRetention discards dictation and Assist transcripts,
@@ -162,6 +178,9 @@ func (s *sqlStore) CloseStaleRecordingSessions(ctx context.Context, before time.
 // quick notes are notes the user wrote down on purpose, so neither is
 // touched here.
 func (s *sqlStore) enforceTranscriptRetention() {
+	if s.postgresRuntimeRole && s.postgresEnforceDBContext {
+		return
+	}
 	days := s.policySnapshot().transcriptRetentionDays
 	if days <= 0 {
 		return

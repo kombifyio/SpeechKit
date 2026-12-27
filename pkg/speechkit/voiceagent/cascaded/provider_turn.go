@@ -21,9 +21,13 @@ func (p *Provider) maybeTriggerLocked() {
 	if PCMDurationMs(p.buffer) < int64(p.cfg.MinTurnMs) {
 		return
 	}
-	if !p.lastVoiceAt.IsZero() {
-		p.flushLiveTurnLocked(p.silentForLocked())
-		p.recognizeEarlyLocked(p.silentForLocked())
+	if p.awaitingVoiceConfirmLocked() {
+		p.armTurnCheckLocked(p.pendingSince.Add(voiceConfirmHold))
+	}
+	if !p.lastVoiceAt.IsZero() && p.endingSettledLocked() {
+		silentFor := p.silentForLocked()
+		p.flushLiveTurnLocked(silentFor)
+		p.recognizeEarlyLocked(silentFor)
 	}
 	if p.turnEndedLocked() {
 		p.fire()
@@ -52,6 +56,54 @@ func (p *Provider) silentForLocked() int64 {
 	return max(audioMs, time.Since(last).Milliseconds())
 }
 
+// Recheck the ending against the room we learned during the pause. The
+// previous level can be too high when a device connects mid-sentence.
+// Require a sustained sound contiguous with the voice and a quieter pause
+// after it. A change in the fan or microphone gain raises the pause too.
+func (p *Provider) quietEndingMsLocked() int64 {
+	if !p.trackEndingLocked() {
+		return 0
+	}
+	const pause = roomBlockMs * 32
+	end := len(p.buffer) &^ 1
+	from := p.voicedUntil
+	if end-from < pause {
+		return 0
+	}
+	floor := max(p.room.level, ChunkRMS(p.buffer[end-pause:end]))
+	// If the live detector still heard speech at its bounded horizon,
+	// the reference block may itself contain the last syllable. Never
+	// use that syllable as evidence of a louder room.
+	if p.quietUntil-from >= p.endingLimitBytes()-voiceWindowBytes {
+		floor = p.room.level
+	}
+	threshold := max(faintestVoice, floor*endingOverRoom)
+	until := min(end-pause, from+p.endingLimitBytes())
+	run, burst, last := 0, 0, from
+	for start := from; start+voiceWindowBytes <= until; start += voiceWindowBytes {
+		finish := start + voiceWindowBytes
+		rms := ChunkRMS(p.buffer[start:finish])
+		if rms <= threshold {
+			run, burst = 0, 0
+			continue
+		}
+		run++
+		if rms > p.room.sound() {
+			burst++
+		} else {
+			burst = 0
+		}
+		// After a gap, require a new syllable well above the room for
+		// 60 ms. A late click or breath cannot extend this pause.
+		if run >= voiceConfirmWindows && start-last < voiceTrailingGapBytes ||
+			burst*voiceWindowMs >= 60 {
+			last = finish
+		}
+	}
+	// The confirmation windows are already part of the ordinary pause.
+	return max(0, int64((last-from)/32)-voiceConfirmWindows*voiceWindowMs)
+}
+
 // turnEndedLocked reports whether the buffer holds a finished turn. A buffer in which nothing stood out of the room
 // is not a turn: the room alone is never sent to recognition.
 func (p *Provider) turnEndedLocked() bool {
@@ -61,14 +113,41 @@ func (p *Provider) turnEndedLocked() bool {
 	if p.lastVoiceAt.IsZero() && p.lastSoundAt.IsZero() {
 		return false
 	}
+	if p.awaitingVoiceConfirmLocked() {
+		return false
+	}
 	// The turn is as long as what was heard, without the room kept before it.
 	turnMs := PCMDurationMs(p.buffer[min(p.heardFrom, len(p.buffer)):])
 	if turnMs < int64(p.cfg.MinTurnMs) {
 		return false
 	}
 	silentFor := p.silentForLocked()
-	return silentFor >= int64(p.cfg.SilenceTurnMs) || turnMs >= int64(p.cfg.MaxTurnMs) || p.liveTurnEndedLocked(silentFor) ||
-		p.wakeCompleteLocked(silentFor)
+	if turnMs >= int64(p.cfg.MaxTurnMs) || p.liveTurnEndedLocked(silentFor) {
+		return true
+	}
+	// A wake command must leave the same pause for a qualifier after
+	// a soft last syllable as it would after a loud one.
+	if p.wake != nil && silentFor >= wakeCommitSilenceMs && p.wakeCompleteLocked(silentFor-p.quietEndingMsLocked()) {
+		return true
+	}
+	if silentFor < int64(p.cfg.SilenceTurnMs) {
+		return false
+	}
+	deadline := int64(p.cfg.SilenceTurnMs) + p.quietEndingMsLocked()
+	if silentFor < deadline {
+		// If a device drains its backlog and stops, only the silence still
+		// missing from that audio needs to elapse on the wall clock.
+		audioMs := PCMDurationMs(p.buffer[min(p.voicedUntil, len(p.buffer)):])
+		at := p.lastChunkAt.Add(time.Duration(deadline-audioMs) * time.Millisecond)
+		if wall := p.lastVoiceAt.Add(time.Duration(deadline) * time.Millisecond); wall.Before(at) {
+			at = wall
+		}
+		if time.Now().Before(at) {
+			p.armTurnCheckLocked(at)
+			return false
+		}
+	}
+	return true
 }
 
 // logTurnCommitLocked writes one line per committed turn with how its audio arrived: the buffered audio against the
@@ -113,7 +192,10 @@ func (p *Provider) trimRoomLocked() {
 	if !p.lastVoiceAt.IsZero() || !p.lastSoundAt.IsZero() || len(p.buffer) < lead+lead/3 {
 		return
 	}
-	p.buffer = append([]byte(nil), p.buffer[(len(p.buffer)-lead)&^1:]...)
+	trimmed := (len(p.buffer) - lead) &^ 1
+	p.buffer = append([]byte(nil), p.buffer[trimmed:]...)
+	p.voiceScanned = max(0, p.voiceScanned-trimmed)
+	p.roomScanned = max(0, p.roomScanned-trimmed)
 	p.wake = nil // seconds of silence lie between the phrase and whatever comes now: it is a turn like any other
 }
 
@@ -252,15 +334,32 @@ func (p *Provider) processOneTurn(parent context.Context) {
 			p.mu.Unlock()
 			return
 		}
-		pcm = p.buffer
+		take := len(p.buffer) &^ 1
+		if take == 0 {
+			p.buffer = nil
+			p.endRequested = false
+			p.voiceScanned, p.roomScanned = 0, 0
+			p.resetVoiceConfirmLocked()
+			p.mu.Unlock()
+			return
+		}
+		pcm = p.buffer[:take]
 		heard = heardTurn{pcm: pcm[min(p.heardFrom, len(pcm)):], room: p.room.reference(p.cfg.SilenceRMSThreshold)}
 		wake, early = p.takeWakeLocked()
 		ended, opts = p.endRequested, p.transcribeOptsLocked()
 		p.logTurnCommitLocked(pcm)
-		p.buffer = nil
+		if take < len(p.buffer) && !ended {
+			// Carry any split 16-bit sample's leading byte into the next turn so
+			// odd-byte transport chunks never shift sample framing across turns.
+			p.buffer = append([]byte(nil), p.buffer[take:]...)
+		} else {
+			p.buffer = nil
+		}
 		p.lastVoiceAt, p.lastSoundAt, p.endRequested, p.heardFrom = time.Time{}, time.Time{}, false, 0
 		p.voicedUntil, p.soundedUntil = 0, 0
+		p.voiceScanned, p.roomScanned = 0, 0
 		live = p.takeLiveTurnLocked()
+		p.resetVoiceConfirmLocked()
 		turnCtx, turnSeq, turnCancel = p.beginTurnLocked(parent)
 		p.mu.Unlock()
 		break

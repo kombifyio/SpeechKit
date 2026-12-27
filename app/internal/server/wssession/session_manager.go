@@ -30,6 +30,7 @@ import (
 
 	"github.com/google/uuid"
 	dataprofile "github.com/kombifyio/SpeechKit/internal/dataprofilev1"
+	"github.com/kombifyio/SpeechKit/pkg/speechkit/customize"
 	"github.com/kombifyio/SpeechKit/pkg/speechkit/x/voiceagent/responses"
 )
 
@@ -78,6 +79,27 @@ type Identity struct {
 // device, which keeps the previous per-account behaviour for them.
 func (id Identity) admissionKey() string {
 	return id.UserID + "\x00" + id.DeviceID
+}
+
+// CustomizationSnapshot holds the user's customization words and replacements
+// resolved at HTTP session-mint time while the short-lived verified database
+// context token is valid. Ticket-authenticated, long-lived WebSockets consume
+// this memory-only snapshot instead of issuing unauthenticated or
+// expired-token database queries.
+type CustomizationSnapshot struct {
+	Words        []customize.Word
+	Replacements []customize.Replacement
+}
+
+// VocabularySnapshot holds the resolved recognition vocabulary captured at
+// Voice Agent HTTP session-mint time while the verified database context token
+// is valid.
+type VocabularySnapshot struct {
+	Locale    string
+	Keyterms  []string
+	Prompt    string
+	Hint      string
+	Normalize func(string) string
 }
 
 // VoicePrefs mirrors middleware.VoicePrefs (field-for-field, so handlers can
@@ -381,6 +403,14 @@ type ManagedSession struct {
 	// comes from a WebSocket frame or ticket. Resume also requires a current
 	// authenticated profile and applies the stricter of both values.
 	DataProfile *dataprofile.Profile
+	// DictationCustomization is the customization snapshot captured at HTTP
+	// session-mint time under the caller's verified database context so
+	// streaming dictation WebSockets never query tenant tables after upgrade.
+	DictationCustomization *CustomizationSnapshot
+	// Vocabulary is the Voice Agent vocabulary snapshot captured at HTTP
+	// session-mint time under the caller's verified database context so
+	// ticketed Voice Agent WebSockets never query tenant tables after upgrade.
+	Vocabulary *VocabularySnapshot
 
 	VoiceAgentBinding VoiceAgentBinding
 	// ModeAuthority is the renewable platform-mode binding of a session with no agent
@@ -437,7 +467,7 @@ func (m *SessionManager) claimVoiceBudgetLocked(budget VoiceBudget) error {
 func (m *SessionManager) SetVoiceBudgetRenewer(id string, renew func(VoiceBudget) error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if s, ok := m.sessions[id]; ok && s.State == StateActive {
+	if s, ok := m.sessions[id]; ok && s.State == StateActive && !s.Owner.VoiceInDoubt {
 		s.voiceBudgetRenewer = renew
 	}
 }
@@ -465,6 +495,9 @@ func (m *SessionManager) RenewVoiceBudget(id string, owner Identity, budget Voic
 	case s.Owner.UserID != owner.UserID || s.Owner.OrgID != owner.OrgID:
 		m.mu.Unlock()
 		return ErrSessionOwnerMismatch
+	case s.Owner.VoiceInDoubt:
+		m.mu.Unlock()
+		return ErrVoiceBudgetNotRenewable
 	default:
 		renew = s.voiceBudgetRenewer
 	}
@@ -473,32 +506,6 @@ func (m *SessionManager) RenewVoiceBudget(id string, owner Identity, budget Voic
 		return ErrVoiceBudgetNotRenewable
 	}
 	return renew(budget)
-}
-
-// GrantGraceBudget hands the live session owned by exactly this subject and org
-// the fail-open window of D-2026-12-09-02, so a renewal whose reservation
-// cannot be verified still extends the conversation it was renewing. It is
-// best effort: the session keeps its current deadline when the renewer refuses
-// the swap, and the deadline it does reach rolls into the same grace window on
-// its own.
-func (m *SessionManager) GrantGraceBudget(id string, owner Identity) VoiceBudget {
-	m.mu.Lock()
-	s, ok := m.sessions[id]
-	if !ok || s.State == StateClosed {
-		m.mu.Unlock()
-		return GraceBudget(m.opts.Clock())
-	}
-	if s.Owner.UserID != owner.UserID || s.Owner.OrgID != owner.OrgID {
-		m.mu.Unlock()
-		return GraceBudget(m.opts.Clock())
-	}
-	renew := s.voiceBudgetRenewer
-	m.mu.Unlock()
-	grace := GraceBudget(m.opts.Clock())
-	if renew != nil {
-		_ = renew(grace)
-	}
-	return grace
 }
 
 // State captures the session's manager-level lifecycle. The Framework kernel
@@ -583,12 +590,20 @@ func (m *SessionManager) createWithVoiceBudget(owner Identity, aiSessionID strin
 	// slots against this create (fixes the 409 brick after repeated
 	// mint-without-attach flows, e.g. batch-fallback clients or crashes).
 	receipts = m.sweepExpiredPendingLocked()
+	now := m.opts.Clock().UTC()
+	if owner.VoiceInDoubt {
+		// An isolated voice session has no paid reservation or chat to
+		// extend. The hour belongs to this session, never to its network.
+		if aiSessionID != "" || budget.ReservationID != "" {
+			return nil, "", errors.New("ws session: voice continuity cannot bind a chat or reservation")
+		}
+		budget = GraceBudget(now)
+	}
 	if budget.ReservationID != "" {
 		if err := m.claimVoiceBudgetLocked(budget); err != nil {
 			return nil, "", err
 		}
 	}
-	now := m.opts.Clock().UTC()
 	session := &ManagedSession{
 		ID: uuid.NewString(), AISessionID: strings.TrimSpace(aiSessionID), Owner: owner,
 		CreatedAt: now, State: StatePendingWS, VoiceBudget: budget, pendingFinalizer: finalize,
@@ -691,15 +706,26 @@ func (m *SessionManager) Stats(userID string) SessionStats {
 // before any paid provider connection. Attaching a standby socket alone does
 // not claim that slot. Removal releases it on every failure or disconnect.
 func (m *SessionManager) StartConversation(id string) error {
+	return m.startConversation(id, false)
+}
+
+// StartVoiceMedia counts a speaking client against the server ceiling even
+// when its own device quota is soft. A soft refusal outside the manager would
+// leave an active provider socket uncounted. Public guide caps stay strict.
+func (m *SessionManager) StartVoiceMedia(id string) error {
+	return m.startConversation(id, true)
+}
+
+func (m *SessionManager) startConversation(id string, soft bool) error {
 	if err := m.admissionReady(); err != nil {
 		return err
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return m.startConversationLocked(id)
+	return m.startConversationLocked(id, soft)
 }
 
-func (m *SessionManager) startConversationLocked(id string) error {
+func (m *SessionManager) startConversationLocked(id string, soft bool) error {
 	s := m.sessions[id]
 	if s == nil || s.State != StateActive || !s.HasWSClient || s.closing {
 		return ErrSessionNotFound
@@ -707,10 +733,14 @@ func (m *SessionManager) startConversationLocked(id string) error {
 	if s.conversationStarted {
 		return ErrSessionAlreadyActive
 	}
-	if s.Owner.VoiceInDoubt && s.Owner.Role == "anonymous" {
-		_, active := m.voiceContinuityCountsLocked(s.Owner.UserID)
-		if active >= maxVoiceContinuityActivePerNetwork {
-			return ErrIdentityLimitExceeded
+	if s.Owner.VoiceInDoubt {
+		counts := m.voiceContinuityCountsLocked(s.Owner.UserID)
+		// At the hosted ceiling (40) keep one ten-room household's
+		// capacity available to fully bound sessions. Small deployments
+		// can still use their first ten slots for standalone media.
+		mediaLimit := max(10, m.opts.MaxGlobalSessions-m.opts.MaxGlobalSessions/4)
+		if counts.active >= maxVoiceContinuityActivePerSubject || counts.totalActive >= mediaLimit {
+			return ErrGlobalLimitExceeded
 		}
 	}
 	if m.opts.MaxPreparedPerIdentitySessions > 0 {
@@ -718,9 +748,10 @@ func (m *SessionManager) startConversationLocked(id string) error {
 		// reported first; the abuse ceiling counts those of every caller. A
 		// grace session already admitted a speaking socket, so the device cap
 		// never ends it (D-2026-12-09-02); the abuse ceiling still applies.
-		_, active := m.conversationCountsLocked(s.Owner.admissionKey())
-		if !s.VoiceBudget.Grace && active >= m.sessionCapLocked(s.Owner) {
-			return ErrIdentityLimitExceeded
+		if !s.VoiceBudget.Grace && (!soft || s.AnonymousGuide) {
+			if _, active := m.conversationCountsLocked(s.Owner.admissionKey()); active >= m.sessionCapLocked(s.Owner) {
+				return ErrIdentityLimitExceeded
+			}
 		}
 		if m.runningLocked() >= m.opts.MaxGlobalSessions {
 			return ErrGlobalLimitExceeded
@@ -1081,24 +1112,37 @@ func (m *SessionManager) hmacTicket(buf []byte) []byte {
 }
 
 const (
-	// The signed anonymous subject names a network. Ten rooms can start
-	// concurrently, with headroom, while one network cannot use all 40
-	// hosted provider slots by rotating device hints.
-	maxVoiceContinuityActivePerNetwork   = 12
-	maxVoiceContinuityPreparedPerNetwork = 24
+	// Gateway signs either a network subject or a verified account.
+	// Rotating device hints cannot take more slots in either case.
+	maxVoiceContinuityActivePerSubject = 12
+	// A full burst of 100 tickets may be prepared without spending
+	// any provider slots. Bound aggregate memory across subjects too.
+	maxVoiceContinuityPreparedPerSubject = 120
+	maxVoiceContinuityPrepared           = 4 * maxVoiceContinuityPreparedPerSubject
 )
 
-func (m *SessionManager) voiceContinuityCountsLocked(subject string) (prepared, active int) {
+type voiceContinuityCounts struct {
+	prepared, active, totalPrepared, totalActive int
+}
+
+func (m *SessionManager) voiceContinuityCountsLocked(subject string) (counts voiceContinuityCounts) {
 	for _, session := range m.sessions {
-		if session.Owner.UserID == subject && session.Owner.VoiceInDoubt {
-			if session.conversationStarted {
-				active++
-			} else {
-				prepared++
+		if !session.Owner.VoiceInDoubt {
+			continue
+		}
+		if session.conversationStarted {
+			counts.totalActive++
+			if session.Owner.UserID == subject {
+				counts.active++
+			}
+		} else {
+			counts.totalPrepared++
+			if session.Owner.UserID == subject {
+				counts.prepared++
 			}
 		}
 	}
-	return prepared, active
+	return counts
 }
 
 // admitPreparedLocked applies the admission caps to a new session. A grace
@@ -1107,10 +1151,16 @@ func (m *SessionManager) voiceContinuityCountsLocked(subject string) (prepared, 
 // user for them (D-2026-12-09-02); the global abuse ceiling and a draining
 // server still apply.
 func (m *SessionManager) admitPreparedLocked(owner Identity, grace bool) error {
-	if owner.VoiceInDoubt && owner.Role == "anonymous" {
-		prepared, _ := m.voiceContinuityCountsLocked(owner.UserID)
-		if prepared >= maxVoiceContinuityPreparedPerNetwork {
-			return ErrIdentityLimitExceeded
+	if owner.VoiceInDoubt {
+		counts := m.voiceContinuityCountsLocked(owner.UserID)
+		limit := maxVoiceContinuityPreparedPerSubject
+		if m.opts.MaxPreparedPerIdentitySessions <= 0 {
+			// A surface charging tickets to the global pool must leave
+			// capacity for other networks, including signed-in callers.
+			limit = min(limit, max(1, m.opts.MaxGlobalSessions/4))
+		}
+		if counts.prepared >= limit || counts.totalPrepared >= maxVoiceContinuityPrepared {
+			return ErrGlobalLimitExceeded
 		}
 	}
 	if m.draining {
@@ -1202,7 +1252,7 @@ func (m *SessionManager) StartExternal(id string) error {
 	}
 	s.State = StateActive
 	s.HasWSClient = true
-	return m.startConversationLocked(id)
+	return m.startConversationLocked(id, false)
 }
 
 // ClaimExternalBudget shares the ordinary renewal claim guard. A durable

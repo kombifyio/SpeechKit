@@ -209,6 +209,16 @@ func registerHealth(app *App) {
 				database = "fail"
 			}
 		}
+		if statsReporter, ok := app.Store.(interface {
+			DBContextStats() store.DBContextStats
+		}); ok {
+			stats := statsReporter.DBContextStats()
+			body["db_context"] = map[string]int64{
+				"verified": stats.Verified,
+				"absent":   stats.Absent,
+				"rejected": stats.Rejected,
+			}
+		}
 		body["checks"] = map[string]any{"database": map[string]string{"status": database}}
 		_ = json.NewEncoder(w).Encode(body)
 	}

@@ -43,6 +43,8 @@ func ResolveSynthesizeOptions(provider, profileID string, opts SynthesizeOpts, p
 	}
 	if voice := strings.TrimSpace(opts.Voice); voice != "" {
 		request[provideropts.OptionVoice] = voice
+	} else if def := strings.TrimSpace(opts.DefaultVoice); def != "" {
+		request[provideropts.OptionVoice] = def
 	}
 	if opts.Speed > 0 {
 		request[provideropts.OptionSpeed] = opts.Speed

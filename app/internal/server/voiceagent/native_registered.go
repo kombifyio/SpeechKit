@@ -75,10 +75,11 @@ type registeredNativeProvider struct {
 	// Delegated vendors (see native_delegated.go) answer the vendor's own
 	// tool or delegation event in-process; heard is the caller's transcript
 	// since the last delegated turn and ctx the signed session lifetime.
-	ctx           context.Context
-	heardMu       sync.Mutex
-	heard         string
-	heardObserved string
+	ctx          context.Context
+	heardMu      sync.Mutex
+	heard        string
+	heardChanged chan struct{}
+	speechWork   *nativeSpeechWork
 	// heardAt is the last transcript fragment, heardDone a transcript-done
 	// event since then, heardTaken a delegation that consumed the transcript
 	// before the vendor's turn ended.
@@ -97,9 +98,13 @@ type registeredNativeProvider struct {
 	// Adapter's turn tracker owns delivery decisions separately, so the
 	// two never double-consume one another's state. All four fields ride
 	// heardMu.
-	heardTurnID     string
-	boundTurnID     string
-	heardEpoch      uint64
+	heardTurnID string
+	boundTurnID string
+	heardEpoch  uint64
+	// heardItemID is the most recent speech-start ID. Only the single
+	// receive loop accesses it. The call ID set is guarded by heardMu.
+	heardItemID     string
+	speechCallIDs   map[string]struct{}
 	heardReplySeen  bool
 	heardStaleDones []string
 	callsMu         sync.Mutex
@@ -120,10 +125,6 @@ type registeredNativeProvider struct {
 	wikiClient *http.Client
 	// homeDirect serves built-in voice_home and household voice_media tools directly.
 	homeDirect *homeDirect
-	// escMu coordinates single-flight Companion escalation when parallel
-	// voice_home/voice_media misses occur on the same caller turn.
-	escMu            sync.Mutex
-	activeEscalation *utilityEscalation
 	// spoken writes the turns the live model answered itself into the person's chat (spoken_turns.go).
 	spoken spokenTurns
 	// clock measures each answered turn from the caller's final transcript
@@ -523,7 +524,7 @@ func (p *registeredNativeProvider) Connect(ctx context.Context, cfg LiveConfigFr
 			Policies: live.LivePolicies{ActivityDetection: live.ActivityDetectionPolicy{
 				Automatic: cfg.Automatic, StartSensitivity: live.StartSensitivity(strings.ToLower(cfg.StartSensitivity)),
 				EndSensitivity: live.EndSensitivity(strings.ToLower(cfg.EndSensitivity)), PrefixPaddingMs: cfg.PrefixPaddingMs,
-				SilenceDurationMs: cfg.SilenceDurationMs, ActivityHandling: live.ActivityHandling(strings.ToLower(cfg.ActivityHandling)),
+				SilenceDurationMs: live.ResolveSilenceDurationMs(p.provider, cfg.SilenceDurationMs), ActivityHandling: live.ActivityHandling(strings.ToLower(cfg.ActivityHandling)),
 				TurnCoverage: live.TurnCoverage(strings.ToLower(cfg.TurnCoverage)),
 			}}}
 		stored, err := p.provision(ctx, store.VoiceProviderResource{Name: "speechkit-native-" + rand.Text(), ExpiresAt: expiresAt.Unix()}, storedConfig, assemblyai.CustomLLM{BaseURL: cfg.NativeLLMBaseURL, Model: cfg.NativeLLMModel, APIKey: callbackToken})
@@ -858,6 +859,9 @@ func (p *registeredNativeProvider) bindFinalTurn(message *LiveMessage) {
 // barge-in and explicit client cancellation both stop canonical agent effects
 // and forward cancellation to the underlying realtime provider when supported.
 func (p *registeredNativeProvider) CancelResponse() error {
+	p.heardMu.Lock()
+	p.resetHeardLocked()
+	p.heardMu.Unlock()
 	p.cancelAllDelegations()
 	p.mu.Lock()
 	callback := p.callback

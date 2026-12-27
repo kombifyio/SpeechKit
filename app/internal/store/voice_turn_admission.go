@@ -31,7 +31,13 @@ func (s *sqlStore) verifyVoiceTurnAdmission(ctx context.Context, tx *sql.Tx, cus
 	if s.dialect != dialectPostgres {
 		return nil
 	}
-	databaseID, err := s.verifyVoiceTurnRuntime(ctx, tx)
+	// Custody is read-only, so the store of the dedicated system role proves it
+	// under that role. Admitting work always needs the runtime role.
+	verify := s.verifyVoiceTurnRuntime
+	if custody && s.postgresSystemRole {
+		verify = verifyVoiceTurnSystem
+	}
+	databaseID, err := verify(ctx, tx)
 	if err != nil {
 		return err
 	}
@@ -67,12 +73,28 @@ func (s *sqlStore) verifyVoiceTurnAdmission(ctx context.Context, tx *sql.Tx, cus
 	return nil
 }
 
-// Verify role, effective FORCE RLS and exact policy set independently of the
+// The runtime role reads and sets the used marker. Checked independently of the
 // admission expiry so already-held receipts remain readable after expiry.
 func (s *sqlStore) verifyVoiceTurnRuntime(ctx context.Context, tx *sql.Tx) (string, error) {
-	if err := assertPostgresRuntimeRole(ctx, tx); err != nil {
+	if err := AssertPostgresRuntimeRoleTx(ctx, tx); err != nil {
 		return "", err
 	}
+	return verifyVoiceTurnIsolation(ctx, tx, false)
+}
+
+// The system role only reads the used marker and the database identity; its
+// role check also refuses every privilege on the receipts and the journal.
+func verifyVoiceTurnSystem(ctx context.Context, tx *sql.Tx) (string, error) {
+	if err := assertPostgresSystemRole(ctx, tx); err != nil {
+		return "", err
+	}
+	return verifyVoiceTurnIsolation(ctx, tx, true)
+}
+
+// verifyVoiceTurnIsolation verifies effective FORCE RLS, the exact policy set
+// and the connection's exact marker and identity privileges, and returns the
+// database identity. The caller has asserted the role.
+func verifyVoiceTurnIsolation(ctx context.Context, tx *sql.Tx, readOnly bool) (string, error) {
 	const owner = "SESSION_USER<>'speechkit_subject_rights'::nameANDowner_user_id=current_setting'speechkit.execution_user_id'::text,trueANDowner_org_id=current_setting'speechkit.execution_org_id'::text,true"
 	const subject = "SESSION_USER='speechkit_subject_rights'::nameANDsubject_ref=current_setting'speechkit.subject_ref'::text,true"
 	var id string
@@ -86,10 +108,14 @@ func (s *sqlStore) verifyVoiceTurnRuntime(ctx context.Context, tx *sql.Tx) (stri
  (p.polname='voice_turn_owner' AND p.polcmd='*' AND p.polwithcheck IS NOT NULL AND regexp_replace(pg_get_expr(p.polqual,p.polrelid),'[[:space:]()]','','g')=$1 AND regexp_replace(pg_get_expr(p.polwithcheck,p.polrelid),'[[:space:]()]','','g')=$1)
  OR (p.polname='voice_turn_subject_read' AND p.polcmd='r' AND p.polwithcheck IS NULL AND regexp_replace(pg_get_expr(p.polqual,p.polrelid),'[[:space:]()]','','g')=$2)
  OR (p.polname='voice_turn_subject_delete' AND p.polcmd='d' AND p.polwithcheck IS NULL AND regexp_replace(pg_get_expr(p.polqual,p.polrelid),'[[:space:]()]','','g')=$2))) IS TRUE) FROM pg_policy p WHERE p.polrelid='voice_turn_receipts'::regclass), false)
- AND has_table_privilege('voice_turn_feature_used','SELECT') AND has_table_privilege('voice_turn_feature_used','INSERT')
- AND NOT has_table_privilege('voice_turn_feature_used','UPDATE') AND NOT has_table_privilege('voice_turn_feature_used','DELETE')
- AND has_table_privilege('voice_turn_database_identity','SELECT') AND NOT has_table_privilege('voice_turn_database_identity','INSERT')
- AND NOT has_table_privilege('voice_turn_database_identity','UPDATE') AND NOT has_table_privilege('voice_turn_database_identity','DELETE')`, owner, subject).Scan(&id, &safe)
+ AND has_table_privilege('voice_turn_feature_used','SELECT')
+ AND CASE WHEN $3 THEN NOT has_any_column_privilege('voice_turn_feature_used','INSERT')
+ ELSE has_table_privilege('voice_turn_feature_used','INSERT') END
+ AND NOT has_any_column_privilege('voice_turn_feature_used','UPDATE,REFERENCES')
+ AND NOT has_table_privilege('voice_turn_feature_used','DELETE')
+ AND has_table_privilege('voice_turn_database_identity','SELECT')
+ AND NOT has_any_column_privilege('voice_turn_database_identity','INSERT,UPDATE,REFERENCES')
+ AND NOT has_table_privilege('voice_turn_database_identity','DELETE')`, owner, subject, readOnly).Scan(&id, &safe)
 	if err != nil || !safe || id == "" {
 		return "", errors.New("voice turn receipt isolation unavailable")
 	}

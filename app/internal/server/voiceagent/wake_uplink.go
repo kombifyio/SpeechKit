@@ -152,6 +152,8 @@ func (h *clientHold) take(ctx context.Context) (heldClientFrame, bool) {
 // ended the session (the read pump's own stop and provider-failure exits) or
 // when the session context ends.
 func (a *Adapter) relayHeldFrames(ctx context.Context, ready <-chan struct{}, done chan<- struct{}) {
+	var sender audioSender
+	defer sender.close()
 	defer func() {
 		select {
 		case done <- struct{}{}:
@@ -174,7 +176,7 @@ func (a *Adapter) relayHeldFrames(ctx context.Context, ready <-chan struct{}, do
 		if frame.typ == websocket.MessageBinary && a.uplinkHold.clientGone() {
 			continue // said before a stop or disconnect that is already here: only the stop itself still counts
 		}
-		if !a.forwardClientFrame(ctx, frame.typ, frame.data) {
+		if !a.forwardClientFrame(ctx, &sender, frame.typ, frame.data) {
 			return
 		}
 	}

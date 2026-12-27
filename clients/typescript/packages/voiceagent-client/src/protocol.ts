@@ -60,7 +60,7 @@ export interface StartFrame {
    */
   provider?: string;
   /** Native media backend for an authorized registered-agent voice session. */
-  media_provider?: "assemblyai" | "deepgram";
+  media_provider?: "assemblyai" | "deepgram" | "gemini" | "openai" | "gpt-live" | "xai";
   /** AssemblyAI native speech recognition profile; unsupported by other providers. */
   transcription_mode?: "balanced" | "min_latency" | "max_accuracy";
   /**
@@ -274,6 +274,8 @@ export interface SequenceStepFrame {
 export interface EventFrame extends ServerFrameMeta {
   type: "event";
   event_type: LiveEventType;
+  /** A turn_end may explicitly hand the conversation back to the caller. */
+  expects_reply?: boolean;
   conversation?: VoiceModeReceipt;
   /** route_switch receipt: continue on the registered Companion route and replay `utterance` as the first text frame. */
   route?: {
@@ -366,6 +368,8 @@ export const TICKET_SUBPROTOCOL_PREFIX = "ticket.";
 export interface SessionTicket {
   session_id: string;
   ai_session_id?: string;
+  /** Isolated voice, without private chat, tools, device actions or renewal. */
+  media_only?: boolean;
   ticket: string;
   ws_url?: string;
   /**

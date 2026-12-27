@@ -348,8 +348,10 @@ parallel_cloud             = false
 # start, and the server refuses to start unless its role is NOSUPERUSER and
 # NOBYPASSRLS, owns nothing and holds no DDL, TRUNCATE or SET ROLE. Apply the
 # schema with `speechkit-server migrate` and the migration role's DSN in
-# SPEECHKIT_MIGRATION_POSTGRES_DSN. Leave it off when the server owns its
-# own database.
+# SPEECHKIT_MIGRATION_POSTGRES_DSN. Give each command a separate environment.
+# The serving process refuses migration, system and voice operator credentials
+# or a database context signing key. Leave postgres_runtime_role off when the
+# server owns its own database.
 #
 # [store]
 # backend              = "postgres"

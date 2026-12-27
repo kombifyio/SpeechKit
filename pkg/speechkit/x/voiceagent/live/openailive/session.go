@@ -1,6 +1,7 @@
 package openailive
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -200,6 +201,33 @@ func (p *Provider) Close() error {
 // and without one the client never leaves the speaking state.
 const turnSettleDelay = 1500 * time.Millisecond
 
+func (p *Provider) finishOutput() *live.LiveMessage {
+	p.outputOpen = false
+	p.outputTailBytes = 0
+	return normalize(&live.LiveMessage{EventType: live.LiveEventTurnEnd, Done: true}, "synthetic.turn_end")
+}
+
+// A half-duplex device ends capture on its first output packet. Live
+// continuously sends all-zero PCM, even while the user is talking. Keep
+// whole packets from the first nonzero sample, and every pause within
+// an open reply. Audio may lead its transcript or outlive a barge-in.
+// Without a transcript, allow two 100 ms frames of silence before going
+// idle again so an isolated sound cannot hold the device in reply mode.
+func (p *Provider) replyAudio(audio []byte) bool {
+	if p.outputOpen && p.outputTailBytes > 0 {
+		return true
+	}
+	if len(bytes.TrimLeft(audio, "\x00")) != 0 {
+		p.outputTailBytes = sampleRate * 2 * 200 / 1000
+		return true
+	}
+	if p.outputTailBytes == 0 {
+		return false
+	}
+	p.outputTailBytes = max(0, p.outputTailBytes-len(audio))
+	return true
+}
+
 type wsRead struct {
 	typ  websocket.MessageType
 	data []byte
@@ -250,8 +278,7 @@ func (p *Provider) Receive(ctx context.Context) (*live.LiveMessage, error) {
 			// quiet deadline counts; other reads must not restart it.
 			wait := time.Until(p.outputQuietAt)
 			if wait <= 0 {
-				p.outputOpen = false
-				return normalize(&live.LiveMessage{EventType: live.LiveEventTurnEnd, Done: true}, "synthetic.turn_end"), nil
+				return p.finishOutput(), nil
 			}
 			timer = time.NewTimer(wait)
 			settle = timer.C
@@ -264,8 +291,7 @@ func (p *Provider) Receive(ctx context.Context) (*live.LiveMessage, error) {
 			}
 			return nil, ctx.Err()
 		case <-settle:
-			p.outputOpen = false
-			return normalize(&live.LiveMessage{EventType: live.LiveEventTurnEnd, Done: true}, "synthetic.turn_end"), nil
+			return p.finishOutput(), nil
 		case read = <-reads:
 			if timer != nil {
 				timer.Stop()
@@ -313,6 +339,9 @@ func (p *Provider) parseEvent(data []byte) (*live.LiveMessage, error) {
 		if err != nil {
 			return nil, fmt.Errorf("openai live: decode output audio: %w", err)
 		}
+		if !p.replyAudio(audio) {
+			return nil, nil
+		}
 		return normalize(&live.LiveMessage{EventType: live.LiveEventOutputAudio, Audio: audio}, ev.Type), nil
 	case "session.input_transcript.delta":
 		// Fragments follow audio cadence; the API has no transcript-done or
@@ -328,6 +357,7 @@ func (p *Provider) parseEvent(data []byte) (*live.LiveMessage, error) {
 			// the other providers' interruption events.
 			msg.Interrupted = true
 			p.outputOpen = false
+			p.outputTailBytes = 0
 		}
 		return normalize(msg, ev.Type), nil
 	case "session.output_transcript.delta":

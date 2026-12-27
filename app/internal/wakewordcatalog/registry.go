@@ -134,6 +134,21 @@ var models = []Model{
 			File:                 FileArtifact{URL: hfBase + "hey_quby.onnx", SHA256: "d2219a70af63a12750b8d0a21fda38688b96841d21f564e57f99af7ba56951a6", SizeBytes: 164_607},
 			RecommendedThreshold: 0.22,
 		},
+		// Pinned Box firmware bytes (firmware/box models.lock.json,
+		// evaluation cutoff 0.83 in hey_kubi.json). Available stays false
+		// until the bytes are published at the serving origin and verified
+		// there; today that origin answers 404 for the .tflite.
+		MicroWakeWord: MicroWakeWordArtifact{
+			Available: false,
+			File:      FileArtifact{URL: hfBase + "hey_kubi.tflite", SHA256: "52061d97768c8e0cce62bb0184bd0a3830e590bc0227210e64f4ecddbbbed046", SizeBytes: 60_800},
+			Params: MicroWakeWordParams{
+				ProbabilityCutoff:     0.83,
+				SlidingWindowSize:     5,
+				FeatureStepSize:       MicroWakeWordFeatureStepSize,
+				TensorArenaSize:       28344,
+				MinimumESPHomeVersion: DefaultMinimumESPHomeVersion,
+			},
+		},
 	},
 	{
 		ID:               "hey_computer",
@@ -178,6 +193,20 @@ var models = []Model{
 			File:                 FileArtifact{URL: hfBase + "hey_kombify.onnx", SHA256: "24c6d2d1c235892362ebf12b0055801d2f8461f856e15d704c3d8262304f4c9f", SizeBytes: 164_607},
 			RecommendedThreshold: 0.55,
 		},
+		// Pinned Box firmware bytes (models.lock.json, cutoff 0.99 in
+		// hey_kombify.json; the one own model whose evaluation qualified).
+		// Available stays false until serving-origin publication is verified.
+		MicroWakeWord: MicroWakeWordArtifact{
+			Available: false,
+			File:      FileArtifact{URL: hfBase + "hey_kombify.tflite", SHA256: "c24dc81b61609d3697b01d50ad321e2db3d2a45f910f1dbd5ce45f713bbcbec8", SizeBytes: 60_800},
+			Params: MicroWakeWordParams{
+				ProbabilityCutoff:     0.99,
+				SlidingWindowSize:     5,
+				FeatureStepSize:       MicroWakeWordFeatureStepSize,
+				TensorArenaSize:       28344,
+				MinimumESPHomeVersion: DefaultMinimumESPHomeVersion,
+			},
+		},
 	},
 
 	// ── single-word phrases (no "Hey") ─────────────────────────────────────
@@ -186,9 +215,12 @@ var models = []Model{
 	//
 	// "kombify" ships a published single-word openWakeWord head (kombify.onnx,
 	// trained 2026-07, threshold 0.50, 99.65% recall) for the host / companion
-	// path. Its microWakeWord (.tflite) on-device variant for the ESP32 firmware
-	// is still pending, so the model hub serves the openWakeWord artifact today
-	// and answers `microwakeword_pending` for the manifest/tflite routes.
+	// path. Its microWakeWord bytes exist and are pinned into the Box firmware
+	// (models.lock.json, cutoff 0.994 in kombify.json; evaluation
+	// insufficient_evidence, so the Box also server-verifies candidates), but
+	// they are not yet published at the serving origin, so the model hub
+	// serves the openWakeWord artifact today and answers
+	// `microwakeword_pending` for the manifest/tflite routes.
 	//
 	// "jarvis" has no single-word model yet (only the two-word "hey_jarvis"
 	// above): it is registered so the hub knows the id and reports it pending
@@ -199,14 +231,22 @@ var models = []Model{
 		ID:               "kombify",
 		WakeWord:         "Kombify",
 		DisplayName:      "Kombify (single word)",
-		Description:      "Single-word brand wake, no \"Hey\". Three distinct consonant onsets (K/B/F). openWakeWord head published; on-device microWakeWord variant pending.",
-		TrainedLanguages: []string{"en"},
+		Description:      "Single-word brand wake, no \"Hey\". Three distinct consonant onsets (K/B/F). openWakeWord head published; microWakeWord bytes pinned in the Box firmware, serving-origin publication pending.",
+		TrainedLanguages: []string{"en", "de"},
 		OpenWakeWord: OpenWakeWordArtifact{
 			File:                 FileArtifact{URL: hfBase + "kombify.onnx", SHA256: "1cf8e8d80f2c9515fbcfbd36e99d537eb8fb87132657c03b6a4e65f606db2769", SizeBytes: 99_190},
 			RecommendedThreshold: 0.50,
 		},
 		MicroWakeWord: MicroWakeWordArtifact{
-			Available: false, // flip true when tools/wakeword-training/microwakeword publishes kombify.tflite
+			Available: false, // flip true when the pinned kombify.tflite is published at the serving origin and verified there
+			File:      FileArtifact{URL: hfBase + "kombify.tflite", SHA256: "0ad1875311f52d4007705b9dda1d1a01a3957e671df5a4078ded2055dab58b3d", SizeBytes: 60_912},
+			Params: MicroWakeWordParams{
+				ProbabilityCutoff:     0.994,
+				SlidingWindowSize:     5,
+				FeatureStepSize:       MicroWakeWordFeatureStepSize,
+				TensorArenaSize:       28344,
+				MinimumESPHomeVersion: DefaultMinimumESPHomeVersion,
+			},
 		},
 	},
 	{

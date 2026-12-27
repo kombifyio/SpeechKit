@@ -3,6 +3,7 @@
 package voiceagent
 
 import (
+	"context"
 	"errors"
 	"sync"
 	"time"
@@ -27,20 +28,64 @@ const (
 
 var errUpstreamSendStalled = errors.New("voiceagent: provider send exceeded the transport write timeout")
 
-// boundedUpstreamSend runs one provider send with transportWriteTimeout.
-// Provider send APIs take no context, so a stuck network write cannot be
-// cancelled here; on timeout the caller ends the session and Run's
-// closeProvider releases the blocked write, whose result is discarded.
-func boundedUpstreamSend(send func() error) error {
-	result := make(chan error, 1)
-	go func() { result <- send() }()
-	timer := time.NewTimer(transportWriteTimeout)
-	defer timer.Stop()
-	select {
-	case err := <-result:
+// audioSender belongs to exactly one pump. Both calls are synchronous for
+// that pump, so it can safely reuse a worker, two channels and one deadline
+// across every packet. An audio_end is ordered behind the preceding PCM.
+// A transport timeout is terminal. Run closes the provider to unblock a
+// stuck write, and the buffered reply lets that worker exit after the pump.
+type audioSender struct {
+	packets chan upstreamAudio
+	reply   chan error
+	timer   *time.Timer
+}
+
+type upstreamAudio struct {
+	provider LiveProviderAdapter
+	pcm      []byte
+	end      bool
+}
+
+func (s *audioSender) send(ctx context.Context, provider LiveProviderAdapter, pcm []byte, end bool) error {
+	if err := ctx.Err(); err != nil {
 		return err
-	case <-timer.C:
+	}
+	if s.packets == nil {
+		s.packets = make(chan upstreamAudio, 1)
+		s.reply = make(chan error, 1)
+		s.timer = time.NewTimer(transportWriteTimeout)
+		go s.write(ctx)
+	} else {
+		s.timer.Reset(transportWriteTimeout)
+	}
+	s.packets <- upstreamAudio{provider: provider, pcm: pcm, end: end}
+	select {
+	case err := <-s.reply:
+		s.timer.Stop()
+		return err
+	case <-s.timer.C:
 		return errUpstreamSendStalled
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (s *audioSender) write(ctx context.Context) {
+	for packet := range s.packets {
+		if ctx.Err() != nil {
+			return
+		}
+		if packet.end {
+			s.reply <- packet.provider.SendAudioStreamEnd()
+		} else {
+			s.reply <- packet.provider.SendAudio(packet.pcm)
+		}
+	}
+}
+
+func (s *audioSender) close() {
+	if s.packets != nil {
+		s.timer.Stop()
+		close(s.packets)
 	}
 }
 

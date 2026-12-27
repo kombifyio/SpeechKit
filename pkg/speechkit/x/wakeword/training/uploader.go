@@ -228,6 +228,11 @@ func (u *Uploader) scanOnce(ctx context.Context) {
 		if rec.Uploaded {
 			continue
 		}
+		if rec.Source == SourceEnrollment && !rec.ConsentGlobal {
+			// A voice sample recorded for personal calibration stays on the
+			// device unless the person also allowed the shared model.
+			continue
+		}
 		if u.cfg.OnlyLabeled && strings.TrimSpace(rec.Label) == "" {
 			continue
 		}

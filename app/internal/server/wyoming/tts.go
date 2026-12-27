@@ -23,19 +23,21 @@ func (s *Server) synthesize(ctx context.Context, bw *bufio.Writer, syn Synthesiz
 	if s.opts.TTS == nil || strings.TrimSpace(syn.Text) == "" {
 		return true
 	}
-	voice := s.opts.DefaultVoice
+	defaultVoice := strings.TrimSpace(s.opts.DefaultVoice)
+	voice := ""
 	locale := ""
 	if syn.Voice != nil {
-		if v := strings.TrimSpace(syn.Voice.Name); v != "" {
+		if v := strings.TrimSpace(syn.Voice.Name); v != "" && v != defaultVoice {
 			voice = v
 		}
 		locale = strings.TrimSpace(syn.Voice.Language)
 	}
 
 	res, err := s.opts.TTS.Synthesize(ctx, syn.Text, tts.SynthesizeOpts{
-		Voice:  voice,
-		Locale: locale,
-		Format: "wav", // request PCM-friendly output; mp3 is decoded as a fallback
+		Voice:        voice,
+		DefaultVoice: defaultVoice,
+		Locale:       locale,
+		Format:       "wav", // request PCM-friendly output; mp3 is decoded as a fallback
 	})
 	if err != nil || res == nil {
 		slog.Warn("wyoming: tts synthesize failed", "err", err)

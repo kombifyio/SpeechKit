@@ -256,7 +256,7 @@ func (b *geminiLiveBridge) Connect(ctx context.Context, cfg vsserver.LiveConfigF
 				StartSensitivity:  live.StartSensitivity(strings.ToLower(cfg.StartSensitivity)),
 				EndSensitivity:    live.EndSensitivity(strings.ToLower(cfg.EndSensitivity)),
 				PrefixPaddingMs:   cfg.PrefixPaddingMs,
-				SilenceDurationMs: cfg.SilenceDurationMs,
+				SilenceDurationMs: live.ResolveSilenceDurationMs(ProviderGemini, cfg.SilenceDurationMs),
 				ActivityHandling:  live.ActivityHandling(strings.ToLower(cfg.ActivityHandling)),
 				TurnCoverage:      live.TurnCoverage(strings.ToLower(cfg.TurnCoverage)),
 			},

@@ -85,6 +85,7 @@ export async function openNodeSession(options: NodeOpenOptions): Promise<NodeSes
 
   const sessionOptions: SessionOptions = {
     start: options.start,
+    mediaOnly: ticket.media_only === true,
     ...(options.connectTimeoutMs !== undefined
       ? { connectTimeoutMs: options.connectTimeoutMs }
       : {}),

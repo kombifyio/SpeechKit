@@ -83,6 +83,10 @@ IDs, source paths, and other maintainer-only vocabulary.
 
 ### Fixed
 
+- With Deepgram, speech output uses a voice of the language you ask for. German, Spanish, French, Italian, Japanese and
+  Dutch were read by the configured English voice. A language Deepgram has no voice for, such as Arabic, Hindi or
+  Chinese, goes to the next speech provider. If there is none, SpeechKit says so instead of reading it in English.
+
 - After a wake word, what is said in the room goes to a speech provider only once
   the wake word is confirmed, this device was chosen to answer and the voice
   minutes were checked. Until then only the short recording needed to confirm the
@@ -348,6 +352,162 @@ Developers can use the stable SDK independently of experimental integrations.
 Experimental integrations use a separate module. Voice agents now recognize
 their adapter names when resolving supported options. Command-line and MCP
 behavior is unchanged.
+
+## 0.85.5 (2026-12-27)
+
+### Features
+
+* **speechkit:** personal wake-word voice enrollment, second-stage calibration and Desktop recorder
+
+### Bug Fixes
+
+* **box:** retain enough queued voice for coarse packet stalls
+* **speechkit:** capture scrubbed hosted server failures in Sentry
+* **speechkit:** finish released voice turns and flush interrupted audio across transports
+
+### Performance Improvements
+
+* **speechkit:** start Android voice sooner on sustained audio delivery
+
+## 0.85.4 (2026-12-27)
+
+### Bug Fixes
+
+* **speechkit:** keep voice audible while private access and billing resolve
+
+## 0.85.3 (2026-12-27)
+
+### Bug Fixes
+
+* **speechkit:** preserve quiet word endings before committing a voice turn
+
+## 0.85.2 (2026-12-27)
+
+### Features
+
+* **speechkit:** wake-word Round 7 pronunciations, accents, no-speech sampling and optional Qwen3-TTS
+
+### Bug Fixes
+
+* **speechkit:** keep GPT-Live idle PCM from cutting off the caller
+* **speechkit:** omit usage reports for unreserved continuity streams
+* **speechkit:** a short noise after the question no longer holds the turn open (platform-a4w59t)
+* **speechkit:** accept release versions above patch 19 (platform-c34qi9.1)
+* **speechkit:** refuse mixed serving and maintenance database credentials at startup
+
+### Performance Improvements
+
+* **box:** wake playout on data and size the voice buffer by duration
+* **speechkit:** dispatch one verified action per voice turn on transcript arrival
+
+## 0.85.1 (2026-12-27)
+
+### Bug Fixes
+
+* **i18n:** resolve final 5 de QA findings for speechkit-client
+* **speechkit:** verify read-only custody after a voice turn without giving the system role receipt access
+* **speechkit:** verify the caller on account exports, transcripts and wake word storage
+* **speechkit:** verify the registered runtime and isolate voice rights transactions
+
+## 0.85.0 (2026-12-26)
+
+### Features
+
+* **api,speechkit:** refuse a write whose body is not the one the Gateway signed
+* **box:** an empty board is set up from the browser in one go
+* **box:** closed OTA manifest members, KBX nvs? diagnostic, fail-closed encrypted-NVS init; pin wakeword catalog artifacts
+* **companion-desktop:** windows wear the person's Stack Identity colour
+* **speechkit-android:** add device_capabilities, room context, and VoiceAgentEvent.DeviceAction parity
+* **speechkit:** add ESPHome component, RFC 6716 Opus framing seam, headless pinout, and adaptive SNR floor
+* **speechkit:** add governed sk-schema context-key subcommand and H2 readiness guard
+* **speechkit:** from the download to the first dictated sentence on a Linux server
+* **speechkit:** Home Assistant says when kombify is not connected to the home
+* **speechkit:** Home Assistant warms up the Companion while the person is still speaking
+* **speechkit:** kombify for Home Assistant, the Companion as assistant
+* **speechkit:** Phase 1 expand-safe kombify_ctx v1 schema, verified DB context plumbing, and system-role primitives
+* **speechkit:** Phase 2 isolated subject-rights process, mint-time WS snapshots, and DB-context hardening
+* **speechkit:** SpeechKit and the Companion for Windows can be released again
+* **speechkit:** the Android app and keyboard explain the microphone before Android asks
+* **speechkit:** the desktop app says why a shortcut or the start did not work
+* **speechkit:** the desktop feed has the sentences of the e-mail card
+* **speechkit:** the Home Assistant integration shows pictures, films and sound on the players of the home
+* **voice:** meter voice agents in minutes, run device actions in every client and add the Wyoming satellite
+
+### Bug Fixes
+
+* **box:** speech no longer waits for the conversation receipt
+* **build:** align the AI API, knowledge node and SpeechKit schema tools with Go 1.27.5
+* **connect:** the home host switches no relay that is called a door, gate or lock, in seven languages
+* **delivery:** sync the delivery runtime with its dispatch-reconcile helper
+* errors people met in the Companion app, the agents, the Studio and the keyboard
+* **home-assistant:** a switch named as a door, gate or lock is status only in seven languages
+* **home-assistant:** Saunatür, Holztor and more compound names are a door or gate too
+* **i18n:** resolve final 10 speechkit-client de QA findings
+* **i18n:** resolve final 7 companion-composer-panel & 19 speechkit-client de QA findings
+* **localization:** record measured rendered layout budgets for workbench, composer and speechkit
+* **localization:** repair Wave 6 de QA findings for panel and speechkit
+* **speechkit-android:** mid-stream rescue takeover and finish-while-connecting commit safety
+* **speechkit,box:** a question ends and a spoken answer plays to its end
+* **speechkit,companion:** every language gets its own voice, and the home's assistant always reaches the home
+* **speechkit:** a Box wake turn listens while its provider connects, and silence counts on the audio
+* **speechkit:** a question nobody could make out gets an answer
+* **speechkit:** a refused voice start says why, a spoken question shows once, and setup files go
+* **speechkit:** a sound never cancels an answer that has not begun
+* **speechkit:** a spoken answer stays whole in the chat, under its own question
+* **speechkit:** a voice conversation leaves no machine instruction in the Companion chat
+* **speechkit:** a wake turn is heard live and closes on time
+* **speechkit:** admit only the SpeechKit release commit on main and declare the voice budget kind on /healthz
+* **speechkit:** canonical keyterms, deepgram streaming bias, live normalization and parallel connect/tools
+* **speechkit:** Compose starts the server without naming a source commit
+* **speechkit:** every Deepgram customer-content request carries the training opt-out
+* **speechkit:** expand-safe pre-045 scope/stats writes and kombify_ctx owner self-revoke guard
+* **speechkit:** feed the Android system recognizer the recording from the mic press
+* **speechkit:** fix Windows erasure tests, offline sherpa DLL PATH and unit timeout
+* **speechkit:** Google Cast and Sonos find their players in a StackKits-managed Home Assistant
+* **speechkit:** Home Assistant shows the sign-in code whole and says what happens next
+* **speechkit:** isolate Foundry CLI, synchronize loopback receipt and match Linux handler build
+* **speechkit:** Kubi's voice knows the time, and its question waits for the click
+* **speechkit:** no room audio leaves before the wake check has decided, and no word of the request is lost
+* **speechkit:** public CI and smoke scripts take the Go version from the source
+* **speechkit:** refuse unsupported TTS languages with 422 and keep Wyoming default voice per language
+* **speechkit:** register migration owner in kombify_ctx.role_class for FORCE RLS safety
+* **speechkit:** resolve Windows preflight:release unit test and staticcheck failures
+* **speechkit:** reuse PG_EGRESS_MAP-aware db handle in sk-schema stage/release
+* **speechkit:** scope hosted customization and dictionary access to the caller
+* **speechkit:** stop the timer that rings before one that runs
+* **speechkit:** the capability table renders again and the unused no-store flag is gone
+* **speechkit:** the Companion answers in Home Assistant with the person's sign-in
+* **speechkit:** the desktop frontend check brings its own pnpm
+* **speechkit:** the first start says rightly where the test recording goes
+* **speechkit:** the Linux installer builds the published source, not the tag of the desktop release
+* **speechkit:** the local gate runs its affected checks again
+* **speechkit:** the public export lists two voice files it needs to compile
+* **speechkit:** the public source builds again
+* **speechkit:** the public source contains the package that names the image version
+* **speechkit:** the server image names its version without a shell substitution in the build
+* **speechkit:** the server release applies its pending schema migrations first or refuses to start
+* **speechkit:** the sign-in page names Box, Home Assistant and SpeechKit, not SpeechKit Desktop
+* **speechkit:** tighten wake verification, fix barge-in/stop interrupt, and align OpenAI default
+* **speechkit:** wake turns log their phases and the turn commit, so the late turn closing can be pinned
+* **speechkit:** what is said to the Voice Agent stays in the Companion chat
+* **speechkit:** Windows customers get updates, a readable setup and a clean removal
+
+### Performance Improvements
+
+* **speechkit:** a Companion voice session warms the agent run while the person speaks
+* **speechkit:** a wake turn no longer waits for a recogniser that is seconds behind
+* **speechkit:** the first sentence's audio no longer waits for the speech connection or the full-stop pause
+* **voice:** every Deepgram request goes to the EU host in Frankfurt
+
+### Reverts
+
+* **speechkit:** the voice session no longer warms the Companion, the warm-up never finished before the answer
+
+## 0.84.19 (2026-12-25)
+
+### Bug Fixes
+
+* **speechkit:** the server image names its version without a shell substitution in the build
 
 ## 0.84.18 (2026-12-25)
 

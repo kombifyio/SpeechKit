@@ -5,6 +5,7 @@ package ttsapi
 import (
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"strings"
 
@@ -60,6 +61,10 @@ func (h *Handler) synthesize(w http.ResponseWriter, r *http.Request) {
 		Format: strings.TrimSpace(body.Format),
 	})
 	if err != nil {
+		if errors.Is(err, tts.ErrLanguageUnsupported) {
+			httpx.WriteError(w, http.StatusUnprocessableEntity, "language_unsupported", err.Error())
+			return
+		}
 		httpx.WriteError(w, http.StatusServiceUnavailable, "tts_failed", err.Error())
 		return
 	}
@@ -79,12 +84,22 @@ func (h *Handler) voices(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	voices := make([]map[string]any, 0)
+	primaryDeepgram := h.cfg != nil && strings.HasPrefix(strings.TrimSpace(h.cfg.ModelSelection.TTS.PrimaryProfileID), "tts.deepgram")
+	if h.cfg != nil && h.cfg.TTS.Deepgram.Enabled && primaryDeepgram {
+		voices = append(voices, map[string]any{
+			"provider":  "deepgram",
+			"id":        firstNonEmpty(h.cfg.TTS.Deepgram.Voice, h.cfg.TTS.Deepgram.Model, "aura-2-thalia-en"),
+			"locale":    "auto",
+			"default":   true,
+			"discovery": "configured",
+		})
+	}
 	if h.cfg != nil && h.cfg.TTS.OpenAI.Enabled {
 		voices = append(voices, map[string]any{
 			"provider":  "openai",
 			"id":        firstNonEmpty(h.cfg.TTS.OpenAI.Voice, h.cfg.Providers.OpenAI.TTSVoice, "nova"),
 			"locale":    "auto",
-			"default":   true,
+			"default":   len(voices) == 0,
 			"discovery": "configured",
 		})
 	}
@@ -92,6 +107,15 @@ func (h *Handler) voices(w http.ResponseWriter, r *http.Request) {
 		voices = append(voices, map[string]any{
 			"provider":  "google",
 			"id":        firstNonEmpty(h.cfg.TTS.Google.Voice, "en-US-Neural2-J"),
+			"locale":    "auto",
+			"default":   len(voices) == 0,
+			"discovery": "configured",
+		})
+	}
+	if h.cfg != nil && h.cfg.TTS.Deepgram.Enabled && !primaryDeepgram {
+		voices = append(voices, map[string]any{
+			"provider":  "deepgram",
+			"id":        firstNonEmpty(h.cfg.TTS.Deepgram.Voice, h.cfg.TTS.Deepgram.Model, "aura-2-thalia-en"),
 			"locale":    "auto",
 			"default":   len(voices) == 0,
 			"discovery": "configured",

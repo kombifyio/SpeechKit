@@ -18,6 +18,7 @@ import (
 	"github.com/kombifyio/SpeechKit/app/internal/server/httpx"
 	"github.com/kombifyio/SpeechKit/app/internal/server/middleware"
 	"github.com/kombifyio/SpeechKit/app/internal/server/storageauth"
+	"github.com/kombifyio/SpeechKit/app/internal/server/wssession"
 	"github.com/kombifyio/SpeechKit/app/internal/store"
 	"github.com/kombifyio/SpeechKit/pkg/speechkit"
 	speechcustomize "github.com/kombifyio/SpeechKit/pkg/speechkit/customize"
@@ -49,9 +50,27 @@ func (h *Handler) transcribeBytes(w http.ResponseWriter, r *http.Request, raw []
 		httpx.WriteError(w, failure.status, failure.code, failure.message)
 		return
 	}
+	if resp.persistenceDegraded {
+		w.Header().Set("X-SpeechKit-Persistence", "degraded")
+	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
 	_ = json.NewEncoder(w).Encode(resp)
+}
+
+func dbContextTranscribeFailure(err error) *transcribeFailure {
+	if errors.Is(err, store.ErrMissingDBContext) {
+		return &transcribeFailure{
+			status:  http.StatusServiceUnavailable,
+			code:    "db_context_required",
+			message: "verified database context token is required for this request",
+		}
+	}
+	return &transcribeFailure{
+		status:  http.StatusForbidden,
+		code:    "db_context_rejected",
+		message: "database context token was rejected or does not match the authenticated caller",
+	}
 }
 
 // transcribeFailure is a mapped transcription error: HTTP status plus the
@@ -67,7 +86,12 @@ type transcribeFailure struct {
 // dictation route and the OpenAI-compatible /v1/audio/transcriptions route so
 // both run the identical kernel path; only the wire shapes differ.
 func (h *Handler) transcribe(r *http.Request, raw []byte, contentType string, opts stt.TranscribeOpts) (*transcribeResponse, *transcribeFailure) {
-	decoded, err := audio.DecodeWithLimits(r.Context(), raw, contentType, h.decodeLimits)
+	inDoubt := middleware.IdentityFromContext(r.Context()).VoiceInDoubt
+	limits := h.decodeLimits
+	if ceiling := int(wssession.SoftQuotaGrace / time.Second); inDoubt && (limits.MaxDecodedAudioSeconds <= 0 || limits.MaxDecodedAudioSeconds > ceiling) {
+		limits.MaxDecodedAudioSeconds = ceiling
+	}
+	decoded, err := audio.DecodeWithLimits(r.Context(), raw, contentType, limits)
 	if err != nil {
 		if errors.Is(err, audio.ErrUnsupportedFormat) {
 			return nil, &transcribeFailure{http.StatusUnsupportedMediaType, "unsupported_audio_format", err.Error()}
@@ -89,11 +113,15 @@ func (h *Handler) transcribe(r *http.Request, raw []byte, contentType string, op
 	scope.UserID, scope.TenantID = owner.UserID, owner.OrgID
 	ctx = speechstorage.WithScope(ctx, scope)
 	ctx = internalcustomize.WithVocabularyRef(ctx, middleware.VoicePrefsFromContext(r.Context()).Vocabulary)
-	inDoubt := middleware.IdentityFromContext(r.Context()).VoiceInDoubt
 	var replacements []speechcustomize.Replacement
 	if !inDoubt {
 		opts.VocabularyHints.Keyterms = mergeKeyterms(middleware.VoiceAgentBindingFromContext(r.Context()).KnowledgeKeyterms, opts.VocabularyHints.Keyterms)
-		opts, replacements = h.applyCustomizationHints(ctx, opts)
+		var custErr error
+		opts, replacements, custErr = h.applyCustomizationHints(ctx, opts)
+		if store.IsDBContextError(custErr) {
+			slog.ErrorContext(ctx, "dictation: customization resolution rejected by database context", "err", custErr)
+			return nil, dbContextTranscribeFailure(custErr)
+		}
 	}
 	result, err := h.router.Route(ctx, decoded.PCM, durationSecs, opts)
 	latency := time.Since(started)
@@ -108,7 +136,11 @@ func (h *Handler) transcribe(r *http.Request, raw []byte, contentType string, op
 		)
 		return nil, &transcribeFailure{http.StatusServiceUnavailable, "provider_unavailable", "no STT provider could satisfy the request: " + err.Error()}
 	}
+	if inDoubt && result != nil {
+		slog.Info("voice.platform_usage", "workload", "dictation", "audio_ms", decoded.DurationMs, "provider", result.Provider)
+	}
 	if result == nil {
+		slog.ErrorContext(ctx, "dictation: router returned no result")
 		return nil, &transcribeFailure{http.StatusInternalServerError, "empty_result", "STT router returned nil result"}
 	}
 	if strings.TrimSpace(result.Text) == "" {
@@ -158,13 +190,23 @@ func (h *Handler) transcribe(r *http.Request, raw []byte, contentType string, op
 			err = h.store.SaveTranscription(persistCtx, result.Text, resp.Language, result.Provider, result.Model, decoded.DurationMs, latency.Milliseconds(), raw)
 		}
 		if err != nil {
-			slog.Warn("dictation: persist transcript failed", "err", err)
+			if store.IsDBContextError(err) {
+				// SpeechKit Golden Rule (D-2026-12-09-02): never discard a
+				// transcript after STT has already succeeded. Surface the
+				// rejection in structured logs and response headers while
+				// returning the transcript.
+				slog.ErrorContext(ctx, "dictation: persist transcript rejected by database context",
+					"db_context_error", true, "persistence_degraded", true, "err", err)
+			} else {
+				slog.ErrorContext(ctx, "dictation: persist transcript failed", "persistence_degraded", true, "err", err)
+			}
+			resp.persistenceDegraded = true
 		}
 	}
 	return resp, nil
 }
 
-func (h *Handler) applyCustomizationHints(ctx context.Context, opts stt.TranscribeOpts) (stt.TranscribeOpts, []speechcustomize.Replacement) {
+func (h *Handler) applyCustomizationHints(ctx context.Context, opts stt.TranscribeOpts) (stt.TranscribeOpts, []speechcustomize.Replacement, error) {
 	service := internalcustomize.NewService(internalcustomize.ServiceOptions{
 		Store:             h.store,
 		ScopeOrder:        speechcustomize.DefaultServerScopeOrder(),
@@ -177,11 +219,70 @@ func (h *Handler) applyCustomizationHints(ctx context.Context, opts stt.Transcri
 		ActiveTemplateIDs: h.activeTemplates,
 	})
 	if err != nil {
+		if store.IsDBContextError(err) {
+			slog.Warn("dictation: resolve customization rejected by database context", "db_context_error", true, "err", err)
+			return opts, nil, err
+		}
 		slog.Debug("dictation: resolve customization failed", "err", err)
 		resolved = internalcustomize.ResolvedSet{}
 	}
+	return h.mergeCustomizationIntoOpts(opts, resolved.Words), resolved.Replacements, nil
+}
+
+// snapshotDictationCustomization resolves the caller's dictation words and
+// replacements across all languages at HTTP session-mint time while the
+// verified database context token is valid. Streaming WebSockets filter this
+// snapshot in memory instead of hitting Postgres without a verified context token.
+func (h *Handler) snapshotDictationCustomization(ctx context.Context) (*wssession.CustomizationSnapshot, error) {
+	service := internalcustomize.NewService(internalcustomize.ServiceOptions{
+		Store:             h.store,
+		ScopeOrder:        speechcustomize.DefaultServerScopeOrder(),
+		ActiveTemplateIDs: h.activeTemplates,
+	})
+	resolved, err := service.Resolve(ctx, speechcustomize.Context{
+		Mode:              speechcustomize.ModeDictation,
+		Language:          "",
+		Stage:             speechcustomize.StagePostSTT,
+		ActiveTemplateIDs: h.activeTemplates,
+	})
+	if err != nil {
+		if store.IsDBContextError(err) {
+			slog.Warn("dictation stream: mint customization snapshot rejected by database context", "db_context_error", true, "err", err)
+			return nil, err
+		}
+		slog.Warn("dictation stream: mint customization snapshot failed", "err", err)
+		return &wssession.CustomizationSnapshot{}, nil
+	}
+	return &wssession.CustomizationSnapshot{
+		Words:        append([]speechcustomize.Word(nil), resolved.Words...),
+		Replacements: append([]speechcustomize.Replacement(nil), resolved.Replacements...),
+	}, nil
+}
+
+func (h *Handler) applyCustomizationFromSnapshot(snapshot *wssession.CustomizationSnapshot, opts stt.TranscribeOpts) (stt.TranscribeOpts, []speechcustomize.Replacement) {
+	reqLang := speechcustomize.NormalizeLanguage(opts.Language)
+	var words []speechcustomize.Word
+	var replacements []speechcustomize.Replacement
+	if snapshot != nil {
+		for _, w := range snapshot.Words {
+			wLang := speechcustomize.NormalizeLanguage(w.Language)
+			if reqLang == "" || wLang == "" || wLang == reqLang {
+				words = append(words, w)
+			}
+		}
+		for _, r := range snapshot.Replacements {
+			rLang := speechcustomize.NormalizeLanguage(r.Language)
+			if reqLang == "" || rLang == "" || rLang == reqLang {
+				replacements = append(replacements, r)
+			}
+		}
+	}
+	return h.mergeCustomizationIntoOpts(opts, words), replacements
+}
+
+func (h *Handler) mergeCustomizationIntoOpts(opts stt.TranscribeOpts, words []speechcustomize.Word) stt.TranscribeOpts {
 	callerHints := opts.VocabularyHints
-	opts = opts.WithVocabulary(resolved.Words)
+	opts = opts.WithVocabulary(words)
 	opts.VocabularyHints.Prompt = firstNonEmpty(callerHints.Prompt, opts.VocabularyHints.Prompt)
 	opts.VocabularyHints.Keyterms = mergeKeyterms(callerHints.Keyterms, opts.VocabularyHints.Keyterms)
 	opts.VocabularyHints.Prompt = firstNonEmpty(opts.VocabularyHints.Prompt, h.vocabularyHints.Prompt)
@@ -195,7 +296,7 @@ func (h *Handler) applyCustomizationHints(ctx context.Context, opts stt.Transcri
 		merged[name] = merged[name].Merge(values)
 	}
 	opts.ProviderOptionsByProvider = merged
-	return opts, resolved.Replacements
+	return opts
 }
 
 func (h *Handler) recordCustomizationUsage(ctx context.Context, replacements []speechcustomize.Replacement, matches []internalcustomize.MatchRecord, language string) {
@@ -219,7 +320,11 @@ func (h *Handler) recordCustomizationUsage(ctx context.Context, replacements []s
 		}
 		if replacementStore != nil && match.ReplacementID != "" {
 			if err := replacementStore.RecordReplacementUsage(usageCtx, match.ReplacementID); err != nil {
-				slog.Debug("dictation: record replacement usage failed", "err", err)
+				if store.IsDBContextError(err) {
+					slog.Warn("dictation: record replacement usage rejected by database context", "db_context_error", true, "err", err)
+				} else {
+					slog.Debug("dictation: record replacement usage failed", "err", err)
+				}
 			}
 		}
 		term := match.Term
@@ -228,12 +333,20 @@ func (h *Handler) recordCustomizationUsage(ctx context.Context, replacements []s
 		}
 		if wordStore != nil {
 			if err := wordStore.RecordWordUsage(usageCtx, term, language); err != nil {
-				slog.Debug("dictation: record word usage failed", "err", err)
+				if store.IsDBContextError(err) {
+					slog.Warn("dictation: record word usage rejected by database context", "db_context_error", true, "err", err)
+				} else {
+					slog.Debug("dictation: record word usage failed", "err", err)
+				}
 			}
 		}
 		if dictionaryStore != nil {
 			if err := dictionaryStore.RecordUserDictionaryUsage(ctx, term, language); err != nil {
-				slog.Debug("dictation: record dictionary usage failed", "err", err)
+				if store.IsDBContextError(err) {
+					slog.Warn("dictation: record dictionary usage rejected by database context", "db_context_error", true, "err", err)
+				} else {
+					slog.Debug("dictation: record dictionary usage failed", "err", err)
+				}
 			}
 		}
 	}

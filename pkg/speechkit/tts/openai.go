@@ -7,8 +7,10 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strings"
 	"time"
 
+	"github.com/kombifyio/SpeechKit/pkg/speechkit/internal/auravoice"
 	"github.com/kombifyio/SpeechKit/pkg/speechkit/netsec"
 	"github.com/kombifyio/SpeechKit/pkg/speechkit/provideropts"
 )
@@ -28,12 +30,32 @@ const (
 // BaseURL is configurable for testing. It is validated against Validation
 // on every request. Default Validation is strict (public https only).
 type OpenAI struct {
-	apiKey     string
-	model      string
-	voice      string
-	BaseURL    string
-	Validation netsec.ValidationOptions
-	client     *http.Client
+	apiKey            string
+	model             string
+	voice             string
+	skipLanguageCheck bool
+	BaseURL           string
+	Validation        netsec.ValidationOptions
+	client            *http.Client
+}
+
+// openAISupportedLanguages lists the primary ISO-639-1 language subtags
+// documented for OpenAI's multilingual TTS models (Whisper-aligned set,
+// covering de, es, fr, ar, hi, zh, en and other supported languages). Any
+// language outside this set is refused with ErrLanguageUnsupported instead of
+// being spoken in a wrong voice.
+var openAISupportedLanguages = map[string]bool{
+	"af": true, "ar": true, "hy": true, "az": true, "be": true, "bs": true,
+	"bg": true, "ca": true, "zh": true, "cmn": true, "yue": true, "hr": true,
+	"cs": true, "da": true, "nl": true, "en": true, "et": true, "fi": true,
+	"fr": true, "gl": true, "de": true, "el": true, "he": true, "iw": true,
+	"hi": true, "hu": true, "is": true, "id": true, "in": true, "it": true,
+	"ja": true, "kn": true, "kk": true, "ko": true, "lv": true, "lt": true,
+	"mk": true, "ms": true, "mr": true, "mi": true, "ne": true, "no": true,
+	"nb": true, "nn": true, "fa": true, "pl": true, "pt": true, "ro": true,
+	"ru": true, "sr": true, "sk": true, "sl": true, "es": true, "sw": true,
+	"sv": true, "tl": true, "fil": true, "ta": true, "th": true, "tr": true,
+	"uk": true, "ur": true, "vi": true, "cy": true,
 }
 
 // OpenAIOpts configures the OpenAI TTS provider.
@@ -96,6 +118,12 @@ func (o *OpenAI) Synthesize(ctx context.Context, text string, opts SynthesizeOpt
 		provideropts.OptionSpeed:       1.0,
 		provideropts.OptionAudioFormat: openAIDefaultFormat,
 	}, nil)
+
+	if !o.skipLanguageCheck && strings.TrimSpace(opts.Voice) == "" {
+		if lang := auravoice.Language(resolved.Locale); lang != "" && !openAISupportedLanguages[lang] {
+			return nil, fmt.Errorf("openai tts: %q: %w", resolved.Locale, ErrLanguageUnsupported)
+		}
+	}
 
 	voice := resolved.Voice
 

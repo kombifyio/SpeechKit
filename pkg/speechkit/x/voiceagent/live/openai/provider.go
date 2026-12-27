@@ -78,6 +78,10 @@ type Provider struct {
 	conn       *websocket.Conn
 	lastConfig *live.LiveConfig
 
+	// Serialize PCM and its end marker without blocking Close on a stalled write.
+	inputMu sync.Mutex
+	input   micTail
+
 	closeMu  sync.Mutex
 	closed   bool
 	closeErr error

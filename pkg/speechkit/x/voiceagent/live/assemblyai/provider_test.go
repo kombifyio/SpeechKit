@@ -52,6 +52,28 @@ func TestAssemblyAISessionUpdateMapsNativeKeytermsAndControls(t *testing.T) {
 	if strings.Contains(strings.Join(keyterms, "\n"), "Prefer recognition") {
 		t.Fatalf("prose vocabulary hint leaked into native keyterms: %v", keyterms)
 	}
+	// An inherited duration must leave adaptive waiting intact. Explicit
+	// settings keep their value even when it matches the other hosts' 700 ms.
+	for _, c := range []struct {
+		provider string
+		value    *int32
+		want     int32
+	}{
+		{"assemblyai", nil, 0}, {"realtime.assemblyai.voice-agent", nil, 0},
+		{"assemblyai", new(int32(700)), 700}, {"assemblyai", new(int32(350)), 350},
+		{"gemini", nil, 700}, {"openai", nil, 700}, {"openai", new(int32(0)), 0},
+	} {
+		if got := live.ResolveSilenceDurationMs(c.provider, c.value); got != c.want {
+			t.Errorf("%s silence = %d, want %d", c.provider, got, c.want)
+		}
+	}
+	adaptive := cfg
+	adaptive.Policies.ActivityDetection.SilenceDurationMs = live.ResolveSilenceDurationMs("assemblyai", nil)
+	autoInput := assemblyAISessionUpdate(adaptive)["session"].(map[string]any)["input"].(map[string]any)
+	auto := autoInput["turn_detection"].(map[string]any)
+	if _, set := auto["min_silence"]; set || auto["interrupt_response"] != false {
+		t.Fatalf("adaptive silence should preserve interruption policy: %#v", auto)
+	}
 	turnDetection := input["turn_detection"].(map[string]any)
 	if got := turnDetection["min_silence"]; got != 700 {
 		t.Fatalf("min_silence = %v", got)

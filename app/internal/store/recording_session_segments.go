@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 	"strings"
 )
@@ -10,35 +11,41 @@ var _ RecordingSessionChannelStore = (*SQLiteStore)(nil)
 var _ RecordingSessionChannelStore = (*PostgresStore)(nil)
 
 func (s *sqlStore) AppendRecordingSessionSegment(ctx context.Context, sessionID int64, segment RecordingSessionSegment) (int64, error) {
-	scopes, err := s.scopes(ctx)
-	if err != nil {
-		return 0, err
-	}
-	if err := s.ensureRecordingSessionInScope(ctx, sessionID, scopes.own); err != nil {
-		return 0, err
-	}
 	allocateIndex := segment.SegmentIndex < 0
 	segment = normalizeRecordingSessionSegment(segment)
 	var id int64
-	if allocateIndex {
-		id, err = s.appendRecordingSessionSegmentAtNextIndex(ctx, sessionID, segment)
-	} else {
-		id, err = s.upsertRecordingSessionSegment(ctx, sessionID, segment)
-	}
-	if err != nil {
-		return 0, fmt.Errorf("append recording session segment: %w", err)
-	}
-	inScope, scopeArgs := scopes.where("scope_id")
-	_, _ = s.db.ExecContext(ctx, s.dialect.rebind(fmt.Sprintf(
-		`UPDATE recording_sessions SET updated_at = %s WHERE id = ? AND `+inScope, s.dialect.now())),
-		append([]any{sessionID}, scopeArgs...)...,
-	)
-	return id, nil
+	err := s.withQuery(ctx, false, func(q sqlExecutor) error {
+		scopes, found, err := s.readScopesIn(ctx, q)
+		if err != nil {
+			return err
+		}
+		if !found {
+			return sql.ErrNoRows
+		}
+		if err := s.ensureRecordingSessionInScopeIn(ctx, q, scopes, sessionID); err != nil {
+			return err
+		}
+		if allocateIndex {
+			id, err = s.appendRecordingSessionSegmentAtNextIndex(ctx, q, sessionID, segment)
+		} else {
+			id, err = s.upsertRecordingSessionSegment(ctx, q, sessionID, segment)
+		}
+		if err != nil {
+			return fmt.Errorf("append recording session segment: %w", err)
+		}
+		inScope, scopeArgs := scopes.where("scope_id")
+		_, _ = q.ExecContext(ctx, s.dialect.rebind(fmt.Sprintf(
+			`UPDATE recording_sessions SET updated_at = %s WHERE id = ? AND `+inScope, s.dialect.now())),
+			append([]any{sessionID}, scopeArgs...)...,
+		)
+		return nil
+	})
+	return id, err
 }
 
-func (s *sqlStore) upsertRecordingSessionSegment(ctx context.Context, sessionID int64, segment RecordingSessionSegment) (int64, error) {
+func (s *sqlStore) upsertRecordingSessionSegment(ctx context.Context, q sqlExecutor, sessionID int64, segment RecordingSessionSegment) (int64, error) {
 	var id int64
-	err := s.db.QueryRowContext(ctx, s.dialect.rebind(
+	err := q.QueryRowContext(ctx, s.dialect.rebind(
 		`INSERT INTO recording_session_segments (
 			session_id, segment_index, transcription_id, provider_item_id, text, is_final,
 			channel, speaker, started_ms, ended_ms
@@ -72,12 +79,12 @@ func (s *sqlStore) upsertRecordingSessionSegment(ctx context.Context, sessionID 
 // the same meeting cannot collide on the (session_id, segment_index) key. A
 // racing pair of inserts can still lose the unique check on Postgres, where
 // writers run in parallel, so the loser simply retries against the new maximum.
-func (s *sqlStore) appendRecordingSessionSegmentAtNextIndex(ctx context.Context, sessionID int64, segment RecordingSessionSegment) (int64, error) {
+func (s *sqlStore) appendRecordingSessionSegmentAtNextIndex(ctx context.Context, q sqlExecutor, sessionID int64, segment RecordingSessionSegment) (int64, error) {
 	const attempts = 3
 	var lastErr error
 	for attempt := 0; attempt < attempts; attempt++ {
 		var id int64
-		err := s.db.QueryRowContext(ctx, s.dialect.rebind(
+		err := q.QueryRowContext(ctx, s.dialect.rebind(
 			`INSERT INTO recording_session_segments (
 				session_id, segment_index, transcription_id, provider_item_id, text, is_final,
 				channel, speaker, started_ms, ended_ms
@@ -115,11 +122,11 @@ func isUniqueConstraintError(err error) bool {
 	return strings.Contains(message, "unique constraint") || strings.Contains(message, "duplicate key")
 }
 
-func (s *sqlStore) listRecordingSessionSegments(ctx context.Context, sessionID int64) ([]RecordingSessionSegment, error) {
+func (s *sqlStore) listRecordingSessionSegmentsIn(ctx context.Context, q sqlExecutor, sessionID int64) ([]RecordingSessionSegment, error) {
 	// Ordered by capture wall-clock so the microphone and system loopback
 	// channels of a meeting interleave into one readable timeline; the index is
 	// only the tie-breaker for sessions recorded before timestamps existed.
-	rows, err := s.db.QueryContext(ctx, s.dialect.rebind(
+	rows, err := q.QueryContext(ctx, s.dialect.rebind(
 		`SELECT id, session_id, segment_index, COALESCE(transcription_id, 0), provider_item_id, text,
 			is_final, channel, speaker, started_ms, ended_ms, created_at
 		 FROM recording_session_segments
@@ -179,18 +186,25 @@ func normalizeRecordingSessionSegment(segment RecordingSessionSegment) Recording
 // channel wrote into a session and returns how many went. Replacing a Teams
 // transcript uses it so the old cues do not stay next to the new ones.
 func (s *sqlStore) DeleteRecordingSessionSegmentsByChannel(ctx context.Context, sessionID int64, channel string) (int64, error) {
-	scopeID, err := s.scopeID(ctx)
-	if err != nil {
-		return 0, err
-	}
-	if err := s.ensureRecordingSessionInScope(ctx, sessionID, scopeID); err != nil {
-		return 0, err
-	}
-	result, err := s.db.ExecContext(ctx, s.dialect.rebind(
-		`DELETE FROM recording_session_segments WHERE session_id = ? AND channel = ?`), sessionID, channel)
-	if err != nil {
-		return 0, fmt.Errorf("delete recording session segments: %w", err)
-	}
-	removed, _ := result.RowsAffected()
-	return removed, nil
+	var removed int64
+	err := s.withQuery(ctx, false, func(q sqlExecutor) error {
+		scopes, found, err := s.readScopesIn(ctx, q)
+		if err != nil {
+			return err
+		}
+		if !found {
+			return sql.ErrNoRows
+		}
+		if err := s.ensureRecordingSessionInScopeIn(ctx, q, scopes, sessionID); err != nil {
+			return err
+		}
+		result, err := q.ExecContext(ctx, s.dialect.rebind(
+			`DELETE FROM recording_session_segments WHERE session_id = ? AND channel = ?`), sessionID, channel)
+		if err != nil {
+			return fmt.Errorf("delete recording session segments: %w", err)
+		}
+		removed, _ = result.RowsAffected()
+		return nil
+	})
+	return removed, err
 }

@@ -28,9 +28,9 @@ func sessionTimezone(name string) *time.Location {
 // spokenLengthRule keeps a spoken answer short enough to listen to: a voice
 // reply cannot be skimmed, and a device without echo cancellation cannot be
 // interrupted by speaking.
-const spokenLengthRule = " Keep every spoken answer short: one to three sentences unless the user asks for detail. " +
-	"Say the most important part instead of reading out long lists or explanations. Carry out a clear request at once and confirm it in a few words. " +
-	"Ask a question only when you cannot answer or act without it, never to offer more help. " +
+const spokenLengthRule = " Give the result first, usually in one sentence of about twelve words or fewer. For a name, time or value, just say it with its unit. " +
+	"Cover every requested part. Use one idea per short sentence. Expand when asked. Keep essential caveats, safety limits and sources brief. " +
+	"Skip introductions, restatements and offers to continue. Ask only a necessary question. " +
 	"When the user thanks you, says no or says that they are done, answer with two or three words at most and ask nothing."
 
 // replyLanguageRule names the language every reply is in: the session
@@ -97,11 +97,12 @@ func appendSessionContext(prompt string, now time.Time, timezone, locale string,
 	b.WriteString(sessionClock(now, timezone))
 	b.WriteString(replyLanguageRule(locale))
 	b.WriteString(spokenLengthRule)
-	if !hasTools {
+	if hasTools {
+		b.WriteString(" Use available tools promptly. Report only what they verified, including any pending approval.")
+	} else {
 		b.WriteString("\nYou have no tools in this conversation: you cannot look anything up, check devices or take actions. " +
 			"Never say that you will check, look up, do or come back to something. Answer directly from your own knowledge, " +
-			"or say briefly and honestly that you cannot do that yet. End with a short question only when you need the user's answer or can " +
-			"offer a concrete next step; never add a generic closer such as asking whether you can help with anything else.")
+			"or say briefly and honestly that you cannot do that yet.")
 	}
 	return b.String()
 }

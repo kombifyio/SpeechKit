@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"log/slog"
@@ -35,39 +36,29 @@ func (s *sqlStore) CreateTranscription(ctx context.Context, text, language, prov
 // UpdateTranscriptionText replaces the text, word count, duration and latency
 // of an existing transcription in the current scope.
 func (s *sqlStore) UpdateTranscriptionText(ctx context.Context, id int64, text string, durationMs, latencyMs int64) error {
-	scopes, err := s.scopes(ctx)
-	if err != nil {
-		return fmt.Errorf("%s: resolve scope: %w", s.dialect.name, err)
-	}
-	inScope, scopeArgs := scopes.where("scope_id")
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return fmt.Errorf("%s: begin tx: %w", s.dialect.name, err)
-	}
-	defer tx.Rollback() //nolint:errcheck // rollback after commit is harmless
-	result, err := tx.ExecContext(ctx, s.dialect.rebind(
-		`UPDATE transcriptions SET text = ?, word_count = ?, duration_ms = ?, latency_ms = ? WHERE id = ? AND `+inScope),
-		scopedArgs(scopeArgs, text, countWords(text), durationMs, latencyMs, id)...)
-	if err != nil {
-		return fmt.Errorf("update transcription: %w", err)
-	}
-	if rows, _ := result.RowsAffected(); rows == 0 {
-		return fmt.Errorf("transcription %d not found", id)
-	}
-	if err := s.refreshScopeStats(ctx, tx, scopes); err != nil {
-		return fmt.Errorf("refresh stats: %w", err)
-	}
-	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("commit transcription update: %w", err)
-	}
-	return nil
+	return s.withTx(ctx, nil, func(tx *sql.Tx) error {
+		scopes, err := s.scopesIn(ctx, tx)
+		if err != nil {
+			return fmt.Errorf("%s: resolve scope: %w", s.dialect.name, err)
+		}
+		inScope, scopeArgs := scopes.where("scope_id")
+		result, err := tx.ExecContext(ctx, s.dialect.rebind(
+			`UPDATE transcriptions SET text = ?, word_count = ?, duration_ms = ?, latency_ms = ? WHERE id = ? AND `+inScope),
+			scopedArgs(scopeArgs, text, countWords(text), durationMs, latencyMs, id)...)
+		if err != nil {
+			return fmt.Errorf("update transcription: %w", err)
+		}
+		if rows, _ := result.RowsAffected(); rows == 0 {
+			return fmt.Errorf("transcription %d not found", id)
+		}
+		if err := s.refreshScopeStats(ctx, tx, scopes); err != nil {
+			return fmt.Errorf("refresh stats: %w", err)
+		}
+		return nil
+	})
 }
 
 func (s *sqlStore) insertTranscription(ctx context.Context, text, language, provider, model string, durationMs, latencyMs int64, audio AudioAssetInput, speakers *speaker.DiarizationResult) (int64, error) {
-	scopeID, err := s.scopeID(ctx)
-	if err != nil {
-		return 0, fmt.Errorf("%s: resolve scope: %w", s.dialect.name, err)
-	}
 	audio = normalizeAudioAssetInput(audio)
 	if audio.DurationMs > 0 {
 		durationMs = audio.DurationMs
@@ -87,12 +78,16 @@ func (s *sqlStore) insertTranscription(ctx context.Context, text, language, prov
 	}
 	owner, _ := RecordOwnerFromContext(ctx)
 
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.beginTx(ctx, nil)
 	if err != nil {
 		return 0, fmt.Errorf("%s: begin tx: %w", s.dialect.name, err)
 	}
 	defer tx.Rollback() //nolint:errcheck // rollback after commit is harmless
 
+	scopeID, err := s.scopeIDIn(ctx, tx)
+	if err != nil {
+		return 0, fmt.Errorf("%s: resolve scope: %w", s.dialect.name, err)
+	}
 	id, err := s.dialect.insertReturningID(ctx, tx,
 		`INSERT INTO transcriptions (scope_id, text, language, language_base, provider, model, duration_ms, latency_ms, word_count, speaker_json, owner_user_id, owner_org_id, owner_source)
 		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
@@ -107,7 +102,7 @@ func (s *sqlStore) insertTranscription(ctx context.Context, text, language, prov
 			return 0, fmt.Errorf("record audio asset: %w", err)
 		}
 	}
-	if err := refreshStoreStats(ctx, tx, s.dialect, scopeID); err != nil {
+	if err := s.refreshScopeStats(ctx, tx, scopeSet{own: scopeID, ids: []int64{scopeID}}); err != nil {
 		return 0, fmt.Errorf("refresh stats: %w", err)
 	}
 	if err := tx.Commit(); err != nil {
@@ -181,14 +176,21 @@ func unmarshalSpeakerJSON(raw string) *speaker.DiarizationResult {
 }
 
 func (s *sqlStore) GetTranscription(ctx context.Context, id int64) (*Transcription, error) {
-	scopes, err := s.scopes(ctx)
-	if err != nil {
-		return nil, err
-	}
-	inScope, scopeArgs := scopes.where("t.scope_id")
-	query := fmt.Sprintf(transcriptionSelectSQL, s.dialect.boolLit(false)) + ` WHERE t.id = ? AND ` + inScope
-	row := s.db.QueryRowContext(ctx, s.dialect.rebind(query), scopedArgs(scopeArgs, id)...)
-	t, err := s.scanTranscription(row)
+	var t Transcription
+	err := s.withQuery(ctx, true, func(q sqlExecutor) error {
+		scopes, found, err := s.readScopesIn(ctx, q)
+		if err != nil {
+			return err
+		}
+		if !found {
+			return sql.ErrNoRows
+		}
+		inScope, scopeArgs := scopes.where("t.scope_id")
+		query := fmt.Sprintf(transcriptionSelectSQL, s.dialect.boolLit(false)) + ` WHERE t.id = ? AND ` + inScope
+		row := q.QueryRowContext(ctx, s.dialect.rebind(query), scopedArgs(scopeArgs, id)...)
+		t, err = s.scanTranscription(row)
+		return err
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -196,71 +198,90 @@ func (s *sqlStore) GetTranscription(ctx context.Context, id int64) (*Transcripti
 }
 
 func (s *sqlStore) ListTranscriptions(ctx context.Context, opts ListOpts) ([]Transcription, error) {
-	scopes, err := s.scopes(ctx)
-	if err != nil {
-		return nil, err
-	}
-	limit, offset := normalizedListPagination(opts)
-
-	query := fmt.Sprintf(transcriptionSelectSQL, s.dialect.boolLit(false))
-	inScope, args := scopes.where("t.scope_id")
-	clauses := []string{inScope}
-	clauses, args = appendNormalizedLanguageFilter(clauses, args, opts.Language)
-	clauses, args = appendOwnerFilter(clauses, args, opts)
-	if !opts.After.IsZero() {
-		clauses = append(clauses, "t.created_at > ?")
-		args = append(args, s.dialect.timeArg(opts.After))
-	}
-	if len(clauses) > 0 {
-		query += " WHERE " + strings.Join(clauses, " AND ") // #nosec G202 -- clauses are fixed internal snippets; values are parameterized.
-	}
-	query += " ORDER BY t.pinned DESC, t.created_at DESC, t.id DESC LIMIT ? OFFSET ?"
-	args = append(args, limit, offset)
-
-	rows, err := s.db.QueryContext(ctx, s.dialect.rebind(query), args...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close() //nolint:errcheck // deferred rows close, error not actionable
-
 	results := make([]Transcription, 0)
-	for rows.Next() {
-		t, err := s.scanTranscription(rows)
+	err := s.withQuery(ctx, true, func(q sqlExecutor) error {
+		scopes, found, err := s.readScopesIn(ctx, q)
 		if err != nil {
-			return nil, err
+			return err
 		}
-		results = append(results, t)
+		if !found {
+			return nil
+		}
+		limit, offset := normalizedListPagination(opts)
+
+		query := fmt.Sprintf(transcriptionSelectSQL, s.dialect.boolLit(false))
+		inScope, args := scopes.where("t.scope_id")
+		clauses := []string{inScope}
+		clauses, args = appendNormalizedLanguageFilter(clauses, args, opts.Language)
+		clauses, args = appendOwnerFilter(clauses, args, opts)
+		if !opts.After.IsZero() {
+			clauses = append(clauses, "t.created_at > ?")
+			args = append(args, s.dialect.timeArg(opts.After))
+		}
+		if len(clauses) > 0 {
+			query += " WHERE " + strings.Join(clauses, " AND ") // #nosec G202 -- clauses are fixed internal snippets; values are parameterized.
+		}
+		query += " ORDER BY t.pinned DESC, t.created_at DESC, t.id DESC LIMIT ? OFFSET ?"
+		args = append(args, limit, offset)
+
+		rows, err := q.QueryContext(ctx, s.dialect.rebind(query), args...)
+		if err != nil {
+			return err
+		}
+		defer rows.Close() //nolint:errcheck // deferred rows close, error not actionable
+
+		for rows.Next() {
+			t, err := s.scanTranscription(rows)
+			if err != nil {
+				return err
+			}
+			results = append(results, t)
+		}
+		return rows.Err()
+	})
+	if err != nil {
+		return nil, err
 	}
-	return results, rows.Err()
+	return results, nil
 }
 
 // PinTranscription marks a dictation transcript as kept. Pinned transcripts
 // sort ahead of the rolling history so the Library keeps them in reach no
 // matter how far back the stream has moved.
 func (s *sqlStore) PinTranscription(ctx context.Context, id int64, pinned bool) error {
-	scopes, err := s.scopes(ctx)
-	if err != nil {
-		return fmt.Errorf("%s: resolve scope: %w", s.dialect.name, err)
-	}
-	inScope, scopeArgs := scopes.where("scope_id")
-	result, err := s.db.ExecContext(ctx, s.dialect.rebind(`UPDATE transcriptions SET pinned = ? WHERE id = ? AND `+inScope), scopedArgs(scopeArgs, pinned, id)...)
-	if err != nil {
-		return fmt.Errorf("pin transcription: %w", err)
-	}
-	rows, _ := result.RowsAffected()
-	if rows == 0 {
-		return fmt.Errorf("transcription %d not found", id)
-	}
-	return nil
+	return s.withQuery(ctx, false, func(q sqlExecutor) error {
+		scopes, found, err := s.readScopesIn(ctx, q)
+		if err != nil {
+			return fmt.Errorf("%s: resolve scope: %w", s.dialect.name, err)
+		}
+		if !found {
+			return fmt.Errorf("transcription %d not found", id)
+		}
+		inScope, scopeArgs := scopes.where("scope_id")
+		result, err := q.ExecContext(ctx, s.dialect.rebind(`UPDATE transcriptions SET pinned = ? WHERE id = ? AND `+inScope), scopedArgs(scopeArgs, pinned, id)...)
+		if err != nil {
+			return fmt.Errorf("pin transcription: %w", err)
+		}
+		rows, _ := result.RowsAffected()
+		if rows == 0 {
+			return fmt.Errorf("transcription %d not found", id)
+		}
+		return nil
+	})
 }
 
 func (s *sqlStore) TranscriptionCount(ctx context.Context) (int, error) {
-	scopes, err := s.scopes(ctx)
-	if err != nil {
-		return 0, err
-	}
-	inScope, scopeArgs := scopes.where("scope_id")
 	var count int
-	err = s.db.QueryRowContext(ctx, s.dialect.rebind(`SELECT COUNT(*) FROM transcriptions WHERE `+inScope), scopeArgs...).Scan(&count)
+	err := s.withQuery(ctx, true, func(q sqlExecutor) error {
+		scopes, found, err := s.readScopesIn(ctx, q)
+		if err != nil {
+			return err
+		}
+		if !found {
+			return nil
+		}
+		inScope, scopeArgs := scopes.where("scope_id")
+		return q.QueryRowContext(ctx, s.dialect.rebind(`SELECT COUNT(*) FROM transcriptions WHERE `+inScope), scopeArgs...).Scan(&count)
+	})
 	return count, err
 }

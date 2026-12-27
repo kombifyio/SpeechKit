@@ -124,6 +124,160 @@ func TestDeleteSubjectKeepsManagedFileMarkUntilRemoved(t *testing.T) {
 	}
 }
 
+func TestErasureWithoutSharedFiles(t *testing.T) {
+	ctx := context.Background()
+	t.Setenv("K_SERVICE", "speechkit-subject-rights")
+	s, _ := newErasureStore(t)
+	// The named files deliberately do not exist on this machine.
+	if _, err := s.db.ExecContext(ctx, `INSERT INTO transcriptions (text, provider, owner_user_id, audio_path) VALUES ('t','p','alice',?), ('t','p','bob','')`, filepath.Join(s.audioDir, "absent.wav")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.ExecContext(ctx, `INSERT INTO wakeword_activations (id, owner_user_id, owner_org_id, phrase_id, phrase, backend, score, captured_at, uploaded_at, label, audio_path, audio_bytes)
+		VALUES ('w1', 'carol', 'o', 'p', 'p', 'b', 0, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, '', 'c.wav', 1)`); err != nil {
+		t.Fatal(err)
+	}
+	scopeID, err := s.scopeIDForScope(ctx, speechstorage.Scope{UserID: "dave"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.ExecContext(ctx, `INSERT INTO quick_notes (scope_id, text, provider, audio_path) VALUES (?, 't', 'p', ?)`, scopeID, filepath.Join(s.audioDir, "note.wav")); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, sub := range []string{"alice", "carol", "dave"} {
+		if _, err := s.CountSubject(ctx, sub); !errors.Is(err, ErrSubjectFilesUnavailable) {
+			t.Fatalf("inventory %s: %v", sub, err)
+		}
+		for attempt := 0; attempt < 2; attempt++ {
+			if _, err := s.DeleteSubject(ctx, sub); !errors.Is(err, ErrSubjectFilesUnavailable) {
+				t.Fatalf("delete %s, attempt %d: %v", sub, attempt, err)
+			}
+			if err := s.FinishErasure(ctx, SubjectReference(sub)); err == nil {
+				t.Fatalf("released erasure fence for %s", sub)
+			}
+		}
+	}
+	for _, table := range []string{"transcriptions", "wakeword_activations", "quick_notes"} {
+		if countRows(t, s, "SELECT COUNT(*) FROM "+table) == 0 {
+			t.Fatalf("%s rows were removed", table)
+		}
+	}
+	// A different subject with database-only data can still be erased.
+	if out, err := s.DeleteSubject(ctx, "bob"); err != nil || out.Rows["transcriptions"] != 1 {
+		t.Fatalf("database-only erasure: %v, %v", out, err)
+	}
+	if err := s.FinishErasure(ctx, SubjectReference("bob")); err != nil {
+		t.Fatal(err)
+	}
+	if countRows(t, s, "SELECT COUNT(*) FROM transcriptions WHERE owner_user_id = 'alice'") != 1 {
+		t.Fatal("lost the recorded file owner")
+	}
+
+	// An earlier host may have already deleted the original row. A retry
+	// cannot discover, delete or clear either kind of recorded file.
+	for _, kind := range []string{pendingManaged, pendingWakeword} {
+		ref := SubjectReference("old-" + kind)
+		path := filepath.Join(s.audioDir, "invisible.wav")
+		if _, err := s.db.ExecContext(ctx, `INSERT INTO subject_erasure_pending_files (subject_ref, kind, path, created_at) VALUES (?, ?, ?, 0)`, ref, kind, path); err != nil {
+			t.Fatal(err)
+		}
+		for attempt := 0; attempt < 2; attempt++ {
+			if res, err := s.ResumeErasure(ctx, ref); !errors.Is(err, ErrSubjectFilesUnavailable) || len(res.WakewordAudioPaths) != 0 {
+				t.Fatalf("resumed %s cleanup, attempt %d: %v", kind, attempt, err)
+			}
+			if err := s.ClearPendingWakeword(ctx, ref, []string{path}); !errors.Is(err, ErrSubjectFilesUnavailable) {
+				t.Fatalf("accepted cleanup without file custody: %v", err)
+			}
+			if pending, err := s.PendingErasure(ctx, ref); err != nil || !pending {
+				t.Fatalf("lost pending %s file: %v", kind, err)
+			}
+		}
+	}
+}
+
+func TestHostedRowDeletesKeepPendingFiles(t *testing.T) {
+	t.Setenv("K_SERVICE", "speechkit-server")
+	ctx := context.Background()
+	s, _ := newErasureStore(t)
+	ref := SubjectReference("alice")
+	scope := speechstorage.Scope{UserID: "alice"}
+	scopeID, err := s.scopeIDForScope(ctx, scope)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, name := range []string{"absent.wav", "here.wav"} {
+		path := filepath.Join(s.audioDir, name)
+		if i == 1 {
+			writeAudio(t, path)
+		}
+		// Native writes (and the migration of older audio_path columns) use
+		// audio_assets. The delete triggers record these before any cleanup.
+		res, err := s.db.ExecContext(ctx, `INSERT INTO transcriptions (text, provider, scope_id) VALUES ('t', 'p', ?)`, scopeID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		id, err := res.LastInsertId()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.db.ExecContext(ctx, `INSERT INTO audio_assets (scope_id, owner_kind, owner_id, storage_kind, path, mime_type, size_bytes, duration_ms)
+			VALUES (?, 'transcription', ?, 'local-file', ?, 'audio/wav', 5, 0)`, scopeID, id, path); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := s.DeleteScope(ctx, scope); err != nil {
+		t.Fatal(err)
+	}
+	if n := countRows(t, s, `SELECT COUNT(*) FROM subject_erasure_pending_files WHERE kind = 'managed' AND subject_ref = ?`, ref); n != 2 {
+		t.Fatalf("scope delete recorded %d of 2 marks", n)
+	}
+	for _, name := range []string{"absent.wav", "here.wav"} {
+		path := filepath.Join(s.audioDir, name)
+		if gone, err := RemoveManagedFile(ctx, s, path); !gone || err != nil {
+			t.Errorf("%s: local removal failed: %v %v", name, gone, err)
+		}
+		if _, err := os.Stat(path); !os.IsNotExist(err) {
+			t.Fatalf("local copy was not removed: %v", err)
+		}
+	}
+	if n := countRows(t, s, `SELECT COUNT(*) FROM subject_erasure_pending_files WHERE kind = 'managed' AND subject_ref = ?`, ref); n != 2 {
+		t.Errorf("managed cleanup kept %d of 2 marks", n)
+	}
+
+	rel := "org-b/bob/clip.wav"
+	if _, err := s.db.ExecContext(ctx, `INSERT INTO wakeword_activations (id, owner_user_id, owner_org_id, phrase_id, phrase, backend, score, captured_at, uploaded_at, label, audio_path, audio_bytes)
+		VALUES ('w1', 'bob', 'org-b', 'p', 'p', 'b', 0, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, '', ?, 1)`, rel); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.DeleteWakewordActivation(ctx, "w1", "bob", "org-b"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.ClearWakewordFileRecord(ctx, "bob", rel); !errors.Is(err, ErrSubjectFilesUnavailable) {
+		t.Errorf("wrong wake-word deletion proof: %v", err)
+	}
+	for _, owner := range []string{"alice", "bob"} {
+		if _, err := s.ResumeErasure(ctx, SubjectReference(owner)); !errors.Is(err, ErrSubjectFilesUnavailable) {
+			t.Errorf("retry for %s cleared records from another instance: %v", owner, err)
+		}
+	}
+}
+
+func TestCloudRunSubjectFilesUnavailable(t *testing.T) {
+	for _, name := range []string{"K_SERVICE", "K_REVISION", "CLOUD_RUN_JOB"} {
+		t.Setenv(name, "")
+	}
+	if cloudRunSubjectFilesUnavailable() {
+		t.Fatal("local storage disabled")
+	}
+	for _, name := range []string{"K_SERVICE", "K_REVISION", "CLOUD_RUN_JOB"} {
+		t.Setenv(name, "hosted")
+		if !cloudRunSubjectFilesUnavailable() {
+			t.Fatalf("trusted the local filesystem under %s", name)
+		}
+		t.Setenv(name, "")
+	}
+}
+
 func newErasureStore(t *testing.T) (*SQLiteStore, string) {
 	t.Helper()
 	dbPath := filepath.Join(t.TempDir(), "rights.db")

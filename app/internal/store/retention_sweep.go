@@ -153,22 +153,27 @@ func (s *sqlStore) SweepEndedRecordingSession(ctx context.Context, sessionID int
 	if !s.ephemeral() {
 		return RetentionSweep{}, nil
 	}
-	scopes, err := s.scopes(ctx)
-	if err != nil {
-		return RetentionSweep{}, err
-	}
-	inScope, scopeArgs := scopes.where("scope_id")
 	var kind, status string
-	err = s.db.QueryRowContext(ctx, s.dialect.rebind(
-		`SELECT kind, status FROM recording_sessions WHERE id = ? AND `+inScope), scopedArgs(scopeArgs, sessionID)...).Scan(&kind, &status)
-	if err != nil {
-		return RetentionSweep{}, err
-	}
-	if status == string(RecordingSessionStatusActive) {
-		return RetentionSweep{}, ErrRetentionSweepDeferred
-	}
-	pending, err := s.sessionWorkPending(ctx, sessionID)
-	if err != nil {
+	var pending bool
+	if err := s.withQuery(ctx, true, func(q sqlExecutor) error {
+		scopes, found, err := s.readScopesIn(ctx, q)
+		if err != nil {
+			return err
+		}
+		if !found {
+			return sql.ErrNoRows
+		}
+		inScope, scopeArgs := scopes.where("scope_id")
+		if err := q.QueryRowContext(ctx, s.dialect.rebind(
+			`SELECT kind, status FROM recording_sessions WHERE id = ? AND `+inScope), scopedArgs(scopeArgs, sessionID)...).Scan(&kind, &status); err != nil {
+			return err
+		}
+		if status == string(RecordingSessionStatusActive) {
+			return ErrRetentionSweepDeferred
+		}
+		pending, err = s.sessionWorkPendingIn(ctx, q, sessionID)
+		return err
+	}); err != nil {
 		return RetentionSweep{}, err
 	}
 	if pending {
@@ -192,8 +197,12 @@ func (s *sqlStore) SweepEndedRecordingSession(ctx context.Context, sessionID int
 // because startup recovery resumes it. A failed export keeps the raw material
 // for its retry until the TTL removes it.
 func (s *sqlStore) sessionWorkPending(ctx context.Context, sessionID int64) (bool, error) {
+	return s.sessionWorkPendingIn(ctx, s.db, sessionID)
+}
+
+func (s *sqlStore) sessionWorkPendingIn(ctx context.Context, q sqlExecutor, sessionID int64) (bool, error) {
 	var pending int64
-	err := s.db.QueryRowContext(ctx, s.dialect.rebind(
+	err := q.QueryRowContext(ctx, s.dialect.rebind(
 		`SELECT
 			(SELECT COUNT(*) FROM recording_session_enhancements e WHERE e.session_id = ? AND (
 				e.status IN (?, ?)
@@ -220,20 +229,31 @@ func (s *sqlStore) sessionWorkPending(ctx context.Context, sessionID int64) (boo
 // dictation's own result.
 func (s *sqlStore) sweepSessionRawMaterial(ctx context.Context, sessionID int64, kind RecordingSessionKind) (RetentionSweep, error) {
 	var sweep RetentionSweep
-	// Read before the transaction: a SQLite transaction that starts with a
-	// read and then writes fails with SQLITE_BUSY at once, without waiting,
-	// when another connection wrote in between. The session has ended, so no
-	// snapshot is added meanwhile.
-	snapshotPaths, err := queryStrings(ctx, s.db, s.dialect.rebind(
-		`SELECT path FROM recording_session_snapshots WHERE session_id = ? AND path <> ''`), sessionID)
-	if err != nil {
-		return sweep, fmt.Errorf("collect snapshot files: %w", err)
+	var snapshotPaths []string
+	var err error
+	if !s.shouldBindDBContext(ctx) {
+		// Read before the transaction: a SQLite transaction that starts with a
+		// read and then writes fails with SQLITE_BUSY at once, without waiting,
+		// when another connection wrote in between. The session has ended, so no
+		// snapshot is added meanwhile.
+		snapshotPaths, err = queryStrings(ctx, s.db, s.dialect.rebind(
+			`SELECT path FROM recording_session_snapshots WHERE session_id = ? AND path <> ''`), sessionID)
+		if err != nil {
+			return sweep, fmt.Errorf("collect snapshot files: %w", err)
+		}
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.beginTx(ctx, nil)
 	if err != nil {
 		return sweep, fmt.Errorf("begin retention sweep: %w", err)
 	}
 	defer tx.Rollback() //nolint:errcheck // rollback after commit is harmless
+	if s.shouldBindDBContext(ctx) {
+		snapshotPaths, err = queryStrings(ctx, tx, s.dialect.rebind(
+			`SELECT path FROM recording_session_snapshots WHERE session_id = ? AND path <> ''`), sessionID)
+		if err != nil {
+			return sweep, fmt.Errorf("collect snapshot files: %w", err)
+		}
+	}
 	steps := []sweepStep{
 		{&sweep.Snapshots, `DELETE FROM recording_session_snapshots WHERE session_id = ?`, []any{sessionID}},
 	}
@@ -311,7 +331,7 @@ func (s *sqlStore) reportRetentionSweep(sweep RetentionSweep) {
 // ephemeralSweepBackstop whatever is pending, and every stored audio file (no audio is written under this
 // scope, so what is left was kept before the scope was set or by a crash).
 func (s *sqlStore) enforceEphemeralScope(now time.Time) {
-	if !s.ephemeral() {
+	if !s.ephemeral() || (s.postgresRuntimeRole && s.postgresEnforceDBContext) {
 		return
 	}
 	ctx := context.Background()
@@ -367,7 +387,7 @@ func (s *sqlStore) sessionExportFailed(ctx context.Context, sessionID int64) (bo
 // whole sessions with their notes and write-ups, dictation and Assist history
 // and quick notes, pinned or not.
 func (s *sqlStore) enforceRetentionTTL(now time.Time) {
-	if s.retentionTTLDays <= 0 {
+	if s.retentionTTLDays <= 0 || (s.postgresRuntimeRole && s.postgresEnforceDBContext) {
 		return
 	}
 	ctx := context.Background()

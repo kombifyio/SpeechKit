@@ -133,7 +133,7 @@ type VoiceAgentConfig struct {
 	VADStartSensitivity             string                 `toml:"vad_start_sensitivity"`
 	VADEndSensitivity               string                 `toml:"vad_end_sensitivity"`
 	VADPrefixPaddingMs              int                    `toml:"vad_prefix_padding_ms"`
-	VADSilenceDurationMs            int                    `toml:"vad_silence_duration_ms"`
+	VADSilenceDurationMs            *int32                 `toml:"vad_silence_duration_ms,omitempty"` // nil selects provider pacing, including after a config round-trip
 	Limits                          VoiceAgentLimitsConfig `toml:"limits"`
 	// Wake configures the second-stage wake word check for devices that open
 	// a session on a wake candidate. Phrases without an entry are checked by

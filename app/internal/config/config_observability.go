@@ -101,11 +101,13 @@ type AuditConfig struct {
 }
 
 // TelemetryConfig is the single switch surface for every outbound non-provider
-// HTTP call SpeechKit may make. Today such calls are the auto-update check and
-// the OpenTelemetry trace export; future calls (crash reports, usage stats)
-// must add a field here rather than create a parallel toggle.
+// HTTP call SpeechKit may make. New outbound diagnostics belong here too.
 type TelemetryConfig struct {
 	UpdateCheck bool `toml:"update_check"`
+
+	// ErrorReports opts in to a server distribution's diagnostic reporter.
+	// The standalone server has none. Local-only network policy always wins.
+	ErrorReports bool `toml:"error_reports"`
 
 	// TracesOTLPEndpoint enables exporting the framework's OpenTelemetry spans
 	// (STT routing, TTS, Voice Agent, server lifecycle) to a vendor-neutral

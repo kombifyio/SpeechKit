@@ -52,6 +52,7 @@ func (p *Provider) parseEvent(data []byte) (*live.LiveMessage, bool, error) {
 	var env struct {
 		Type    string `json:"type"`
 		EventID string `json:"event_id"`
+		ItemID  string `json:"item_id"`
 	}
 	if err := json.Unmarshal(data, &env); err != nil {
 		return nil, false, fmt.Errorf("openai realtime: decode event: %w", err)
@@ -72,7 +73,11 @@ func (p *Provider) parseEvent(data []byte) (*live.LiveMessage, bool, error) {
 	case "input_audio_buffer.speech_started":
 		// User started speaking — used by the kernel state machine for
 		// barge-in / interruption detection.
-		return live.NormalizeMessageEvents(&live.LiveMessage{EventType: live.LiveEventInterrupted, Interrupted: true}, env.Type), false, nil
+		msg := live.NormalizeMessageEvents(&live.LiveMessage{EventType: live.LiveEventInterrupted, Interrupted: true}, env.Type)
+		if env.ItemID != "" {
+			msg.ProviderMetadata["item_id"] = env.ItemID
+		}
+		return msg, false, nil
 	case "input_audio_buffer.speech_stopped":
 		return nil, true, nil
 	case "conversation.item.input_audio_transcription.delta":
@@ -80,20 +85,28 @@ func (p *Provider) parseEvent(data []byte) (*live.LiveMessage, bool, error) {
 			Delta string `json:"delta"`
 		}
 		_ = json.Unmarshal(data, &ev)
-		return live.NormalizeMessageEvents(&live.LiveMessage{
+		msg := live.NormalizeMessageEvents(&live.LiveMessage{
 			EventType:       live.LiveEventInputPartial,
 			InputTranscript: ev.Delta,
-		}, env.Type), false, nil
+		}, env.Type)
+		if env.ItemID != "" {
+			msg.ProviderMetadata["item_id"] = env.ItemID
+		}
+		return msg, false, nil
 	case "conversation.item.input_audio_transcription.completed":
 		var ev struct {
 			Transcript string `json:"transcript"`
 		}
 		_ = json.Unmarshal(data, &ev)
-		return live.NormalizeMessageEvents(&live.LiveMessage{
+		msg := live.NormalizeMessageEvents(&live.LiveMessage{
 			EventType:           live.LiveEventInputFinal,
 			InputTranscript:     ev.Transcript,
 			InputTranscriptDone: true,
-		}, env.Type), false, nil
+		}, env.Type)
+		if env.ItemID != "" {
+			msg.ProviderMetadata["item_id"] = env.ItemID
+		}
+		return msg, false, nil
 	case "response.audio.delta", "response.output_audio.delta":
 		var ev struct {
 			Delta string `json:"delta"`

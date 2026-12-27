@@ -25,109 +25,113 @@ var (
 //   - Read-only; never modifies data.
 func (s *sqlStore) ExportScope(ctx context.Context, scope speechstorage.Scope) (*ScopeExport, error) {
 	scope = speechstorage.NormalizeScope(scope)
-	set, err := s.scopesFor(ctx, scope)
-	if err != nil {
-		return nil, err
+	export := &ScopeExport{
+		Scope:              scope,
+		Transcriptions:     []Transcription{},
+		QuickNotes:         []QuickNote{},
+		VoiceAgentSessions: []VoiceAgentSession{},
+		RecordingSessions:  []RecordingSession{},
+		SnapshotFilePaths:  []string{},
 	}
+	err := s.withQuery(ctx, true, func(q sqlExecutor) error {
+		set, found, err := s.readScopesForIn(ctx, q, scope)
+		if err != nil {
+			return err
+		}
+		if !found {
+			return nil
+		}
+		export.SharedScopeKeys = sharedScopeKeys(set)
 
-	export := &ScopeExport{Scope: scope, SnapshotFilePaths: []string{}, SharedScopeKeys: sharedScopeKeys(set)}
-
-	for _, scopeID := range set.ids {
-		part, err := s.listTranscriptionsByScopeID(ctx, scopeID)
-		if err != nil {
-			return nil, err
+		for _, scopeID := range set.ids {
+			part, err := s.listTranscriptionsByScopeIDIn(ctx, q, scopeID)
+			if err != nil {
+				return err
+			}
+			export.Transcriptions = append(export.Transcriptions, part...)
 		}
-		export.Transcriptions = append(export.Transcriptions, part...)
-	}
-	for _, scopeID := range set.ids {
-		part, err := s.listQuickNotesByScopeID(ctx, scopeID)
-		if err != nil {
-			return nil, err
+		for _, scopeID := range set.ids {
+			part, err := s.listQuickNotesByScopeIDIn(ctx, q, scopeID)
+			if err != nil {
+				return err
+			}
+			export.QuickNotes = append(export.QuickNotes, part...)
 		}
-		export.QuickNotes = append(export.QuickNotes, part...)
-	}
-	for _, scopeID := range set.ids {
-		part, err := s.listVoiceAgentSessionsByScopeID(ctx, scopeID)
-		if err != nil {
-			return nil, err
+		for _, scopeID := range set.ids {
+			part, err := s.listVoiceAgentSessionsByScopeIDIn(ctx, q, scopeID)
+			if err != nil {
+				return err
+			}
+			export.VoiceAgentSessions = append(export.VoiceAgentSessions, part...)
 		}
-		export.VoiceAgentSessions = append(export.VoiceAgentSessions, part...)
-	}
-	for _, scopeID := range set.ids {
-		part, err := s.listRecordingSessionsByScopeID(ctx, scopeID)
-		if err != nil {
-			return nil, err
+		for _, scopeID := range set.ids {
+			part, err := s.listRecordingSessionsByScopeIDIn(ctx, q, scopeID)
+			if err != nil {
+				return err
+			}
+			export.RecordingSessions = append(export.RecordingSessions, part...)
 		}
-		export.RecordingSessions = append(export.RecordingSessions, part...)
-	}
-	// The notes a user typed during a meeting are their own words, so a subject
-	// export that shipped only the transcript would be incomplete. The same
-	// holds for what was derived from those words: the screen captures, the
-	// model's write-ups and the rolling digests. An Art. 15 answer has to be
-	// as wide as an Art. 17 erasure, so this mirrors DeleteScope's coverage.
-	for i := range export.RecordingSessions {
-		session := &export.RecordingSessions[i]
-		notes, err := s.loadRecordingSessionNotes(ctx, session.ID)
-		if err != nil {
-			return nil, err
-		}
-		if notes != nil && (strings.TrimSpace(notes.ContentMD) != "" || len(notes.Blocks) > 0) {
-			session.Notes = notes
-		}
-		snapshots, err := s.loadRecordingSessionSnapshots(ctx, session.ID)
-		if err != nil {
-			return nil, err
-		}
-		if len(snapshots) > 0 {
-			session.Snapshots = snapshots
-			for _, snapshot := range snapshots {
-				if path := strings.TrimSpace(snapshot.Path); path != "" {
-					export.SnapshotFilePaths = append(export.SnapshotFilePaths, path)
+		// The notes a user typed during a meeting are their own words, so a subject
+		// export that shipped only the transcript would be incomplete. The same
+		// holds for what was derived from those words: the screen captures, the
+		// model's write-ups and the rolling digests. An Art. 15 answer has to be
+		// as wide as an Art. 17 erasure, so this mirrors DeleteScope's coverage.
+		for i := range export.RecordingSessions {
+			session := &export.RecordingSessions[i]
+			notes, err := s.loadRecordingSessionNotesIn(ctx, q, session.ID)
+			if err != nil {
+				return err
+			}
+			if notes != nil && (strings.TrimSpace(notes.ContentMD) != "" || len(notes.Blocks) > 0) {
+				session.Notes = notes
+			}
+			snapshots, err := s.loadRecordingSessionSnapshotsIn(ctx, q, session.ID)
+			if err != nil {
+				return err
+			}
+			if len(snapshots) > 0 {
+				session.Snapshots = snapshots
+				for _, snapshot := range snapshots {
+					if path := strings.TrimSpace(snapshot.Path); path != "" {
+						export.SnapshotFilePaths = append(export.SnapshotFilePaths, path)
+					}
 				}
 			}
+			if session.WriteUps, err = s.loadRecordingSessionEnhancementsIn(ctx, q, session.ID); err != nil {
+				return err
+			}
+			if session.SummaryBatches, err = s.loadMeetingSummaryBatchesIn(ctx, q, session.ID); err != nil {
+				return err
+			}
+			if session.Imports, err = s.loadRecordingSessionImportsIn(ctx, q, session.ID); err != nil {
+				return err
+			}
 		}
-		if session.WriteUps, err = s.loadRecordingSessionEnhancements(ctx, session.ID); err != nil {
-			return nil, err
+		for _, scopeID := range set.ids {
+			part, err := s.listNotebooksByScopeIDIn(ctx, q, scopeID)
+			if err != nil {
+				return err
+			}
+			export.Notebooks = append(export.Notebooks, part...)
 		}
-		if session.SummaryBatches, err = s.loadMeetingSummaryBatches(ctx, session.ID); err != nil {
-			return nil, err
+		for _, scopeID := range set.ids {
+			part, err := s.listUserDictionaryEntriesByScopeIDIn(ctx, q, scopeID)
+			if err != nil {
+				return err
+			}
+			export.DictionaryEntries = append(export.DictionaryEntries, part...)
 		}
-		if session.Imports, err = s.loadRecordingSessionImports(ctx, session.ID); err != nil {
-			return nil, err
+		for _, scopeID := range set.ids {
+			part, err := s.listAudioAssetPathsByScopeIDIn(ctx, q, scopeID)
+			if err != nil {
+				return err
+			}
+			export.AudioAssetPaths = append(export.AudioAssetPaths, part...)
 		}
-	}
-	for _, scopeID := range set.ids {
-		part, err := s.listNotebooksByScopeID(ctx, scopeID)
-		if err != nil {
-			return nil, err
-		}
-		export.Notebooks = append(export.Notebooks, part...)
-	}
-	for _, scopeID := range set.ids {
-		part, err := s.listUserDictionaryEntriesByScopeID(ctx, scopeID)
-		if err != nil {
-			return nil, err
-		}
-		export.DictionaryEntries = append(export.DictionaryEntries, part...)
-	}
-	for _, scopeID := range set.ids {
-		part, err := s.listAudioAssetPathsByScopeID(ctx, scopeID)
-		if err != nil {
-			return nil, err
-		}
-		export.AudioAssetPaths = append(export.AudioAssetPaths, part...)
-	}
-	if export.Transcriptions == nil {
-		export.Transcriptions = []Transcription{}
-	}
-	if export.QuickNotes == nil {
-		export.QuickNotes = []QuickNote{}
-	}
-	if export.VoiceAgentSessions == nil {
-		export.VoiceAgentSessions = []VoiceAgentSession{}
-	}
-	if export.RecordingSessions == nil {
-		export.RecordingSessions = []RecordingSession{}
+		return nil
+	})
+	if err != nil {
+		return nil, err
 	}
 	return export, nil
 }
@@ -162,16 +166,22 @@ func (s *sqlStore) ExportScope(ctx context.Context, scope speechstorage.Scope) (
 // DeleteResult and is responsible for unlinking them.
 func (s *sqlStore) DeleteScope(ctx context.Context, scope speechstorage.Scope) (DeleteResult, error) {
 	scope = speechstorage.NormalizeScope(scope)
-	set, err := s.scopesFor(ctx, scope)
-	if err != nil {
-		return DeleteResult{}, err
-	}
-
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.beginTx(ctx, nil)
 	if err != nil {
 		return DeleteResult{}, err
 	}
 	defer tx.Rollback() //nolint:errcheck // rollback after commit is harmless
+
+	set, found, err := s.readScopesForIn(ctx, tx, scope)
+	if err != nil {
+		return DeleteResult{}, err
+	}
+	if !found {
+		return DeleteResult{
+			AudioFilePaths:    []string{},
+			SnapshotFilePaths: []string{},
+		}, nil
+	}
 
 	audioPaths, snapshotPaths := []string{}, []string{}
 	seen := map[string]bool{}
@@ -324,8 +334,8 @@ func (s *sqlStore) deleteScopeInTx(ctx context.Context, tx *sql.Tx, scopeID int6
 
 // -- SQLiteStore scoped list helpers --
 
-func (s *sqlStore) listTranscriptionsByScopeID(ctx context.Context, scopeID int64) ([]Transcription, error) {
-	rows, err := s.db.QueryContext(ctx, s.dialect.rebind(
+func (s *sqlStore) listTranscriptionsByScopeIDIn(ctx context.Context, q sqlExecutor, scopeID int64) ([]Transcription, error) {
+	rows, err := q.QueryContext(ctx, s.dialect.rebind(
 		`SELECT t.id, t.text, t.language, t.provider, COALESCE(t.model, ''), COALESCE(t.duration_ms, 0), t.latency_ms,
 			COALESCE(a.path, ''), COALESCE(a.storage_kind, ''), COALESCE(a.mime_type, ''), COALESCE(a.size_bytes, 0), COALESCE(a.duration_ms, 0),
 			t.created_at, COALESCE(t.owner_user_id, ''), COALESCE(t.owner_org_id, ''), COALESCE(t.owner_source, ''), COALESCE(t.speaker_json, '')
@@ -369,9 +379,9 @@ func (s *sqlStore) listTranscriptionsByScopeID(ctx context.Context, scopeID int6
 	return results, rows.Err()
 }
 
-func (s *sqlStore) listQuickNotesByScopeID(ctx context.Context, scopeID int64) ([]QuickNote, error) {
+func (s *sqlStore) listQuickNotesByScopeIDIn(ctx context.Context, q sqlExecutor, scopeID int64) ([]QuickNote, error) {
 	query := fmt.Sprintf(quickNoteSelectSQL, s.dialect.boolLit(false)) + ` WHERE q.scope_id = ? ORDER BY q.created_at DESC, q.id DESC`
-	rows, err := s.db.QueryContext(ctx, s.dialect.rebind(query), scopeID)
+	rows, err := q.QueryContext(ctx, s.dialect.rebind(query), scopeID)
 	if err != nil {
 		return nil, err
 	}
@@ -391,8 +401,8 @@ func (s *sqlStore) listQuickNotesByScopeID(ctx context.Context, scopeID int64) (
 	return results, rows.Err()
 }
 
-func (s *sqlStore) listVoiceAgentSessionsByScopeID(ctx context.Context, scopeID int64) ([]VoiceAgentSession, error) {
-	rows, err := s.db.QueryContext(ctx, s.dialect.rebind( //nolint:rowserrcheck // rows.Err() is checked inside scanVoiceAgentSessionList
+func (s *sqlStore) listVoiceAgentSessionsByScopeIDIn(ctx context.Context, q sqlExecutor, scopeID int64) ([]VoiceAgentSession, error) {
+	rows, err := q.QueryContext(ctx, s.dialect.rebind( //nolint:rowserrcheck // rows.Err() is checked inside scanVoiceAgentSessionList
 		`SELECT id, title, summary, transcript, language, provider_profile_id, runtime_kind, started_at, ended_at, created_at,
 			COALESCE(owner_user_id, ''), COALESCE(owner_org_id, ''), COALESCE(owner_source, '')
 		 FROM voice_agent_sessions
@@ -410,8 +420,8 @@ func (s *sqlStore) listVoiceAgentSessionsByScopeID(ctx context.Context, scopeID 
 	return sessions, err
 }
 
-func (s *sqlStore) listUserDictionaryEntriesByScopeID(ctx context.Context, scopeID int64) ([]UserDictionaryEntry, error) {
-	rows, err := s.db.QueryContext(ctx, s.dialect.rebind(
+func (s *sqlStore) listUserDictionaryEntriesByScopeIDIn(ctx context.Context, q sqlExecutor, scopeID int64) ([]UserDictionaryEntry, error) {
+	rows, err := q.QueryContext(ctx, s.dialect.rebind(
 		`SELECT id, spoken, canonical, language, source, enabled, usage_count, created_at, updated_at
 		 FROM user_dictionary_entries
 		 WHERE scope_id = ?
@@ -435,8 +445,8 @@ func (s *sqlStore) listUserDictionaryEntriesByScopeID(ctx context.Context, scope
 	return entries, rows.Err()
 }
 
-func (s *sqlStore) listAudioAssetPathsByScopeID(ctx context.Context, scopeID int64) ([]string, error) {
-	rows, err := s.db.QueryContext(ctx, s.dialect.rebind(
+func (s *sqlStore) listAudioAssetPathsByScopeIDIn(ctx context.Context, q sqlExecutor, scopeID int64) ([]string, error) {
+	rows, err := q.QueryContext(ctx, s.dialect.rebind(
 		`SELECT path FROM audio_assets
 		 WHERE scope_id = ? AND path != ''
 		 GROUP BY path

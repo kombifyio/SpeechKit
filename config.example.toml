@@ -463,6 +463,7 @@ voice = "nova"                # alloy, echo, fable, onyx, nova, shimmer
 [tts.deepgram]
 enabled = false
 model = "aura-2-thalia-en"    # Deepgram Aura-2 voice id; reuses DEEPGRAM_API_KEY from [providers.deepgram]
+                              # It reads its own language; Aura-2 reads other languages with their own voice.
 voice = ""                    # optional explicit voice override (alias of model)
 
 # Opt-in BYOK only — Google Cloud TTS with your own credentials from
@@ -546,7 +547,9 @@ turn_coverage = "turn_includes_only_activity"      # turn_includes_only_activity
 vad_start_sensitivity = "low"              # low or high
 vad_end_sensitivity = "low"                # low or high
 vad_prefix_padding_ms = 100
-vad_silence_duration_ms = 700
+# Omit for adaptive AssemblyAI Voice Agent pacing. Gemini and OpenAI
+# keep the 700 ms SpeechKit default. An explicit value overrides both.
+# vad_silence_duration_ms = 700
 
 # Deepgram Voice Agent legs (provider = "deepgram"). Listen and speak are
 # selected here or through the "listen+speak" composite in [voice_agent].model;

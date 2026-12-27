@@ -15,6 +15,11 @@ func hasProfileHeaders(*http.Request) bool { return false }
 
 func profileKeysFromEnv() []EdgeKey { return nil }
 
+const dbContextHeaderName = ""
+const maxDBContextTokenBytes = 4096
+
+func withDBContextToken(ctx context.Context, _ *http.Request) context.Context { return ctx }
+
 func (a authRuntime) withDataProfile(ctx context.Context, w http.ResponseWriter, r *http.Request, _ Identity) (context.Context, bool) {
 	_, carried := dataprofile.FromContext(ctx)
 	if carried || (profileContentPath(r) != "" && a.profileMode != "" && a.profileMode != "off") {

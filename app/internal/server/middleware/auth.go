@@ -323,6 +323,7 @@ func (a authRuntime) serveAuthenticated(ctx context.Context, next http.Handler, 
 	// smoke, none, oidc) cannot inject a credential through this header.
 	// The value is a secret: context-only, never logged.
 	if id.Source == "edge_hmac" {
+		ctx = withDBContextToken(ctx, r)
 		budget, present, err := verifiedVoiceBudgetFromRequest(r, id, strings.TrimSpace(a.edgeSecretProvider()))
 		if err != nil {
 			writeAuthError(w)

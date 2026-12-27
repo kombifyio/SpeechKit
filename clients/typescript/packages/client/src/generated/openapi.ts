@@ -2192,6 +2192,8 @@ export interface components {
             session_id: string;
             /** @description Durable agent-conversation identifier supplied when the session was minted. */
             ai_session_id?: string;
+            /** @description True for an isolated voice session without private chat, device actions, tools, or renewal. Only send media settings in the start frame. */
+            media_only?: boolean;
             /**
              * Format: uri
              * @description Browser-reachable WebSocket URL without a ticket query. Open the
@@ -3525,6 +3527,15 @@ export interface operations {
             };
             400: components["responses"]["BadRequest"];
             401: components["responses"]["Unauthenticated"];
+            /** @description Requested locale is not supported by any configured TTS provider (`language_unsupported`). */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
             503: components["responses"]["ProviderUnavailable"];
         };
     };

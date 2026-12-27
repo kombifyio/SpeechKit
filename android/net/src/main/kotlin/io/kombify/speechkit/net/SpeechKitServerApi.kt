@@ -95,6 +95,7 @@ data class CreateVoiceAgentSessionResponse(
      * for every other session, which is renewed against [budgetExpiresAt].
      */
     @Json(name = "session_expires_at") val sessionExpiresAt: String = "",
+    @Json(name = "media_only") val mediaOnly: Boolean = false,
 )
 
 /** Response of POST /v1/voiceagent/sessions/{id}/renew. */

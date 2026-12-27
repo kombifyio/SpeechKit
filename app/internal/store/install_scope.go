@@ -71,18 +71,59 @@ func (ss scopeSet) where(column string) (string, []any) {
 // scopes resolves the scopes of a request: the scope its context names, or
 // the store's default scope.
 func (s *sqlStore) scopes(ctx context.Context) (scopeSet, error) {
+	return s.scopesIn(ctx, s.db)
+}
+
+func (s *sqlStore) scopesIn(ctx context.Context, q sqlExecutor) (scopeSet, error) {
 	scope, err := effectiveStoreScope(ctx, s.defaultScope, s.scopePolicy)
 	if err != nil {
 		return scopeSet{}, err
 	}
-	return s.scopesFor(ctx, scope)
+	return s.scopesForIn(ctx, q, scope)
+}
+
+// readScopesIn looks up existing scopes for read-only queries without
+// creating a missing storage_scopes row. Returns found=false when no matching
+// scope exists (or none is visible under RLS).
+func (s *sqlStore) readScopesIn(ctx context.Context, q sqlExecutor) (scopeSet, bool, error) {
+	scope, err := effectiveStoreScope(ctx, s.defaultScope, s.scopePolicy)
+	if err != nil {
+		return scopeSet{}, false, err
+	}
+	return s.readScopesForIn(ctx, q, scope)
+}
+
+func (s *sqlStore) readScopesForIn(ctx context.Context, q sqlExecutor, scope speechstorage.Scope) (scopeSet, bool, error) {
+	id, ok, err := s.lookupScopeIDForScopeIn(ctx, q, scope)
+	if err != nil {
+		return scopeSet{}, false, err
+	}
+	set := scopeSet{}
+	if ok {
+		set.own = id
+		set.ids = append(set.ids, id)
+	}
+	if s.installScoped && speechstorage.NormalizeScope(scope).Key() == speechstorage.NormalizeScope(s.defaultScope).Key() {
+		legacy, legacyOK, err := s.lookupScopeIDForScopeIn(ctx, q, legacySharedScope)
+		if err != nil {
+			return scopeSet{}, false, fmt.Errorf("resolve legacy shared scope: %w", err)
+		}
+		if legacyOK && (!ok || legacy != id) {
+			set.ids = append(set.ids, legacy)
+		}
+	}
+	return set, len(set.ids) > 0, nil
 }
 
 // scopesFor resolves scope and, when it is an install-scoped store's own
 // scope, adds the legacy shared scope. A request that names any other scope
 // never reaches the legacy rows.
 func (s *sqlStore) scopesFor(ctx context.Context, scope speechstorage.Scope) (scopeSet, error) {
-	id, err := s.scopeIDForScope(ctx, scope)
+	return s.scopesForIn(ctx, s.db, scope)
+}
+
+func (s *sqlStore) scopesForIn(ctx context.Context, q sqlExecutor, scope speechstorage.Scope) (scopeSet, error) {
+	id, err := s.scopeIDForScopeIn(ctx, q, scope)
 	if err != nil {
 		return scopeSet{}, err
 	}
@@ -90,7 +131,7 @@ func (s *sqlStore) scopesFor(ctx context.Context, scope speechstorage.Scope) (sc
 	if !s.installScoped || speechstorage.NormalizeScope(scope).Key() != speechstorage.NormalizeScope(s.defaultScope).Key() {
 		return set, nil
 	}
-	legacy, err := s.scopeIDForScope(ctx, legacySharedScope)
+	legacy, err := s.scopeIDForScopeIn(ctx, q, legacySharedScope)
 	if err != nil {
 		return scopeSet{}, fmt.Errorf("resolve legacy shared scope: %w", err)
 	}
@@ -138,10 +179,14 @@ func (s *sqlStore) installScopeSQL(ctx context.Context, column string) (string, 
 // session recovery uses it so one desktop does not finish another install's
 // live session. It is empty when the store owns the whole database.
 func (s *sqlStore) ownScopeSQL(ctx context.Context, column string) (string, []any, error) {
+	return s.ownScopeSQLIn(ctx, s.db, column)
+}
+
+func (s *sqlStore) ownScopeSQLIn(ctx context.Context, q sqlExecutor, column string) (string, []any, error) {
 	if !s.installScoped {
 		return "", nil, nil
 	}
-	id, err := s.scopeIDForScope(ctx, s.defaultScope)
+	id, err := s.scopeIDForScopeIn(ctx, q, s.defaultScope)
 	if err != nil {
 		return "", nil, fmt.Errorf("resolve install scope: %w", err)
 	}
@@ -149,8 +194,14 @@ func (s *sqlStore) ownScopeSQL(ctx context.Context, column string) (string, []an
 }
 
 // refreshScopeStats recomputes the store_stats row of every scope in set.
+// Under runtime-role Postgres forced RLS, scope_id = 1 is the read-only
+// install:local sentinel (unowned), so runtime transactions skip mutating its
+// shared aggregate row.
 func (s *sqlStore) refreshScopeStats(ctx context.Context, db execContexter, set scopeSet) error {
 	for _, id := range set.ids {
+		if s.supportsDBContext() && id == 1 {
+			continue
+		}
 		if err := refreshStoreStats(ctx, db, s.dialect, id); err != nil {
 			return err
 		}

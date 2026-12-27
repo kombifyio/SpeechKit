@@ -727,6 +727,51 @@ func TestCancelRecordsInterruptionBeforeDone(t *testing.T) {
 	if len(got) != 1 || got[0].Completion || !got[0].DeliberateInterruption {
 		t.Fatalf("cancelled turn = %+v, want deliberate interruption without completion", got)
 	}
+
+	// Once the provider reports Done a device can still be playing queued
+	// samples. The cancel ack must follow the flush even in this window.
+	bridge := &fakeMediaBridge{}
+	p := newFakeProvider()
+	p.name, p.liveKitSupport = "gemini", true
+	env := startAdapterEnvWithBridge(t, 10*time.Second, p, &fakeResolver{frame: LiveConfigFrame{Automatic: true}}, &fakeMediaBridgeFactory{bridge: bridge})
+	sendStart(t, env.conn, StartFrame{Type: MsgStart, Provider: p.name, MediaTransport: MediaTransportLiveKit})
+	var ready StateFrame
+	readJSONFrame(t, env.conn, &ready)
+	if ready.MediaTransport != MediaTransportLiveKit {
+		t.Fatalf("transport = %q", ready.MediaTransport)
+	}
+	queued := func() int {
+		bridge.mu.Lock()
+		defer bridge.mu.Unlock()
+		return len(bridge.audio)
+	}
+	p.push(&LiveMessage{Audio: make([]byte, 480)})
+	p.push(&LiveMessage{Done: true})
+	var end EventFrame
+	readJSONFrame(t, env.conn, &end)
+	if end.EventType != EventTurnEnd || queued() != 1 {
+		t.Fatalf("expected one queued fragment after turn end, got %q with %d", end.EventType, queued())
+	}
+	// The control channel cannot end a track ahead of its decoder.
+	if err := env.conn.Write(t.Context(), websocket.MessageText, []byte(`{"type":"audio_end"}`)); err != nil {
+		t.Fatal(err)
+	}
+	if err := env.conn.Write(t.Context(), websocket.MessageText, []byte(`{"type":"cancel"}`)); err != nil {
+		t.Fatal(err)
+	}
+	var ack InterruptedFrame
+	readJSONFrame(t, env.conn, &ack)
+	if ack.Type != MsgInterrupted || queued() != 0 {
+		t.Fatalf("ack = %q with %d stale fragments", ack.Type, queued())
+	}
+	p.mu.Lock()
+	commits := p.streamEndCalls
+	p.mu.Unlock()
+	if commits != 0 {
+		t.Fatalf("control socket ended automatic RTC input %d times", commits)
+	}
+	p.push(&LiveMessage{Audio: make([]byte, 480)})
+	waitFor(t, "the next reply to play after a late interruption", func() bool { return queued() == 1 })
 }
 
 // Two distinct "yes" finals (different provider item IDs) are two turns:
@@ -1218,7 +1263,7 @@ func round7NativeStack(t *testing.T) (*Adapter, *registeredNativeProvider, *fake
 
 // Round 7 sub-case 1 (platform-9ph400.1.5): a delayed Done 1 on the
 // provider receive path must not clear Final 2's captured transcript, so
-// the full native delegation path (delegateTurns -> answerDelegation)
+// the full native delegation path (delegateTurns -> speechCall)
 // still succeeds and binds voice-9:2 — for both a bare Done and an
 // explicit-TurnID Done.
 func TestRound7DelayedDonePreservesSuccessorHeardForDelegation(t *testing.T) {
@@ -1276,7 +1321,7 @@ func TestRound7DelayedDonePreservesSuccessorHeardForDelegation(t *testing.T) {
 				t.Fatalf("provider stale Done queue = %d after delayed Done 1, want drained", staleLeft)
 			}
 			// The delegation must find Final 2's transcript intact.
-			p.answerDelegation(p.ctx, ToolCall{ID: "call-2", Name: "ask_companion"})
+			p.speechCall(ToolCall{ID: "call-2", Name: "ask_companion"}, p.heardEpoch).run()
 			responses := media.responses()
 			if len(responses) != 1 || responses[0].Response["error"] != nil || responses[0].Response["result"] != "Ready." {
 				t.Fatalf("delegation responses = %+v, want one Ready. answer (no caller_speech_not_captured)", responses)
@@ -1354,7 +1399,7 @@ func TestRound7MutedInterruptedTurnDelayedDone(t *testing.T) {
 	if current, pending := currentAndPending(a); current != "voice-9:2" || len(pending) != 0 {
 		t.Fatalf("after delayed Done 1 current=%q pending=%v, want voice-9:2 still open, queue drained", current, pending)
 	}
-	p.answerDelegation(p.ctx, ToolCall{ID: "call-2", Name: "ask_companion"})
+	p.speechCall(ToolCall{ID: "call-2", Name: "ask_companion"}, p.heardEpoch).run()
 	responses := media.responses()
 	if len(responses) != 1 || responses[0].Response["error"] != nil || responses[0].Response["result"] != "Ready." {
 		t.Fatalf("delegation responses = %+v, want one Ready. answer", responses)

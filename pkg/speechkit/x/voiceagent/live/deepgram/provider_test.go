@@ -226,6 +226,12 @@ func TestDeepgramBuildSettingsManagedThink(t *testing.T) {
 	if !ok || len(fns) != 1 || fns[0]["defer_until_eot"] != true {
 		t.Errorf("blocking tool must set defer_until_eot: %#v", think["functions"])
 	}
+	for _, behavior := range []live.ToolBehavior{live.ToolBehaviorUnspecified, live.ToolBehaviorNonBlocking} {
+		fn := buildDeepgramFunctions([]live.ToolDefinition{{Name: "home_command", Behavior: behavior}})[0]
+		if fn["defer_until_eot"] != true {
+			t.Errorf("a command with behavior %q must wait for final input", behavior)
+		}
+	}
 	if _, hasClientSide := fns[0]["client_side"]; hasClientSide {
 		t.Errorf("Deepgram Settings rejects client_side in agent.think.functions: %#v", fns[0])
 	}
@@ -457,6 +463,19 @@ func TestDeepgramBuildSettingsFluxListenTuning(t *testing.T) {
 	}
 	if listen["eot_timeout_ms"] != 3000 {
 		t.Errorf("eot_timeout_ms = %v", listen["eot_timeout_ms"])
+	}
+
+	for _, c := range []struct{ final, eager, want float64 }{
+		{0, .9, .8}, {.62, .8, .62}, {.2, .8, .5}, {.8, .45, .45},
+	} {
+		p := &Provider{EOTThreshold: c.final, EagerEOTThreshold: c.eager}
+		values := deepgramListenProviderFromSettings(t, p.buildSettings(live.LiveConfig{}))
+		if values["eager_eot_threshold"] != c.want {
+			t.Errorf("final %g, eager %g: got %v, want %g", c.final, c.eager, values["eager_eot_threshold"], c.want)
+		}
+		if _, ok := values["eot_threshold"]; c.final == 0 && ok {
+			t.Error("eager override must not pin the provider default")
+		}
 	}
 
 	nova := deepgramListenProviderFromSettings(t, (&Provider{ListenModel: "nova-3", EOTThreshold: 0.6}).

@@ -29,37 +29,99 @@ func (p *Provider) UpdateInstructions(ctx context.Context, cfg live.LiveConfig) 
 	return p.sendSessionUpdate(ctx, cfgCopy)
 }
 
+// micTail tracks only trailing digital silence at the 16 kHz microphone rate.
+// Never carry a release across reconnects or infer speech from an RMS threshold.
+type micTail struct {
+	conn  *websocket.Conn
+	quiet int // consecutive zero samples after the last nonzero sample
+}
+
+const (
+	samplesPerMs = pcmresample.MicSampleRate / 1000
+	maxTailMs    = 2100
+)
+
+func (m *micTail) record(conn *websocket.Conn, pcm []byte) {
+	samples := len(pcm) / 2
+	for i := samples - 1; i >= 0; i-- {
+		if pcm[i*2] != 0 || pcm[i*2+1] != 0 {
+			m.conn = conn
+			m.quiet = min(samples-1-i, maxTailMs*samplesPerMs)
+			return
+		}
+	}
+	if m.conn == conn {
+		m.quiet = min(m.quiet+samples, maxTailMs*samplesPerMs)
+	}
+}
+
+// A toggle-talk device can stop sending samples on the last phoneme. Supply
+// the missing silence in one append so server_vad can finish without a timer.
+// Allow a small guard for frame alignment and the detector's speech tail.
+// Bound the allocation even for an unreasonable client override.
+func (m micTail) missingMs(silenceMs int32) int {
+	if silenceMs <= 0 {
+		silenceMs = 500 // Realtime server_vad default
+	}
+	const guardMs = 100
+	return max(0, min(int(silenceMs), maxTailMs-guardMs)+guardMs-m.quiet/samplesPerMs)
+}
+
 // SendAudio resamples a 16 kHz mic chunk to 24 kHz and forwards it as a
 // base64-encoded input_audio_buffer.append event. Empty chunks are no-ops.
 func (p *Provider) SendAudio(chunk []byte) error {
 	if len(chunk) == 0 {
 		return nil
 	}
+	p.inputMu.Lock()
+	defer p.inputMu.Unlock()
 	conn := p.snapshotConn()
 	if conn == nil {
 		return fmt.Errorf("openai realtime: %w", live.ErrNotConnected)
 	}
-	body, err := pcmresample.AudioAppendEvent("input_audio_buffer.append", chunk, true)
+	if err := appendPCM(conn, chunk, true); err != nil {
+		return err
+	}
+	if p.BuildSession == nil {
+		p.input.record(conn, chunk)
+	}
+	return nil
+}
+
+func appendPCM(conn *websocket.Conn, pcm []byte, upsample bool) error {
+	body, err := pcmresample.AudioAppendEvent("input_audio_buffer.append", pcm, upsample)
 	if err != nil {
 		return fmt.Errorf("openai realtime: marshal frame: %w", err)
 	}
 	return conn.Write(context.Background(), websocket.MessageText, body)
 }
 
-// SendAudioStreamEnd flushes the input audio buffer and triggers a model
-// response. With server VAD enabled OpenAI commits the buffer and creates the
-// response automatically at end-of-speech (turn_detection.create_response),
-// so an explicit commit here races that automatic commit and, once the buffer
-// has already been drained, fails the whole session with
-// input_audio_buffer_commit_empty. That is exactly what a server-VAD client
-// that also signals audio_end (e.g. a satellite with toggle-talk) triggered. Only
-// push-to-talk (server VAD disabled) needs the manual commit + response.create.
+// SendAudioStreamEnd finishes a released microphone. Never commit manually
+// with server VAD. Racing its automatic commit can terminate the session
+// with input_audio_buffer_commit_empty. Other Realtime dialects retain their
+// own endpointing semantics.
 func (p *Provider) SendAudioStreamEnd() error {
-	conn := p.snapshotConn()
+	p.inputMu.Lock()
+	defer p.inputMu.Unlock()
+	p.mu.RLock()
+	conn, cfg := p.conn, p.lastConfig
+	p.mu.RUnlock()
 	if conn == nil {
 		return fmt.Errorf("openai realtime: %w", live.ErrNotConnected)
 	}
-	if p.serverVADEnabled() {
+	tail := p.input
+	p.input = micTail{}
+	if p.BuildSession == nil && tail.conn != conn {
+		return nil // silence only, already ended, or audio from an old socket
+	}
+	activity := sessionActivity(cfg)
+	if activity.Automatic {
+		if p.BuildSession != nil {
+			return nil
+		}
+		if ms := tail.missingMs(activity.SilenceDurationMs); ms > 0 {
+			return appendPCM(conn, make([]byte, ms*(openaiInputSampleRate/1000)*2), false)
+		}
 		return nil
 	}
 	if err := p.sendJSON(conn, map[string]any{"type": "input_audio_buffer.commit"}); err != nil {
@@ -68,20 +130,12 @@ func (p *Provider) SendAudioStreamEnd() error {
 	return p.sendJSON(conn, map[string]any{"type": "response.create"})
 }
 
-// serverVADEnabled reports whether the active session runs OpenAI server-side
-// VAD (turn_detection). It mirrors the turn-detection decision made in
-// buildOpenAISession from the last connected config, so SendAudioStreamEnd can
-// avoid an explicit commit that server VAD already performs.
-func (p *Provider) serverVADEnabled() bool {
-	p.mu.RLock()
-	cfg := p.lastConfig
-	p.mu.RUnlock()
+func sessionActivity(cfg *live.LiveConfig) live.ActivityDetectionPolicy {
 	if cfg == nil {
-		return false
+		return live.ActivityDetectionPolicy{}
 	}
 	resolved := live.ResolveLiveOptions("openai", "realtime.openai.gpt-realtime-2", *cfg, nil, nil)
-	activity := ResolveActivityDetection(cfg.Policies.ActivityDetection, resolved)
-	return buildOpenAITurnDetection(activity) != nil
+	return ResolveActivityDetection(cfg.Policies.ActivityDetection, resolved)
 }
 
 // CancelResponse cancels the in-progress model response with the Realtime

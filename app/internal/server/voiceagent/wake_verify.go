@@ -255,9 +255,11 @@ func (v *sttWakeVerifier) VerifyWakeCloud(ctx context.Context, pcm []byte, phras
 		pcm = pcm[:wakeVerifyAudioBytes]
 	}
 	id, spec := v.phraseFor(phrase)
-	if len(spec.Cores) == 0 {
+	personal := personalWakeFrom(ctx)
+	if len(spec.Cores) == 0 && personal.empty() {
 		return WakeVerdict{Phrase: id}, nil
 	}
+	rule := personal.extend(wakeRule{cores: spec.Cores, heard: spec.Heard, fuzzy: true})
 	type result struct {
 		match WakeVerdict
 		err   error
@@ -276,7 +278,7 @@ func (v *sttWakeVerifier) VerifyWakeCloud(ctx context.Context, pcm []byte, phras
 				results <- result{err: err}
 				return
 			}
-			results <- result{match: matchWake(id, wakeRule{cores: spec.Cores, heard: spec.Heard, fuzzy: true}, res)}
+			results <- result{match: matchWake(id, rule, res)}
 		}()
 	}
 	var firstErr error
@@ -470,7 +472,10 @@ func colognePhonetic(w string) string {
 type wakeRule struct {
 	cores, codes, weak []string
 	heard              []*regexp.Regexp
-	fuzzy              bool
+	// personal are the session owner's own spellings (personalWake),
+	// matched by equality of the normalized words among the first five.
+	personal []string
+	fuzzy    bool
 	// leadWords bounds where the phrase may begin (0: the first six words).
 	leadWords int
 	// codeMinLetters is the shortest word a code may match. The local rule sets
@@ -535,7 +540,7 @@ func matchWake(id string, rule wakeRule, res *stt.Result) WakeVerdict {
 			spaced = strings.TrimSpace(spaced + " " + text)
 			codeMatch := (n == 1 || !rule.singleWordCodes) && wakeCodeMatches(joined.String(), codes, rule.codeMinLetters)
 			if !wakeCoreMatches(joined.String(), cores, n > 1, rule.fuzzy) && !codeMatch &&
-				(start >= heardWords || !wakeHeardMatches(spaced, rule.heard)) {
+				(start >= heardWords || (!wakeHeardMatches(spaced, rule.heard) && !wakePersonalMatches(spaced, rule.personal))) {
 				continue
 			}
 			return WakeVerdict{Accepted: true, Phrase: id, TrimBytes: wakePCMBytes(words[start+n-1].endMs), PhraseBytes: wakePCMBytes(words[start].startMs), through: words[start+n-1].field + 1}
@@ -642,12 +647,14 @@ func (a *Adapter) verifyWake(ctx context.Context, start StartFrame) wakeCheckRes
 		return wakeCheckResult{reason: "client"}
 	}
 	began := time.Now()
+	// The owner's own calibration rides with the verifier's context only.
+	personal := a.lookupPersonalWake(start.Wake.Phrase)
 	verdict := WakeVerdict{Phrase: start.Wake.Phrase}
 	var err error
 	checked := false
 	if first := in.window(window); len(first) >= wakeVerifyMinBytes {
 		verdict, err = a.decideWake(ctx, first, func(ctx context.Context, pcm []byte) (WakeVerdict, error) {
-			return a.WakeVerifier.VerifyWake(ctx, pcm, start.Wake.Phrase, start.Locale)
+			return a.WakeVerifier.VerifyWake(withPersonalWake(ctx, personal), pcm, start.Wake.Phrase, start.Locale)
 		})
 		if err == nil && verdict.Undecided && hasStages {
 			// The first look could not decide: the last one gets the full
@@ -657,7 +664,7 @@ func (a *Adapter) verifyWake(ctx context.Context, start StartFrame) wakeCheckRes
 			}
 			if last := in.window(wakeVerifyAudioBytes); len(last) > len(first) || verdict.Stage != wakeStageCloud {
 				verdict, err = a.decideWake(ctx, last, func(ctx context.Context, pcm []byte) (WakeVerdict, error) {
-					return staged.VerifyWakeCloud(ctx, pcm, start.Wake.Phrase, start.Locale)
+					return staged.VerifyWakeCloud(withPersonalWake(ctx, personal), pcm, start.Wake.Phrase, start.Locale)
 				})
 			}
 		}
@@ -737,6 +744,18 @@ func (a *Adapter) verifyWake(ctx context.Context, start StartFrame) wakeCheckRes
 	if stripper, ok := a.WakeVerifier.(wakeStripper); ok {
 		phrase := verdict.Phrase
 		result.start.Strip = func(text string) string { return stripper.StripWake(text, phrase) }
+	}
+	if !personal.empty() {
+		// The owner's own spelling of the phrase comes off the request too.
+		base, id := result.start.Strip, strings.ToLower(strings.TrimSpace(verdict.Phrase))
+		result.start.Strip = func(text string) string {
+			if base != nil {
+				if s := base(text); s != text {
+					return s
+				}
+			}
+			return stripWakeWords(text, id, personal.extend(wakeRule{}))
+		}
 	}
 	return result
 }

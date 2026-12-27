@@ -50,25 +50,24 @@ func (s *sqlStore) ReplaceLexiconsWithOptions(ctx context.Context, opts Customiz
 }
 
 func (s *sqlStore) ListLexicons(ctx context.Context, opts CustomizationListOpts) ([]speechcustomize.Lexicon, error) {
-	rows, err := s.listNamedCustomizationRows(ctx, "customization_lexicons", "word_ids_json", opts)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close() //nolint:errcheck // rows.Err below reports iteration failures; close error is not actionable
 	items := make([]speechcustomize.Lexicon, 0)
-	for rows.Next() {
+	err := s.queryNamedCustomization(ctx, "customization_lexicons", "word_ids_json", opts, func(rows *sql.Rows) error {
 		var item speechcustomize.Lexicon
 		var idsRaw, tagsRaw string
 		var enabled boolValue
 		if err := rows.Scan(&item.ID, &item.Name, &item.Description, &item.Language, &idsRaw, &tagsRaw, &item.Source, &enabled, &item.CreatedAt, &item.UpdatedAt); err != nil {
-			return nil, err
+			return err
 		}
 		item.WordIDs = unmarshalStringList(idsRaw)
 		item.Tags = unmarshalStringList(tagsRaw)
 		item.Enabled = bool(enabled)
 		items = append(items, item)
+		return nil
+	})
+	if err != nil {
+		return nil, err
 	}
-	return items, rows.Err()
+	return items, nil
 }
 
 func (s *sqlStore) ReplaceRulesets(ctx context.Context, language string, rulesets []speechcustomize.Ruleset) error {
@@ -112,23 +111,22 @@ func (s *sqlStore) ReplaceRulesetsWithOptions(ctx context.Context, opts Customiz
 }
 
 func (s *sqlStore) ListRulesets(ctx context.Context, opts CustomizationListOpts) ([]speechcustomize.Ruleset, error) {
-	rows, err := s.listNamedCustomizationRows(ctx, "customization_rulesets", "replacement_ids_json", opts)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close() //nolint:errcheck // rows.Err below reports iteration failures; close error is not actionable
 	items := make([]speechcustomize.Ruleset, 0)
-	for rows.Next() {
+	err := s.queryNamedCustomization(ctx, "customization_rulesets", "replacement_ids_json", opts, func(rows *sql.Rows) error {
 		var item speechcustomize.Ruleset
 		var idsRaw, tagsRaw string
 		var enabled boolValue
 		if err := rows.Scan(&item.ID, &item.Name, &item.Description, &item.Language, &idsRaw, &tagsRaw, &item.Source, &enabled, &item.CreatedAt, &item.UpdatedAt); err != nil {
-			return nil, err
+			return err
 		}
 		item.ReplacementIDs = unmarshalStringList(idsRaw)
 		item.Tags = unmarshalStringList(tagsRaw)
 		item.Enabled = bool(enabled)
 		items = append(items, item)
+		return nil
+	})
+	if err != nil {
+		return nil, err
 	}
-	return items, rows.Err()
+	return items, nil
 }

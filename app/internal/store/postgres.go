@@ -119,6 +119,15 @@ var postgresMigration041 string
 //go:embed migrations/postgres/042_edge_nonces.sql
 var postgresMigration042 string
 
+//go:embed migrations/postgres/043_kombify_ctx_v1.sql
+var postgresMigration043 string
+
+//go:embed migrations/postgres/044_edge_nonces_function_acl.sql
+var postgresMigration044 string
+
+//go:embed migrations/postgres/045_tenant_rls_enforcement.sql
+var postgresMigration045 string
+
 // PostgresStore implements Store using PostgreSQL for metadata and the local
 // filesystem for optional raw WAV persistence. All query logic lives in the
 // embedded *sqlStore; this type only owns connection setup and migrations.
@@ -130,6 +139,9 @@ var _ Store = (*PostgresStore)(nil)
 
 // NewPostgresStore creates a PostgreSQL-backed store.
 func NewPostgresStore(cfg StoreConfig) (*PostgresStore, error) {
+	if cfg.PostgresRuntimeRole && cfg.PostgresSystemRole {
+		return nil, fmt.Errorf("postgres store cannot enable both runtime-role and system-role modes")
+	}
 	if strings.TrimSpace(cfg.PostgresDSN) == "" {
 		return nil, fmt.Errorf("postgres backend requires a DSN (set store.postgres_dsn in config.toml)")
 	}
@@ -139,17 +151,22 @@ func NewPostgresStore(cfg StoreConfig) (*PostgresStore, error) {
 		return nil, fmt.Errorf("open postgres: %w", err)
 	}
 	// Bounded pool on the shared production Postgres: the connection
-	// budget (workspace infra/clickhouse/pg-connection-budget.json,
-	// platform-ni3mmj) allows speechkit_app 40 connections, i.e. this
-	// cap of 20 for the serving process plus one overlapping replacement
-	// during a deploy. database/sql otherwise defaults to unbounded.
-	db.SetMaxOpenConns(20)
-	db.SetMaxIdleConns(2)
+	// budget allows speechkit_app 40 connections, i.e. this cap of 20 for the
+	// serving process plus one overlapping replacement during a deploy.
+	// database/sql otherwise defaults to unbounded.
+	if cfg.PostgresSystemRole {
+		db.SetMaxOpenConns(4)
+		db.SetMaxIdleConns(1)
+	} else {
+		db.SetMaxOpenConns(20)
+		db.SetMaxIdleConns(2)
+	}
 	if err := db.PingContext(context.Background()); err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("connect postgres: %w", err)
 	}
-	if cfg.PostgresRuntimeRole {
+	switch {
+	case cfg.PostgresRuntimeRole:
 		// The serving role never runs DDL and must not be able to escape
 		// row-level security; both are checked before anything is served.
 		if err := verifyPostgresSchema(context.Background(), db); err != nil {
@@ -160,18 +177,40 @@ func NewPostgresStore(cfg StoreConfig) (*PostgresStore, error) {
 			_ = db.Close()
 			return nil, err
 		}
-	} else if err := runPostgresMigrations(context.Background(), db); err != nil {
-		_ = db.Close()
-		return nil, err
+	case cfg.PostgresSystemRole:
+		// Cross-tenant maintenance/erasure jobs run under a dedicated system
+		// login role registered in kombify_ctx.role_class, never under the
+		// serving runtime role or migration owner.
+		if err := verifyPostgresSchema(context.Background(), db); err != nil {
+			_ = db.Close()
+			return nil, err
+		}
+		if err := assertPostgresSystemRole(context.Background(), db); err != nil {
+			_ = db.Close()
+			return nil, err
+		}
+	default:
+		if err := runPostgresMigrations(context.Background(), db); err != nil {
+			_ = db.Close()
+			return nil, err
+		}
 	}
 
-	contentDir, err := runtimepath.ContentDir()
-	if err != nil {
-		_ = db.Close()
-		return nil, err
+	contentDir := strings.TrimSpace(cfg.ContentDir)
+	if contentDir == "" {
+		var err error
+		contentDir, err = runtimepath.ContentDir()
+		if err != nil {
+			_ = db.Close()
+			return nil, err
+		}
 	}
 	store := &PostgresStore{sqlStore: &sqlStore{
 		db:                          db,
+		postgresRuntimeRole:         cfg.PostgresRuntimeRole,
+		postgresSystemRole:          cfg.PostgresSystemRole,
+		subjectFilesUnavailable:     cloudRunSubjectFilesUnavailable(),
+		postgresEnforceDBContext:    cfg.PostgresEnforceDBContext,
 		voiceTurnCustodyProof:       cfg.VoiceTurnCustodyProof,
 		voiceTurnAdmission:          cfg.VoiceTurnAdmission,
 		voiceTurnAdmissionPublicKey: cfg.VoiceTurnAdmissionPublicKey,
@@ -200,6 +239,54 @@ func NewPostgresStore(cfg StoreConfig) (*PostgresStore, error) {
 		_ = db.Close()
 		return nil, err
 	}
-	store.startMaintenance()
+	// A system-role store is opened for explicit out-of-band sweeps/erasure
+	// (RunRetentionPass). Once forced DB context enforcement is enabled
+	// (Phase 3+, PostgresEnforceDBContext), cross-tenant background retention
+	// moves entirely to the out-of-band system role job; during Phase 1/2
+	// expand rollout (PostgresEnforceDBContext false), runtime-role stores
+	// continue running their configured retention maintenance.
+	if !cfg.PostgresSystemRole && !(cfg.PostgresRuntimeRole && cfg.PostgresEnforceDBContext) {
+		store.startMaintenance()
+	}
 	return store, nil
+}
+
+// NewPostgresSystemStore opens a Postgres store authenticated as a registered
+// cross-tenant system role (kombify_ctx.role_class.class = 'system') for
+// out-of-band retention sweeps and data-subject erasure jobs. User-facing
+// serving processes must never hold or use this credential.
+func NewPostgresSystemStore(cfg StoreConfig) (*PostgresStore, error) {
+	cfg.Backend = "postgres"
+	cfg.PostgresRuntimeRole = false
+	cfg.PostgresSystemRole = true
+	return NewPostgresStore(cfg)
+}
+
+// RunRetentionPass executes one synchronous retention maintenance pass.
+// Intended for the out-of-band system-role retention job; refused on a
+// runtime-role serving store.
+func (s *PostgresStore) RunRetentionPass() error {
+	if s.postgresRuntimeRole {
+		return fmt.Errorf("%w: cross-tenant retention sweep is refused on a runtime-role serving store; run under the separate system role", ErrPostgresRuntimeRole)
+	}
+	if !s.postgresSystemRole {
+		return fmt.Errorf("%w: an explicit retention pass requires a verified system login", ErrPostgresSystemRole)
+	}
+	s.runMaintenancePass()
+	return nil
+}
+
+// IsPostgresRuntimeRole reports whether this store serves under the
+// least-privilege Postgres runtime role (requiring verified DB context tokens
+// for tenant tables, distinct from the system role).
+func (s *PostgresStore) IsPostgresRuntimeRole() bool {
+	return s != nil && s.postgresRuntimeRole && !s.postgresSystemRole
+}
+
+// IsPostgresRuntimeStore reports whether st is backed by a Postgres runtime
+// role (requiring verified DB context tokens for tenant tables). Any store or
+// wrapper implementing IsPostgresRuntimeRole() bool is supported.
+func IsPostgresRuntimeStore(st any) bool {
+	r, ok := st.(interface{ IsPostgresRuntimeRole() bool })
+	return ok && r.IsPostgresRuntimeRole()
 }

@@ -14,98 +14,115 @@ var _ RecordingSessionEnhancementStore = (*PostgresStore)(nil)
 // CreateRecordingSessionEnhancement opens a write-up run. It starts as running
 // because it is created by the job that is about to do the work.
 func (s *sqlStore) CreateRecordingSessionEnhancement(ctx context.Context, sessionID int64, enhancement RecordingSessionEnhancement) (int64, error) {
-	scopeID, err := s.scopeID(ctx)
-	if err != nil {
-		return 0, err
-	}
-	if err := s.ensureRecordingSessionInScope(ctx, sessionID, scopeID); err != nil {
-		return 0, err
-	}
 	enhancement = normalizeRecordingSessionEnhancement(enhancement)
-	id, err := s.dialect.insertReturningID(ctx, s.db,
-		`INSERT INTO recording_session_enhancements (
-			session_id, template_slug, template_snapshot, status, error, provider, model,
-			stage, progress, attempt, input_fingerprint, error_kind, retryable, consent_version,
-			structured, content_json, content_md
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		sessionID,
-		enhancement.TemplateSlug,
-		enhancement.TemplateSnapshot,
-		string(enhancement.Status),
-		enhancement.Error,
-		enhancement.Provider,
-		enhancement.Model,
-		enhancement.Stage,
-		enhancement.Progress,
-		enhancement.Attempt,
-		enhancement.InputFingerprint,
-		enhancement.ErrorKind,
-		enhancement.Retryable,
-		enhancement.ConsentVersion,
-		enhancement.Structured,
-		enhancement.ContentJSON,
-		enhancement.ContentMD,
-	)
-	if err != nil {
-		return 0, fmt.Errorf("create recording session enhancement: %w", err)
-	}
-	return id, nil
+	var id int64
+	err := s.withQuery(ctx, false, func(q sqlExecutor) error {
+		scopes, found, err := s.readScopesIn(ctx, q)
+		if err != nil {
+			return err
+		}
+		if !found {
+			return sql.ErrNoRows
+		}
+		if err := s.ensureRecordingSessionInScopeIn(ctx, q, scopes, sessionID); err != nil {
+			return err
+		}
+		id, err = s.dialect.insertReturningID(ctx, q,
+			`INSERT INTO recording_session_enhancements (
+				session_id, template_slug, template_snapshot, status, error, provider, model,
+				stage, progress, attempt, input_fingerprint, error_kind, retryable, consent_version,
+				structured, content_json, content_md
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			sessionID,
+			enhancement.TemplateSlug,
+			enhancement.TemplateSnapshot,
+			string(enhancement.Status),
+			enhancement.Error,
+			enhancement.Provider,
+			enhancement.Model,
+			enhancement.Stage,
+			enhancement.Progress,
+			enhancement.Attempt,
+			enhancement.InputFingerprint,
+			enhancement.ErrorKind,
+			enhancement.Retryable,
+			enhancement.ConsentVersion,
+			enhancement.Structured,
+			enhancement.ContentJSON,
+			enhancement.ContentMD,
+		)
+		if err != nil {
+			return fmt.Errorf("create recording session enhancement: %w", err)
+		}
+		return nil
+	})
+	return id, err
 }
 
 // UpdateRecordingSessionEnhancement records the outcome of a write-up run.
 func (s *sqlStore) UpdateRecordingSessionEnhancement(ctx context.Context, id int64, enhancement RecordingSessionEnhancement) error {
 	enhancement = normalizeRecordingSessionEnhancement(enhancement)
-	result, err := s.db.ExecContext(ctx, s.dialect.rebind(
-		`UPDATE recording_session_enhancements
-		 SET status = ?, error = ?, provider = ?, model = ?, stage = ?, progress = ?,
-		     attempt = ?, input_fingerprint = ?, error_kind = ?, retryable = ?, consent_version = ?, structured = ?,
-		     content_json = ?, content_md = ?, updated_at = ?
-		 WHERE id = ?`),
-		string(enhancement.Status),
-		enhancement.Error,
-		enhancement.Provider,
-		enhancement.Model,
-		enhancement.Stage,
-		enhancement.Progress,
-		enhancement.Attempt,
-		enhancement.InputFingerprint,
-		enhancement.ErrorKind,
-		enhancement.Retryable,
-		enhancement.ConsentVersion,
-		enhancement.Structured,
-		enhancement.ContentJSON,
-		enhancement.ContentMD,
-		time.Now().UTC(),
-		id,
-	)
-	if err != nil {
-		return fmt.Errorf("update recording session enhancement: %w", err)
-	}
-	rows, _ := result.RowsAffected()
-	if rows == 0 {
-		return sql.ErrNoRows
-	}
-	return nil
+	return s.withQuery(ctx, false, func(q sqlExecutor) error {
+		result, err := q.ExecContext(ctx, s.dialect.rebind(
+			`UPDATE recording_session_enhancements
+			 SET status = ?, error = ?, provider = ?, model = ?, stage = ?, progress = ?,
+			     attempt = ?, input_fingerprint = ?, error_kind = ?, retryable = ?, consent_version = ?, structured = ?,
+			     content_json = ?, content_md = ?, updated_at = ?
+			 WHERE id = ?`),
+			string(enhancement.Status),
+			enhancement.Error,
+			enhancement.Provider,
+			enhancement.Model,
+			enhancement.Stage,
+			enhancement.Progress,
+			enhancement.Attempt,
+			enhancement.InputFingerprint,
+			enhancement.ErrorKind,
+			enhancement.Retryable,
+			enhancement.ConsentVersion,
+			enhancement.Structured,
+			enhancement.ContentJSON,
+			enhancement.ContentMD,
+			time.Now().UTC(),
+			id,
+		)
+		if err != nil {
+			return fmt.Errorf("update recording session enhancement: %w", err)
+		}
+		rows, _ := result.RowsAffected()
+		if rows == 0 {
+			return sql.ErrNoRows
+		}
+		return nil
+	})
 }
 
 // ListRecordingSessionEnhancements returns the write-ups of one meeting,
 // newest first, so a caller can show the current one and offer the earlier
 // takes without a second query.
 func (s *sqlStore) ListRecordingSessionEnhancements(ctx context.Context, sessionID int64) ([]RecordingSessionEnhancement, error) {
-	scopeID, err := s.scopeID(ctx)
-	if err != nil {
-		return nil, err
-	}
-	if err := s.ensureRecordingSessionInScope(ctx, sessionID, scopeID); err != nil {
-		return nil, err
-	}
-	return s.loadRecordingSessionEnhancements(ctx, sessionID)
+	var out []RecordingSessionEnhancement
+	err := s.withQuery(ctx, true, func(q sqlExecutor) error {
+		scopes, found, err := s.readScopesIn(ctx, q)
+		if err != nil {
+			return err
+		}
+		if !found {
+			return sql.ErrNoRows
+		}
+		if err := s.ensureRecordingSessionInScopeIn(ctx, q, scopes, sessionID); err != nil {
+			return err
+		}
+		out, err = s.loadRecordingSessionEnhancementsIn(ctx, q, sessionID)
+		return err
+	})
+	return out, err
 }
 
-// loadRecordingSessionEnhancements reads the write-ups of a session the caller
+// loadRecordingSessionEnhancementsIn reads the write-ups of a session the caller
 // has already established access to.
-func (s *sqlStore) loadRecordingSessionEnhancements(ctx context.Context, sessionID int64) ([]RecordingSessionEnhancement, error) {
-	rows, err := s.db.QueryContext(ctx, s.dialect.rebind(
+func (s *sqlStore) loadRecordingSessionEnhancementsIn(ctx context.Context, q sqlExecutor, sessionID int64) ([]RecordingSessionEnhancement, error) {
+	rows, err := q.QueryContext(ctx, s.dialect.rebind(
 		`SELECT id, session_id, template_slug, template_snapshot, status, error, provider, model,
 			stage, progress, attempt, input_fingerprint, error_kind, retryable, consent_version,
 			structured, content_json, content_md, created_at, updated_at

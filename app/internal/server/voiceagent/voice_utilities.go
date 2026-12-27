@@ -6,15 +6,11 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
-	"errors"
 	"fmt"
 	"sort"
 	"strings"
 	"sync"
 	"time"
-
-	publiccascaded "github.com/kombifyio/SpeechKit/pkg/speechkit/voiceagent/cascaded"
-	"github.com/kombifyio/SpeechKit/pkg/speechkit/voiceagent/live"
 )
 
 // Built-in voice and smart-home edge utilities (D-2026-12-20-02).
@@ -676,10 +672,8 @@ func runVoiceMediaTool(ctx context.Context, cfg LiveConfigFrame, home *homeDirec
 	if homeAction == "media_player.volume_mute" {
 		payload["muted"] = action == "mute"
 	}
-	callCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), homeCommandTimeout)
-	defer cancel()
-	if err := home.call(callCtx, payload, nil); err != nil {
-		return map[string]any{"error": homeErrorCode(err), "device": chosen.Name}
+	if _, err := home.command(ctx, payload); err != nil {
+		return map[string]any{"ok": false, "handled": true, "error": homeErrorCode(err), "device": chosen.Name}
 	}
 	return map[string]any{
 		"ok":        true,
@@ -756,24 +750,21 @@ func matchMediaPlayers(devices []homeDevice, target, homeAction string, defaultA
 	return fallback
 }
 
-// runVoiceHomeTool executes a direct smart-home command from Native Voice Agent
-// using the existing homeDirect parser/executor without a slow Companion roundtrip.
-func runVoiceHomeTool(ctx context.Context, home *homeDirect, locale string, args map[string]any) map[string]any {
-	if home == nil {
-		return map[string]any{"error": "home_unavailable"}
-	}
-	commandText := strings.TrimSpace(stringArg(args, "command"))
-	if commandText == "" {
-		return map[string]any{"error": "command_required"}
-	}
-	answer, handled, err := home.runDirectTool(ctx, commandText, locale)
+// A nil result is a safe handoff. No command was dispatched.
+func runVoiceHomeTool(ctx context.Context, home *homeDirect, locale, observed string, warmOnly bool) map[string]any {
+	result, err := home.runDirectTool(ctx, observed, locale, warmOnly)
 	if err != nil {
-		return map[string]any{"error": homeErrorCode(err)}
+		return map[string]any{"ok": false, "handled": true, "error": homeErrorCode(err)}
 	}
-	if !handled {
-		return map[string]any{"handled": false, "hint": "Use ask_companion if this device or command is not in the household direct list."}
+	if result.status == "" {
+		return nil
 	}
-	return map[string]any{"ok": true, "handled": true, "confirmation": answer}
+	return map[string]any{
+		"ok":           result.status == "accepted" || result.status == "confirmed",
+		"handled":      true,
+		"status":       result.status,
+		"confirmation": result.text,
+	}
 }
 
 func voiceUtilityToolDefinitions(behavior string, hasHome bool) []ToolDefinitionFrame {
@@ -812,7 +803,7 @@ func voiceUtilityToolDefinitions(behavior string, hasHome bool) []ToolDefinition
 	if hasHome {
 		tools = append(tools, ToolDefinitionFrame{
 			Name:        nativeVoiceHomeTool,
-			Description: "Fast direct smart-home control for lights, switches, scenes, blinds, and climate without waiting for a full Companion turn.",
+			Description: "Use once for a direct light, scene or blind command. Report only the confirmation. Never retry a handled command.",
 			ParametersJSONSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -867,52 +858,30 @@ func optionalIntArg(args map[string]any, key string) (int, bool) {
 	}
 }
 
-func (p *registeredNativeProvider) answerVoiceTimer(call ToolCall) {
-	p.mu.Lock()
-	baseCtx, closed, cfg := p.ctx, p.closed, p.binding
-	p.mu.Unlock()
-	if closed || baseCtx == nil {
-		return
-	}
-	callCtx, cancelCall := context.WithCancel(baseCtx)
-	p.registerDelegationCancel(call.ID, cancelCall)
-	defer func() {
-		cancelCall()
-		p.unregisterDelegationCancel(call.ID)
-	}()
-	observed, _ := p.peekHeard(callCtx)
-	if baseCtx.Err() != nil {
-		return
-	}
-	if callCtx.Err() != nil {
-		p.sendEscalatedUtilityResult(callCtx, call, &utilityEscalation{interrupted: true}, nil)
-		return
-	}
-	if observed == "" {
-		p.sendEscalatedUtilityResult(callCtx, call, &utilityEscalation{failureCode: "caller_speech_not_captured"}, nil)
-		return
-	}
-	op := strings.ToLower(strings.TrimSpace(stringArg(call.Args, "action")))
-	if op == "" {
-		op = "set"
-	}
-	if op != "list" && op != "status" {
-		if isUtteranceMutationBlocked(observed) {
-			p.sendNativeToolResult(call, map[string]any{
-				"ok":    false,
-				"error": "caller_intent_not_confirmed",
-				"hint":  "The caller asked a question or negated the action rather than requesting a timer change. Answer conversationally without mutating timers.",
-			})
-			return
+// runNativeUtility returns nil only for a safe handoff before any action
+// could have run. Never derive a mutation from model-supplied arguments.
+func runNativeUtility(ctx context.Context, cfg LiveConfigFrame, home *homeDirect, call ToolCall, observed string) map[string]any {
+	if call.Name == nativeVoiceTimerTool {
+		op := strings.ToLower(strings.TrimSpace(stringArg(call.Args, "action")))
+		if op == "list" || op == "status" {
+			return runVoiceTimerTool(cfg, map[string]any{"action": "list"})
 		}
-		intent, matched := parseUtilityIntent(observed, cfg.Locale)
-		if !matched || (intent.kind != utilityTimerSet && intent.kind != utilityTimerCancel) {
-			p.sendNativeToolResult(call, map[string]any{
-				"ok":    false,
-				"error": "caller_intent_not_confirmed",
-				"hint":  "Host-observed caller speech did not confirm a timer mutation. Answer conversationally or ask the user to confirm.",
-			})
-			return
+	}
+	refused := map[string]any{
+		"ok":    false,
+		"error": "caller_intent_not_confirmed",
+		"hint":  "No action taken. Answer the question or clarify the caller's intent.",
+	}
+	if isUtteranceMutationBlocked(observed) {
+		return refused
+	}
+	if call.Name == nativeVoiceHomeTool {
+		return runVoiceHomeTool(ctx, home, cfg.Locale, observed, false)
+	}
+	intent, matched := parseUtilityIntent(observed, cfg.Locale)
+	if call.Name == nativeVoiceTimerTool {
+		if !matched || (intent.kind != utilityTimerSet && intent.kind != utilityTimerCancel) || ctx.Err() != nil {
+			return refused
 		}
 		// Derive mutation parameters strictly from host-observed caller speech.
 		derived := map[string]any{}
@@ -931,195 +900,11 @@ func (p *registeredNativeProvider) answerVoiceTimer(call ToolCall) {
 				derived["label"] = intent.label
 			}
 		}
-		result := runVoiceTimerTool(cfg, derived)
-		p.sendNativeToolResult(call, result)
-		return
-	}
-	result := runVoiceTimerTool(cfg, map[string]any{"action": "list"})
-	p.sendNativeToolResult(call, result)
-}
 
-type utilityEscalation struct {
-	epoch       uint64
-	done        chan struct{}
-	result      map[string]any
-	failureCode string
-	interrupted bool
-	sessionDown bool
-	noSpeech    bool
-}
-
-func (p *registeredNativeProvider) clearActiveEscalation() {
-	p.escMu.Lock()
-	p.activeEscalation = nil
-	p.escMu.Unlock()
-}
-
-// sendEscalatedUtilityResult sends either a successful escalated Companion
-// answer, the exact [interrupted] silent frame on barge-in, or the safe
-// host-authored failure line matching answerDelegation. Rechecks callCtx right
-// before delivery so a late barge-in never sends a stale answer.
-func (p *registeredNativeProvider) sendEscalatedUtilityResult(callCtx context.Context, call ToolCall, esc *utilityEscalation, fallbackResult map[string]any) {
-	p.mu.Lock()
-	ctx, closed, locale := p.ctx, p.closed, p.binding.Locale
-	p.mu.Unlock()
-	responder, ok := p.LiveProviderAdapter.(LiveToolResponder)
-	if closed || ctx == nil || ctx.Err() != nil || !ok || esc.sessionDown {
-		return
+		return runVoiceTimerTool(cfg, derived)
 	}
-	if esc.interrupted || (callCtx != nil && callCtx.Err() != nil) {
-		frame := ToolResponseFrame{ID: call.ID, Name: call.Name, Response: map[string]any{"result": nativeInterruptedResult}}
-		if p.provider != "gemini" {
-			frame.Scheduling = string(live.ToolResponseSchedulingSilent)
-		}
-		_ = responder.SendToolResponse(frame)
-		return
-	}
-	if esc.noSpeech {
-		p.sendNativeToolResult(call, fallbackResult)
-		return
-	}
-	if esc.failureCode != "" {
-		line := nativeFailureLine(locale, esc.failureCode)
-		frame := ToolResponseFrame{
-			ID:                   call.ID,
-			Name:                 call.Name,
-			Response:             map[string]any{"error": esc.failureCode, "result": line},
-			FollowUpInstructions: "Say exactly this sentence and nothing else: " + line,
-		}
-		if p.provider == "gemini" {
-			frame.Scheduling = string(live.ToolResponseSchedulingWhenIdle)
-		}
-		_ = responder.SendToolResponse(frame)
-		return
-	}
-	p.sendNativeToolResult(call, esc.result)
-}
-
-// escalateUtilityToCompanion transparently escalates an unhandled direct home
-// or household media request to the bound Companion agent once per caller turn
-// (turn-epoch single-flight across concurrent utility misses), strictly on
-// host-observed caller speech, preserving barge-in interruption and safe
-// failure semantics.
-func (p *registeredNativeProvider) escalateUtilityToCompanion(baseCtx, callCtx context.Context, callID string) *utilityEscalation {
-	if baseCtx == nil || baseCtx.Err() != nil {
-		return &utilityEscalation{sessionDown: true}
-	}
-	if callCtx.Err() != nil {
-		return &utilityEscalation{interrupted: true}
-	}
-	p.mu.Lock()
-	callback, turns, closed := p.callback, p.turns, p.closed
-	p.mu.Unlock()
-	if closed || callback == nil || turns == nil {
-		return &utilityEscalation{noSpeech: true}
-	}
-
-	epoch := p.currentHeardEpoch()
-	p.escMu.Lock()
-	if existing := p.activeEscalation; existing != nil && existing.epoch == epoch {
-		p.escMu.Unlock()
-		select {
-		case <-existing.done:
-			if callCtx.Err() != nil {
-				return &utilityEscalation{interrupted: true}
-			}
-			return existing
-		case <-baseCtx.Done():
-			return &utilityEscalation{sessionDown: true}
-		case <-callCtx.Done():
-			return &utilityEscalation{interrupted: true}
-		}
-	}
-	esc := &utilityEscalation{epoch: epoch, done: make(chan struct{})}
-	p.activeEscalation = esc
-	p.escMu.Unlock()
-
-	defer close(esc.done)
-	if callCtx.Err() != nil {
-		esc.interrupted = true
-		return esc
-	}
-	observed, _ := p.takeHeardForEpoch(callCtx, epoch)
-	if baseCtx.Err() != nil {
-		esc.sessionDown = true
-		return esc
-	}
-	if callCtx.Err() != nil {
-		esc.interrupted = true
-		return esc
-	}
-	if observed == "" {
-		esc.noSpeech = true
-		return esc
-	}
-	p.bindDelegatedTurn(turns, observed, callID)
-	answer, err := callback.Answer(callCtx, observed)
-	switch {
-	case baseCtx.Err() != nil:
-		esc.sessionDown = true
-	case errors.Is(err, context.Canceled) || callCtx.Err() != nil:
-		esc.interrupted = true
-	case err != nil:
-		code := "agent_turn_failed"
-		var coded publiccascaded.CodedError
-		if errors.As(err, &coded) {
-			code = publiccascaded.SafeFailureCode(coded.Code())
-		}
-		esc.failureCode = code
-	case strings.TrimSpace(answer) == "":
-		esc.failureCode = "agent_turn_failed"
-	default:
-		esc.result = map[string]any{"ok": true, "escalated": "companion", "result": answer}
-	}
-	return esc
-}
-
-func (p *registeredNativeProvider) answerVoiceMedia(call ToolCall) {
-	p.mu.Lock()
-	baseCtx, closed, cfg, home := p.ctx, p.closed, p.binding, p.homeDirect
-	p.mu.Unlock()
-	if closed || baseCtx == nil {
-		return
-	}
-	callCtx, cancelCall := context.WithCancel(baseCtx)
-	p.registerDelegationCancel(call.ID, cancelCall)
-	defer func() {
-		cancelCall()
-		p.unregisterDelegationCancel(call.ID)
-	}()
-	// Require host-observed caller speech before actuating device or household
-	// media controls so a synthetic/unprompted model tool call cannot trigger actions.
-	observed, _ := p.peekHeard(callCtx)
-	if baseCtx.Err() != nil {
-		return
-	}
-	if callCtx.Err() != nil {
-		p.sendEscalatedUtilityResult(callCtx, call, &utilityEscalation{interrupted: true}, nil)
-		return
-	}
-	if observed == "" {
-		p.sendEscalatedUtilityResult(callCtx, call, &utilityEscalation{failureCode: "caller_speech_not_captured"}, nil)
-		return
-	}
-	if isUtteranceMutationBlocked(observed) {
-		p.sendNativeToolResult(call, map[string]any{
-			"ok":    false,
-			"error": "caller_intent_not_confirmed",
-			"hint":  "The caller asked a question or negated the action rather than requesting a media or volume change. Answer conversationally without mutating playback.",
-		})
-		return
-	}
-	intent, matched := parseUtilityIntent(observed, cfg.Locale)
 	if !matched || intent.kind != utilityMedia {
-		// Unparsed media phrasing falls back to Companion on host-observed speech
-		// rather than trusting model-supplied mutation arguments.
-		esc := p.escalateUtilityToCompanion(baseCtx, callCtx, call.ID)
-		p.sendEscalatedUtilityResult(callCtx, call, esc, map[string]any{
-			"ok":    false,
-			"error": "caller_intent_not_confirmed",
-		})
-		return
+		return nil
 	}
 	derived := map[string]any{
 		"action": intent.action,
@@ -1128,69 +913,16 @@ func (p *registeredNativeProvider) answerVoiceMedia(call ToolCall) {
 	if intent.volumePct != nil {
 		derived["volume_pct"] = *intent.volumePct
 	}
-	fastCtx, cancelFast := context.WithTimeout(callCtx, homeCommandTimeout+time.Second)
-	result := runVoiceMediaTool(fastCtx, cfg, home, derived)
-	cancelFast()
-	if callCtx.Err() != nil {
-		p.sendEscalatedUtilityResult(callCtx, call, &utilityEscalation{interrupted: true, sessionDown: baseCtx.Err() != nil}, result)
-		return
-	}
-	if errCode, _ := result["error"].(string); errCode == "media_player_not_found" || errCode == "home_devices_unavailable" || errCode == "no_media_player_connected" {
-		esc := p.escalateUtilityToCompanion(baseCtx, callCtx, call.ID)
-		p.sendEscalatedUtilityResult(callCtx, call, esc, result)
-		return
-	}
-	p.sendNativeToolResult(call, result)
-}
 
-func (p *registeredNativeProvider) answerVoiceHome(call ToolCall) {
-	p.mu.Lock()
-	baseCtx, closed, cfg, home := p.ctx, p.closed, p.binding, p.homeDirect
-	p.mu.Unlock()
-	if closed || baseCtx == nil {
-		return
+	fastCtx, cancel := context.WithTimeout(ctx, homeCommandTimeout+time.Second)
+	defer cancel()
+	result := runVoiceMediaTool(fastCtx, cfg, home, derived)
+	if result["handled"] == true {
+		return result
 	}
-	callCtx, cancelCall := context.WithCancel(baseCtx)
-	p.registerDelegationCancel(call.ID, cancelCall)
-	defer func() {
-		cancelCall()
-		p.unregisterDelegationCancel(call.ID)
-	}()
-	// Household actuation strictly requires host-observed caller speech and
-	// parses the observed utterance rather than untrusted model-invented args.
-	observed, _ := p.peekHeard(callCtx)
-	if baseCtx.Err() != nil {
-		return
+	switch result["error"] {
+	case "media_player_not_found", "home_devices_unavailable", "no_media_player_connected":
+		return nil
 	}
-	if callCtx.Err() != nil {
-		p.sendEscalatedUtilityResult(callCtx, call, &utilityEscalation{interrupted: true}, nil)
-		return
-	}
-	if observed == "" {
-		p.sendEscalatedUtilityResult(callCtx, call, &utilityEscalation{failureCode: "caller_speech_not_captured"}, nil)
-		return
-	}
-	if isUtteranceMutationBlocked(observed) {
-		p.sendNativeToolResult(call, map[string]any{
-			"ok":    false,
-			"error": "caller_intent_not_confirmed",
-			"hint":  "The caller asked a question or negated the action rather than requesting a smart-home change. Answer conversationally without actuating devices.",
-		})
-		return
-	}
-	fastCtx, cancelFast := context.WithTimeout(callCtx, homeCommandTimeout+time.Second)
-	result := runVoiceHomeTool(fastCtx, home, cfg.Locale, map[string]any{"command": observed})
-	cancelFast()
-	if callCtx.Err() != nil {
-		p.sendEscalatedUtilityResult(callCtx, call, &utilityEscalation{interrupted: true, sessionDown: baseCtx.Err() != nil}, result)
-		return
-	}
-	handled, _ := result["handled"].(bool)
-	errCode, _ := result["error"].(string)
-	if !handled && (errCode == "" || errCode == "home_devices_unavailable" || errCode == "home_unavailable") {
-		esc := p.escalateUtilityToCompanion(baseCtx, callCtx, call.ID)
-		p.sendEscalatedUtilityResult(callCtx, call, esc, result)
-		return
-	}
-	p.sendNativeToolResult(call, result)
+	return result
 }

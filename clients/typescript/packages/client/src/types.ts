@@ -245,6 +245,8 @@ export interface ModeContract {
 export interface VoiceAgentSessionTicket {
   session_id: string;
   ai_session_id?: string;
+  /** Isolated voice, without private chat, tools, device actions or renewal. */
+  media_only?: boolean;
   ticket: string;
   ws_url: string;
   /**

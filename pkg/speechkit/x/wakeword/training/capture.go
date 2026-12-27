@@ -114,7 +114,21 @@ type Record struct {
 	AudioBytes int       `json:"audio_bytes"`
 	Label      string    `json:"label,omitempty"`
 	Uploaded   bool      `json:"uploaded"`
+	// Source is how the clip came about: "activation" (empty for clips
+	// written before the field existed), "enrollment" (recorded on purpose
+	// in Settings) or "missed_trigger".
+	Source string `json:"source,omitempty"`
+	// Style is the enrollment speaking style (normal, quiet, loud, far,
+	// fast).
+	Style string `json:"style,omitempty"`
+	// ConsentGlobal is the owner's separate, default-off permission to use
+	// the clip for the shared model. An enrollment clip without it never
+	// leaves the device (Uploader).
+	ConsentGlobal bool `json:"consent_global,omitempty"`
 }
+
+// SourceEnrollment marks a clip the person recorded on purpose.
+const SourceEnrollment = "enrollment"
 
 // RecordHandler is the OnWrite callback shape. A flush that failed before
 // any disk write reports a zero Record (empty ID).

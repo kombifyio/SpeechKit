@@ -40,6 +40,10 @@ type Options struct {
 	// in config nor the `--modes` flag are provided. nil means all
 	// server modes: Dictation, Assist, and Voice Agent.
 	DefaultModes []string
+
+	// StartErrorReports optionally wraps the configured logger and returns
+	// the shutdown hook. Only the serving process runs it.
+	StartErrorReports func(*config.Config, string) func()
 }
 
 // Run is the canonical entry point each cmd/<name>/main.go calls. It
@@ -144,6 +148,10 @@ func runOnce(opts Options) int {
 	}
 
 	setupLogger(cfg)
+	if opts.StartErrorReports != nil {
+		stop := opts.StartErrorReports(cfg, opts.SourceRevision)
+		defer stop()
+	}
 	stopAudit, err := configureLocalAudit(cfg)
 	if err != nil {
 		slog.Error("configure local audit", "err", err)

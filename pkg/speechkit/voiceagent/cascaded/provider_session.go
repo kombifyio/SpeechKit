@@ -119,6 +119,23 @@ func (p *Provider) UpdateInstructions(ctx context.Context, cfg SessionConfig) er
 const (
 	cascadedBargeInMs     = 200
 	cascadedBargeInMinRMS = 900.0 / 32768.0
+	// voiceWindowMs is the fixed 10 ms analysis window used to judge whether audio
+	// during trailing silence is sustained speech or a short noise peak, independent
+	// of transport chunk borders and odd byte counts.
+	voiceWindowMs         = 10
+	voiceWindowBytes      = voiceWindowMs * 32 // 16 kHz mono signed 16-bit: 320 bytes per 10 ms
+	voiceTrailingGap      = 150 * time.Millisecond
+	voiceTrailingGapBytes = 150 * 32 // quiet gap before a new burst must confirm for voiceConfirmWindows
+	// voiceConfirmWindows is how many consecutive 10 ms windows (40 ms) above level
+	// are required during trailing silence before resetting the silence timer. A
+	// 20 ms peak spans at most three 10 ms windows even across window edges, so four
+	// windows reject every 20 ms peak regardless of chunk size.
+	voiceConfirmWindows = 4
+	// endingOverRoom adds 1.6 dB for the end of a word after a clear voice.
+	endingOverRoom = 1.2
+	// voiceConfirmHold bounds how long an unconfirmed trailing sound can delay an
+	// automatic turn close if the client stops sending audio mid-onset.
+	voiceConfirmHold = 150 * time.Millisecond
 	// quietLeadMs is the audio kept while nothing is heard in the room: all that is still judged again when the room
 	// turns out quieter than it was taken for (roomLevel.standsOut).
 	quietLeadMs = roomWindowBlocks * roomBlockMs
@@ -146,33 +163,34 @@ func (p *Provider) SendAudio(chunk []byte) error {
 	}
 	p.buffer = append(p.buffer, chunk...)
 	// The device's pre-roll of a wake turn joins the turn but not the room (WakeStart.PrerollBytes).
-	preroll := min(p.wakePreroll, len(chunk))
-	p.wakePreroll -= preroll
+	if p.wakePreroll > 0 {
+		skip := min(p.wakePreroll, (len(p.buffer)-p.roomScanned)&^1)
+		p.wakePreroll -= skip
+		p.roomScanned += skip
+	}
 	if p.turnFirstChunkAt.IsZero() {
 		p.turnFirstChunkAt = time.Now()
 	}
 	p.turnChunks++
-	voiced := false
-	speechStarted := false
 	bargeTriggered := false
 	var bargeCancel context.CancelFunc
 	rms := ChunkRMS(chunk)
-	if rms > p.room.voice(p.cfg.SilenceRMSThreshold) {
-		now := time.Now()
-		speechStarted = p.onSpeechStart != nil && now.Sub(p.lastVoiceAt) >= speechStartSilence
-		p.lastVoiceAt = now
-		p.voicedUntil = len(p.buffer)
+	now, voicedBefore := time.Now(), p.lastVoiceAt
+	p.lastChunkAt = now
+	voiced := p.startVoiceLocked(chunk, now)
+	if p.scanVoiceLocked(now) {
 		voiced = true
 	}
-	if rms > p.room.sound() {
-		if p.lastSoundAt.IsZero() {
-			p.heardFrom = len(p.buffer) - len(chunk)
-		}
-		p.lastSoundAt = time.Now()
-		p.soundedUntil = len(p.buffer)
-	}
+	speechStarted := voiced && p.onSpeechStart != nil && now.Sub(voicedBefore) >= speechStartSilence
 	wasKnown := p.room.known()
-	if p.room.hear(chunk[preroll:]) && p.room.known() {
+	var roomChunk []byte
+	if p.wakePreroll == 0 {
+		if avail := (len(p.buffer) - p.roomScanned) &^ 1; avail > 0 {
+			roomChunk = p.buffer[p.roomScanned : p.roomScanned+avail]
+			p.roomScanned += avail
+		}
+	}
+	if p.room.hear(roomChunk) && p.room.known() {
 		blocksAgo := p.room.standsOut(int(PCMDurationMs(p.buffer) / roomBlockMs))
 		first := max(0, len(p.buffer)-blocksAgo*roomBlockMs*32) // 16 kHz mono signed 16-bit: 32 bytes per millisecond
 		switch {
@@ -180,6 +198,7 @@ func (p *Provider) SendAudio(chunk []byte) error {
 			// Everything counted as heard while the room was unknown, and it was only the room.
 			p.lastVoiceAt, p.lastSoundAt, voiced = time.Time{}, time.Time{}, false
 			p.voicedUntil, p.soundedUntil = len(p.buffer), len(p.buffer)
+			p.resetVoiceConfirmLocked()
 			if turn := p.takeLiveTurnLocked(); turn != nil {
 				turn.abandon()
 			}
@@ -187,7 +206,8 @@ func (p *Provider) SendAudio(chunk []byte) error {
 			// The room is quieter than it was taken for: somebody has been speaking.
 			p.lastSoundAt = time.Now()
 			p.heardFrom = first
-			p.soundedUntil = len(p.buffer)
+			p.soundedUntil = len(p.buffer) &^ 1
+			p.soundRun = voiceConfirmWindows
 		case blocksAgo > 0 && first < p.heardFrom:
 			// The same, but the louder part of it was heard already: the turn began before that.
 			p.heardFrom = first
@@ -241,6 +261,164 @@ func (p *Provider) SendAudio(chunk []byte) error {
 		}
 	}
 	return nil
+}
+
+// startVoiceLocked begins a turn on the level of the whole chunk: a single short window of a longer chunk is no
+// reason to begin one. It judges whole samples when a chunk splits one. Called with p.mu held, before
+// scanVoiceLocked.
+func (p *Provider) startVoiceLocked(chunk []byte, now time.Time) (voiced bool) {
+	start, end := (len(p.buffer)-len(chunk))&^1, len(p.buffer)&^1
+	rms := ChunkRMS(p.buffer[start:end])
+	if p.lastVoiceAt.IsZero() && rms > p.room.voice(p.cfg.SilenceRMSThreshold) {
+		p.lastVoiceAt, p.voicedUntil = now, end
+		voiced = true
+	}
+	if p.lastSoundAt.IsZero() && rms > p.room.sound() {
+		p.lastSoundAt, p.heardFrom, p.soundedUntil = now, start, end
+	}
+	return voiced
+}
+
+// A quiet syllable can finish a voice but cannot start one. Keep the
+// caller's short endpoint or stricter silence gate unchanged.
+func (p *Provider) trackEndingLocked() bool {
+	return p.cfg.SilenceTurnMs >= wakeCommitSilenceMs && p.cfg.SilenceRMSThreshold <= defaultSilenceRMS &&
+		!p.lastVoiceAt.IsZero() && p.room.known()
+}
+
+// Leave at least a quarter of the pause to measure its own background.
+func (p *Provider) endingLimitBytes() int {
+	return min(600, p.cfg.SilenceTurnMs*3/4) * 32
+}
+
+func (p *Provider) endingSettledLocked() bool {
+	return p.quietUntil == 0 || len(p.buffer)-p.quietUntil >= roomBlockMs*32
+}
+
+// A small rise above the room can be a fan starting. Once the voice is
+// a block behind us, quiet syllables must also rise above the recent pause.
+func (p *Provider) abovePauseLocked(start int, rms float64) bool {
+	const block = roomBlockMs * 32
+	// Compare with a block before the four candidate windows.
+	start -= (voiceConfirmWindows - 1) * voiceWindowBytes
+	return start-p.voicedUntil < block || rms > p.room.level*quietOverRoom*endingOverRoom ||
+		rms > endingOverRoom*ChunkRMS(p.buffer[start-block:start])
+}
+
+// scanVoiceLocked judges whether what was heard in the turn goes on, in complete windows of voiceWindowMs from
+// p.voiceScanned on, whatever chunks the audio came in. After voiceTrailingGap of quiet only voiceConfirmWindows
+// windows in a row count, so that a click does not hold the turn open. Called with p.mu held.
+func (p *Provider) scanVoiceLocked(now time.Time) (voiced bool) {
+	voiceThresh := p.room.voice(p.cfg.SilenceRMSThreshold)
+	soundThresh := p.room.sound()
+	trackEnding := p.trackEndingLocked()
+	quietThresh := max(faintestVoice, p.room.level*endingOverRoom)
+	for p.voiceScanned+voiceWindowBytes <= len(p.buffer) {
+		winStart := p.voiceScanned
+		winEnd := winStart + voiceWindowBytes
+		p.voiceScanned = winEnd
+		rms := ChunkRMS(p.buffer[winStart:winEnd])
+		if goesOn(rms > voiceThresh, winStart, winEnd, now, &p.lastVoiceAt, &p.voicedUntil, &p.voiceRun) {
+			voiced = true
+			p.quietRun, p.quietUntil = 0, 0
+			p.stopConfirmTimerLocked()
+		} else if trackEnding && rms > quietThresh && winStart >= p.voicedUntil &&
+			winEnd-p.voicedUntil <= p.endingLimitBytes() && p.abovePauseLocked(winStart, rms) {
+			p.quietRun++
+			if p.quietRun >= voiceConfirmWindows {
+				p.quietUntil = winEnd
+				// Neither a wake snapshot nor an early live transcript taken
+				// before this syllable can describe the whole command.
+				p.pendingUntil = winEnd
+			}
+		} else {
+			p.quietRun = 0
+		}
+		goesOn(rms > soundThresh, winStart, winEnd, now, &p.lastSoundAt, &p.soundedUntil, &p.soundRun)
+		if p.voicePendingLocked() {
+			if p.pendingSince.IsZero() {
+				p.pendingSince = now
+			}
+			p.pendingUntil = winEnd
+		} else if !p.pendingSince.IsZero() {
+			p.pendingSince = time.Time{}
+			p.stopConfirmTimerLocked()
+		}
+	}
+	return voiced
+}
+
+// goesOn counts one window of a sound that already began (lastAt is set) and reports whether it belongs to it.
+func goesOn(above bool, winStart, winEnd int, now time.Time, lastAt *time.Time, until, run *int) bool {
+	if !above || lastAt.IsZero() {
+		*run = 0
+		return false
+	}
+	if winStart-*until < voiceTrailingGapBytes && now.Sub(*lastAt) < voiceTrailingGap {
+		*run = voiceConfirmWindows
+	} else {
+		*run++
+	}
+	if *run < voiceConfirmWindows {
+		return false
+	}
+	*lastAt, *until = now, max(*until, winEnd)
+	return true
+}
+
+// voicePendingLocked reports whether a possible continuation during trailing
+// silence is currently awaiting voiceConfirmWindows consecutive 10 ms windows.
+func (p *Provider) voicePendingLocked() bool {
+	return (p.voiceRun > 0 && p.voiceRun < voiceConfirmWindows) ||
+		(p.soundRun > 0 && p.soundRun < voiceConfirmWindows)
+}
+
+// awaitingVoiceConfirmLocked reports whether automatic turn closing should hold
+// briefly while a possible continuation awaits confirmation, bounded by voiceConfirmHold.
+func (p *Provider) awaitingVoiceConfirmLocked() bool {
+	return p.voicePendingLocked() && !p.pendingSince.IsZero() && time.Since(p.pendingSince) < voiceConfirmHold
+}
+
+// Re-evaluate the silence deadline even if the device stops sending mid-onset or during a quiet ending.
+func (p *Provider) armTurnCheckLocked(at time.Time) {
+	if p.confirmTimer != nil && !at.Before(p.confirmAt) {
+		return
+	}
+	p.confirmAt = at
+	wait := max(time.Millisecond, time.Until(at))
+	if p.confirmTimer != nil && p.confirmTimer.Stop() {
+		// The same callback can move earlier during a backlog burst.
+		p.confirmTimer.Reset(wait)
+		return
+	}
+	p.confirmGen++
+	gen := p.confirmGen
+	p.confirmTimer = time.AfterFunc(wait, func() {
+		defer p.recoverGoroutine("turnCheck")
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		if p.confirmGen != gen || p.sessionCtx == nil || p.sessionCtx.Err() != nil {
+			return
+		}
+		p.confirmTimer = nil
+		p.maybeTriggerLocked()
+	})
+}
+
+func (p *Provider) stopConfirmTimerLocked() {
+	if p.confirmTimer != nil {
+		p.confirmGen++
+		p.confirmTimer.Stop()
+		p.confirmTimer = nil
+	}
+}
+
+func (p *Provider) resetVoiceConfirmLocked() {
+	p.voiceRun, p.soundRun = 0, 0
+	p.quietRun, p.quietUntil = 0, 0
+	p.pendingSince = time.Time{}
+	p.pendingUntil = 0
+	p.stopConfirmTimerLocked()
 }
 
 // interruptLocked gives the active turn up for what the person says now and returns its cancel function, to be called
@@ -416,6 +594,8 @@ func (p *Provider) Close() error {
 		p.buffer = nil
 		p.history = nil
 		p.wake = nil
+		p.voiceScanned, p.roomScanned = 0, 0
+		p.resetVoiceConfirmLocked()
 		if p.liveTurn != nil {
 			p.takeLiveTurnLocked().abandon()
 		}

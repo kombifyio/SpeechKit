@@ -129,7 +129,7 @@ func TestVoiceAgentNativeSignerRequiredBeforeProviderConnect(t *testing.T) {
 			}
 			// Synthetic tool call without new host-observed caller speech must be refused
 			// (turn-binding authority: never execute Companion work on model-authored args alone).
-			provider.answerDelegation(provider.ctx, ToolCall{ID: "call-synthetic", Name: "ask_companion", Args: map[string]any{"request": "Check my account"}})
+			provider.speechCall(ToolCall{ID: "call-synthetic", Name: "ask_companion", Args: map[string]any{"request": "Check my account"}}, provider.heardEpoch).run()
 			if signed || len(media.toolResponses) != 1 || media.toolResponses[0].Response["error"] != "caller_speech_not_captured" {
 				t.Fatalf("synthetic call without caller speech must be refused: signed=%v responses=%+v", signed, media.toolResponses)
 			}
@@ -138,12 +138,12 @@ func TestVoiceAgentNativeSignerRequiredBeforeProviderConnect(t *testing.T) {
 			if _, err := provider.Receive(context.Background()); err != nil {
 				t.Fatal(err)
 			}
-			provider.answerDelegation(provider.ctx, ToolCall{ID: "call-1", Name: "ask_companion", Args: map[string]any{"request": "Check my account"}})
+			provider.speechCall(ToolCall{ID: "call-1", Name: "ask_companion", Args: map[string]any{"request": "Check my account"}}, provider.heardEpoch).run()
 			if !signed || len(media.toolResponses) != 2 || media.toolResponses[1].Response["result"] != "Ready." {
 				t.Fatalf("native callback failed to authorize canonical agent work with the configured signer: signed=%v responses=%+v", signed, media.toolResponses)
 			}
 			// Replaying ask_companion with a fresh tool-call ID and no new caller speech must be refused.
-			provider.answerDelegation(provider.ctx, ToolCall{ID: "call-replay", Name: "ask_companion", Args: map[string]any{"request": "Check my account"}})
+			provider.speechCall(ToolCall{ID: "call-replay", Name: "ask_companion", Args: map[string]any{"request": "Check my account"}}, provider.heardEpoch).run()
 			if len(media.toolResponses) != 3 || media.toolResponses[2].Response["error"] != "caller_speech_not_captured" {
 				t.Fatalf("fresh tool-call ID without new caller speech must not repeat Companion work: %+v", media.toolResponses)
 			}
@@ -592,12 +592,19 @@ func TestNativeBackgroundTaskAcknowledgesAtOnceAndSpeaksAtIdleBoundary(t *testin
 		t.Fatal(err)
 	}
 	// Without caller speech the task is refused and no Companion work runs.
-	provider.startBackgroundTask(provider.ctx, ToolCall{ID: "bg-none", Name: "start_background_task", Args: map[string]any{"request": "Delete everything"}})
+	provider.speechCall(ToolCall{ID: "bg-none", Name: "start_background_task", Args: map[string]any{"request": "Delete everything"}}, 0).run()
 	refused := media.responses()
 	if len(refused) != 1 || refused[0].Response["error"] != "caller_speech_not_captured" || refused[0].Response["status"] != nil || len(agent.arrived) != 0 {
 		t.Fatalf("synthetic background task must be refused: %+v", refused)
 	}
-	ack := startBackground(t, media, provider, "bg-1", "Research my homelab backups")
+	// A tool-only response.done can overtake the final input transcript.
+	media.push(&LiveMessage{ToolCalls: []ToolCall{{ID: "bg-1", Name: nativeBackgroundTool}}})
+	media.push(&LiveMessage{Done: true})
+	receiveOne(t, provider)
+	media.push(&LiveMessage{InputTranscript: "Research my homelab backups", InputTranscriptDone: true})
+	receiveOne(t, provider)
+	waitFor(t, "delayed transcription acknowledgement", func() bool { return len(media.responses()) == 2 })
+	ack := media.responses()[1]
 	if ack.Response["status"] != "running" || ack.Response["task_id"] != "bg-1" || ack.FollowUpInstructions != "" {
 		t.Fatalf("expected the immediate running acknowledgement: %+v", ack)
 	}

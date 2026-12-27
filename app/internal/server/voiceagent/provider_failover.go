@@ -44,6 +44,16 @@ func (a *Adapter) failoverProviderFor(provider string) string {
 			// An EU-profile session hands over only to another EU-qualified provider.
 			return a.euProvider("", provider)
 		}
+		if a.mediaOnly() {
+			// A successor cannot acquire a recording or agent grant the
+			// standalone session never had, even on a mid-turn failover.
+			for _, name := range []string{first, second} {
+				if name != provider && standaloneVoiceProvider(name) && a.Providers[name] != nil {
+					return name
+				}
+			}
+			return ""
+		}
 		if provider != first {
 			return first
 		}
@@ -165,7 +175,7 @@ type providerFailover struct {
 	sessionCtx  context.Context
 	stopPrimary context.CancelFunc
 	handedOver  bool
-	handingOver bool
+	handover    chan struct{} // non-nil until the one allowed handoff settles
 	closed      bool
 	capture     turnCapture
 
@@ -228,8 +238,12 @@ func (f *providerFailover) Connect(ctx context.Context, cfg LiveConfigFrame) err
 
 func (f *providerFailover) SendAudio(chunk []byte) error {
 	f.mu.Lock()
+	if f.closed {
+		f.mu.Unlock()
+		return context.Canceled
+	}
 	f.capture.record(chunk)
-	if f.handingOver {
+	if f.handover != nil {
 		// The successor is connecting; this chunk joins the replay the handover
 		// already owns instead of failing or stalling the caller's uplink.
 		f.mu.Unlock()
@@ -239,7 +253,7 @@ func (f *providerFailover) SendAudio(chunk []byte) error {
 	f.mu.Unlock()
 
 	f.sendMu.Lock()
-	if f.superseded(live) {
+	if f.live() != live {
 		// A handover replaced the provider after this chunk was captured, and
 		// its replay carried the chunk: writing it again would repeat it, and
 		// the replaced provider is closing.
@@ -266,8 +280,12 @@ func (f *providerFailover) SendAudio(chunk []byte) error {
 
 func (f *providerFailover) SendAudioStreamEnd() error {
 	f.mu.Lock()
+	if f.closed {
+		f.mu.Unlock()
+		return context.Canceled
+	}
 	f.capture.end()
-	if f.handingOver {
+	if f.handover != nil {
 		f.mu.Unlock()
 		return nil
 	}
@@ -275,7 +293,7 @@ func (f *providerFailover) SendAudioStreamEnd() error {
 	f.mu.Unlock()
 
 	f.sendMu.Lock()
-	if f.superseded(live) {
+	if f.live() != live {
 		// The replay ends the stream on the successor.
 		f.sendMu.Unlock()
 		return nil
@@ -299,9 +317,10 @@ func (f *providerFailover) SendText(text string) error {
 	// session, never to one a handover replaced and is closing.
 	f.sendMu.Lock()
 	defer f.sendMu.Unlock()
-	f.mu.Lock()
-	live := f.current
-	f.mu.Unlock()
+	live := f.live()
+	if live == nil {
+		return context.Canceled
+	}
 	return live.SendText(text)
 }
 
@@ -347,10 +366,10 @@ func (f *providerFailover) Close() error {
 	live, stopPrimary := f.current, f.stopPrimary
 	f.mu.Unlock()
 	if stopPrimary != nil {
-		defer stopPrimary()
+		stopPrimary()
 	}
-	f.sendMu.Lock()
-	defer f.sendMu.Unlock()
+	// The transport itself unblocks an outstanding send. Waiting for sendMu
+	// here would let a stalled uplink defeat the five-second write timeout.
 	return live.Close()
 }
 
@@ -380,20 +399,20 @@ func (f *providerFailover) handoff(ctx context.Context, cause error) bool {
 		f.mu.Unlock()
 		return false
 	}
-	f.handedOver, f.handingOver = true, true
+	f.handedOver, f.handover = true, make(chan struct{})
 	cfg := f.adapt(f.cfg)
 	next := f.next()
 	f.mu.Unlock()
 	if next == nil {
 		f.mu.Lock()
-		f.handingOver = false
+		f.finishHandoverLocked()
 		f.mu.Unlock()
 		return false
 	}
 
 	if err := next.Connect(ctx, cfg); err != nil {
 		f.mu.Lock()
-		f.handingOver = false
+		f.finishHandoverLocked()
 		f.mu.Unlock()
 		_ = next.Close()
 		slog.Warn("voiceagent: voice provider failover could not connect; the session keeps its failed provider",
@@ -401,12 +420,16 @@ func (f *providerFailover) handoff(ctx context.Context, cause error) bool {
 		return false
 	}
 
+	// Publish only while holding the write lock. While an old write is
+	// blocked, Close must still see and interrupt that exact provider.
+	f.sendMu.Lock()
 	f.mu.Lock()
 	if f.closed {
 		// The session ended while the successor connected: it is not a provider
 		// of this session any more, so it must not stay open.
-		f.handingOver = false
+		f.finishHandoverLocked()
 		f.mu.Unlock()
+		f.sendMu.Unlock()
 		_ = next.Close()
 		return false
 	}
@@ -415,18 +438,22 @@ func (f *providerFailover) handoff(ctx context.Context, cause error) bool {
 	f.cfg = cfg
 	f.mu.Unlock()
 
-	// Replay the turn on the successor. While handingOver is set every uplink
+	// Replay the turn on the successor. While handover is non-nil every uplink
 	// chunk is captured instead of written, so the successor hears the caller's
 	// utterance before any later chunk, in the order it was spoken, exactly
 	// once. The loop drains what arrived meanwhile, so nothing is dropped.
 	replayed := 0
-	f.sendMu.Lock()
 	for {
 		f.mu.Lock()
+		if f.closed {
+			f.finishHandoverLocked()
+			f.mu.Unlock()
+			break
+		}
 		chunks := f.capture.drain()
 		if len(chunks) == 0 {
 			finished := f.capture.finished()
-			f.handingOver = false
+			f.finishHandoverLocked()
 			f.mu.Unlock()
 			if finished {
 				_ = next.SendAudioStreamEnd()
@@ -446,7 +473,7 @@ func (f *providerFailover) handoff(ctx context.Context, cause error) bool {
 		if replayErr != nil {
 			slog.Warn("voiceagent: voice provider failover replay stopped", "provider", next.Name(), "err", replayErr)
 			f.mu.Lock()
-			f.handingOver = false
+			f.finishHandoverLocked()
 			f.capture.clear()
 			f.mu.Unlock()
 			break
@@ -457,10 +484,7 @@ func (f *providerFailover) handoff(ctx context.Context, cause error) bool {
 	closed := f.closed
 	f.mu.Unlock()
 	if closed {
-		// Close ran while the replay held the write lock and closed the provider
-		// it saw then; the successor belongs to a session that already ended,
-		// and the failed provider is still open.
-		_ = next.Close()
+		// Close already owns the successor. Retire only the old socket here.
 		_ = previous.Close()
 		return false
 	}
@@ -488,21 +512,30 @@ func (f *providerFailover) superseded(provider LiveProviderAdapter) bool {
 // awaitHandover waits while a handover connects its successor and reports
 // whether it finished before ctx ended.
 func (f *providerFailover) awaitHandover(ctx context.Context) bool {
-	for f.handoverInFlight() {
-		select {
-		case <-ctx.Done():
-			return false
-		case <-time.After(20 * time.Millisecond):
-		}
+	f.mu.Lock()
+	done := f.handover
+	f.mu.Unlock()
+	if done == nil {
+		return true
 	}
-	return true
+	select {
+	case <-ctx.Done():
+		return false
+	case <-done:
+		return true
+	}
+}
+
+func (f *providerFailover) finishHandoverLocked() {
+	close(f.handover)
+	f.handover = nil
 }
 
 // handoverInFlight reports whether a handover is connecting its successor now.
 func (f *providerFailover) handoverInFlight() bool {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return f.handingOver
+	return f.handover != nil
 }
 
 // ServingProvider names the provider that actually answers the session, which
@@ -612,8 +645,8 @@ func (f *providerFailover) NoteThinkRefusal(code string) {
 type switchingFailover struct{ *providerFailover }
 
 // live is the provider that serves the session, or nil once it ended. The
-// caller holds sendMu, so neither a handover nor Close runs beside its write.
-func (f switchingFailover) live() LiveProviderAdapter {
+// caller holds sendMu, so a handover cannot swap the provider mid-write.
+func (f *providerFailover) live() LiveProviderAdapter {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.closed {

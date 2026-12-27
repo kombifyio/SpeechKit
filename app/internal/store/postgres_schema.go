@@ -117,11 +117,17 @@ func ApplyPostgresSchemaPrefix(ctx context.Context, db *sql.DB, admitted []strin
 	if err := prepareHostedPostgresMigrations(ctx, db); err != nil {
 		return nil, err
 	}
+	if err := ensurePostgresMigrationOwnerSystemRole(ctx, db); err != nil {
+		return nil, err
+	}
 	for i, id := range admitted {
 		if err := applyHostedPostgresMigration(ctx, db, pending[i], indexReadback[id]); err != nil {
 			return applied, fmt.Errorf("store: publish native schema %s: %w", id, err)
 		}
 		applied = append(applied, id)
+	}
+	if err := ensurePostgresMigrationOwnerSystemRole(ctx, db); err != nil {
+		return applied, err
 	}
 	return applied, nil
 }

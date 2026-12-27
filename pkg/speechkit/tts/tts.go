@@ -25,6 +25,12 @@ import (
 // no [Router] is configured.
 var ErrMissingRouter = errors.New("speechkit tts: router is required")
 
+// ErrLanguageUnsupported is returned when a provider has no voice for the
+// requested language, instead of reading it with a voice of another one. A
+// [Router] then asks its next provider, without the voice the request named:
+// it belongs to the provider that does not speak the language.
+var ErrLanguageUnsupported = errors.New("no voice speaks this language")
+
 // ttsTracer instruments TTS synthesis. A no-op tracer is used when no
 // OpenTelemetry provider is installed, so spans cost nothing.
 var ttsTracer = otel.Tracer("github.com/kombifyio/SpeechKit/pkg/speechkit/tts")
@@ -60,8 +66,15 @@ const (
 
 // SynthesizeOpts configures a single TTS request.
 type SynthesizeOpts struct {
-	Locale          string
-	Voice           string
+	Locale string
+	// Voice is an explicit voice requested by the caller; it wins over
+	// language-based selection.
+	Voice string
+	// DefaultVoice is a server-configured default voice (for example the
+	// Wyoming server's advertised voice). Providers keep it when it speaks
+	// Locale and pick a voice of Locale otherwise, without treating it as an
+	// explicit caller override.
+	DefaultVoice    string
 	Speed           float64
 	Format          string
 	Options         provideropts.Values
@@ -179,6 +192,7 @@ func (r *Router) Synthesize(ctx context.Context, text string, opts SynthesizeOpt
 	}
 
 	var lastErr error
+	var nonLanguageErr error
 	for _, p := range providers {
 		if !r.isAllowed(p) {
 			continue
@@ -186,12 +200,22 @@ func (r *Router) Synthesize(ctx context.Context, text string, opts SynthesizeOpt
 		result, synthErr := p.Synthesize(ctx, text, opts.ForProvider(p.Name()))
 		if synthErr != nil {
 			lastErr = synthErr
-			r.log().Warn("TTS router: provider failed", "provider", p.Name(), "err", synthErr)
+			if errors.Is(synthErr, ErrLanguageUnsupported) {
+				r.log().Debug("TTS router: provider does not speak this language", "provider", p.Name(), "err", synthErr)
+				opts.Voice = ""
+				opts.DefaultVoice = ""
+			} else {
+				nonLanguageErr = synthErr
+				r.log().Warn("TTS router: provider failed", "provider", p.Name(), "err", synthErr)
+			}
 			continue
 		}
 		return result, nil
 	}
 
+	if nonLanguageErr != nil {
+		return nil, fmt.Errorf("tts router: all providers failed, last error: %w", nonLanguageErr)
+	}
 	if lastErr != nil {
 		return nil, fmt.Errorf("tts router: all providers failed, last error: %w", lastErr)
 	}

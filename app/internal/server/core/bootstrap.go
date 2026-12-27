@@ -33,6 +33,7 @@ import (
 	"github.com/kombifyio/SpeechKit/app/internal/server/transcripts"
 	"github.com/kombifyio/SpeechKit/app/internal/server/ttsapi"
 	"github.com/kombifyio/SpeechKit/app/internal/server/vocabulary"
+	"github.com/kombifyio/SpeechKit/app/internal/server/wakewordtraining"
 	"github.com/kombifyio/SpeechKit/app/internal/store"
 	edgeauth "github.com/kombifyio/SpeechKit/internal/edgeauthv1"
 	assistpkg "github.com/kombifyio/SpeechKit/pkg/speechkit/assist"
@@ -89,6 +90,9 @@ type App struct {
 	SelfAuthenticatedRoutes []middleware.PublicRoute
 	STTRouter               *stt.Router
 	AssistService           *assistpkg.Service
+	// WakeProfiles holds the owners' personal wake calibration
+	// (wireWakewordTraining); nil when its directory is unusable.
+	WakeProfiles *wakewordtraining.ProfileStore
 
 	// Shared AI deps — populated by ensureSharedAIDeps on demand.
 	GenkitRuntime *ai.Runtime
@@ -160,6 +164,9 @@ func dictationHintsFromDictionary(dictionary string) speechcustomize.Recognition
 func Run(ctx context.Context, cfg *config.Config, opts RunOptions) error {
 	if cfg == nil {
 		return errors.New("core.Run: nil config")
+	}
+	if err := store.CheckServingPostgresEnvironment(); err != nil {
+		return err
 	}
 	if err := config.BindRuntimePrivacy(cfg); err != nil {
 		return err

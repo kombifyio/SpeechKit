@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
+	internalcustomize "github.com/kombifyio/SpeechKit/app/internal/customize"
 	"github.com/kombifyio/SpeechKit/app/internal/server/audio"
 	"github.com/kombifyio/SpeechKit/app/internal/server/httpx"
 	"github.com/kombifyio/SpeechKit/app/internal/server/middleware"
@@ -21,6 +22,7 @@ import (
 	"github.com/kombifyio/SpeechKit/pkg/speechkit/customize"
 	"github.com/kombifyio/SpeechKit/pkg/speechkit/provideropts"
 	"github.com/kombifyio/SpeechKit/pkg/speechkit/speaker"
+	speechstorage "github.com/kombifyio/SpeechKit/pkg/speechkit/storage"
 )
 
 // defaultStreamWSReadLimitBytes mirrors the Voice Agent per-frame cap: raw
@@ -223,8 +225,8 @@ func (h *StreamHandler) renewSession(w http.ResponseWriter, r *http.Request, ses
 		// A reservation that cannot be verified never refuses the recording
 		// (D-2026-12-09-02): it continues on the 60-minute grace window, and
 		// the minutes it produces settle afterwards as overage.
-		budget = h.manager.GrantGraceBudget(sessionID, wssession.Identity{UserID: id.UserID, OrgID: id.OrgID})
-		err = nil
+		budget = wssession.GraceBudget(time.Now())
+		err = h.manager.RenewVoiceBudget(sessionID, wssession.Identity{UserID: id.UserID, OrgID: id.OrgID}, budget)
 	}
 	if err != nil {
 		switch {
@@ -292,6 +294,25 @@ func (h *StreamHandler) createSession(w http.ResponseWriter, r *http.Request) {
 		session.VoiceAgentBinding.KnowledgeKeyterms = middleware.VoiceAgentBindingFromContext(r.Context()).KnowledgeKeyterms
 		if profile, ok := dataprofile.FromContext(r.Context()); ok {
 			session.DataProfile = &profile
+		}
+		// Resolve customization at HTTP session-mint time while the verified
+		// database context token is valid. The subsequent ticket-authenticated
+		// WebSocket upgrade carries no DB context token and may outlive its TTL.
+		if h.customization != nil && !owner.VoiceInDoubt {
+			mintCtx := r.Context()
+			scope := speechstorage.ScopeFromContext(mintCtx)
+			scope.UserID = id.UserID
+			scope.TenantID = id.OrgID
+			mintCtx = speechstorage.WithScope(mintCtx, scope)
+			mintCtx = internalcustomize.WithVocabularyRef(mintCtx, session.VoicePrefs.Vocabulary)
+			snap, snapErr := h.customization.snapshotDictationCustomization(mintCtx)
+			if store.IsDBContextError(snapErr) {
+				h.manager.Remove(session.ID)
+				failure := dbContextTranscribeFailure(snapErr)
+				httpx.WriteError(w, failure.status, failure.code, failure.message)
+				return
+			}
+			session.DictationCustomization = snap
 		}
 	}
 	if err != nil {
@@ -396,6 +417,25 @@ func (h *StreamHandler) upgradeWS(w http.ResponseWriter, r *http.Request, sessio
 			httpx.WriteError(w, http.StatusConflict, "already_active", err.Error())
 		default:
 			httpx.WriteError(w, http.StatusInternalServerError, "attach_failed", err.Error())
+		}
+		return
+	}
+
+	// A ticket alone never consumes a streaming provider slot. Count the
+	// attached recording before any PCM reaches STT.
+	if err := h.manager.StartVoiceMedia(sessionID); err != nil {
+		h.manager.Remove(sessionID)
+		switch {
+		case errors.Is(err, wssession.ErrGlobalLimitExceeded):
+			w.Header().Set("Retry-After", "1")
+			httpx.WriteError(w, http.StatusServiceUnavailable, "global_limit_exceeded", "No streaming capacity is available. Try again in a moment.")
+		case errors.Is(err, wssession.ErrSessionNotFound):
+			httpx.WriteError(w, http.StatusNotFound, "session_not_found", "Recording not found.")
+		case errors.Is(err, wssession.ErrSessionAlreadyActive):
+			httpx.WriteError(w, http.StatusConflict, "already_active", "Recording already active.")
+		default:
+			w.Header().Set("Retry-After", "1")
+			httpx.WriteError(w, http.StatusServiceUnavailable, "stream_unavailable", "Recording is temporarily unavailable.")
 		}
 		return
 	}

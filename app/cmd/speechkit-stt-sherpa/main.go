@@ -49,6 +49,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/kombifyio/SpeechKit/app/internal/imageversion"
 	"github.com/kombifyio/SpeechKit/pkg/speechkit/x/stt/phonon"
 	phononengine "github.com/kombifyio/SpeechKit/pkg/speechkit/x/stt/phonon/engine"
 	"github.com/kombifyio/SpeechKit/pkg/speechkit/x/stt/sherpa"
@@ -117,7 +118,7 @@ func parseFlags(args []string) (config, error) {
 		return config{}, err
 	}
 	if showVersion {
-		fmt.Println("speechkit-stt-sherpa", version)
+		fmt.Println("speechkit-stt-sherpa", imageversion.Resolve(version))
 		os.Exit(0)
 	}
 	if fs.NArg() > 0 {
@@ -185,7 +186,7 @@ func run(ctx context.Context, cfg config, logger *slog.Logger) error {
 		ReadTimeout: 5 * time.Minute,
 		IdleTimeout: 2 * time.Minute,
 	}
-	logger.Info("listening", "address", listener.Addr().String(), "inference_path", cfg.inferencePath, "version", version)
+	logger.Info("listening", "address", listener.Addr().String(), "inference_path", cfg.inferencePath, "version", imageversion.Resolve(version))
 
 	errs := make(chan error, 1)
 	go func() { errs <- server.Serve(listener) }()

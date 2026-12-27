@@ -60,6 +60,18 @@ type Provider struct {
 	heardFrom          int       // where in the buffer the first sound begins, while lastSoundAt is set
 	voicedUntil        int       // where in the buffer the last voiced chunk ended, while lastVoiceAt is set
 	soundedUntil       int       // where in the buffer the last audible chunk ended, while lastSoundAt is set
+	voiceScanned       int       // byte offset into buffer already scanned in 10 ms windows
+	roomScanned        int       // byte offset into buffer already fed to room.hear (always even)
+	quietRun           int       // consecutive windows of a possible quiet syllable after a clear voice
+	quietUntil         int       // its end in the current turn, never a new onset
+	voiceRun           int       // consecutive 10 ms windows above voice level during trailing silence
+	soundRun           int       // consecutive 10 ms windows above sound level during trailing silence
+	pendingSince       time.Time // wall time the current unconfirmed trailing sound began; zero when none
+	pendingUntil       int       // buffer end of the latest unconfirmed or quiet trailing sound (invalidates stale early/flush)
+	confirmTimer       *time.Timer
+	confirmGen         uint64
+	confirmAt          time.Time
+	lastChunkAt        time.Time // time of last audio when a device drains its backlog and then stops
 	liveFrom           int       // where in the buffer the live turn begins, while there is one
 	endRequested       bool      // the client ended the audio: the buffer is a turn whatever it holds
 	wake               *wakeTurn // the wake turn being spoken (StartWake)

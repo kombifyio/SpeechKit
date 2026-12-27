@@ -36,9 +36,11 @@ func wireDictationStream(cfg *config.Config, app *App) {
 		ticketTTL = 0
 	}
 	manager, err := wssession.NewSessionManager(wssession.Options{
-		TicketTTL:              ticketTTL,
-		MaxGlobalSessions:      streamCfg.MaxGlobalSessions,
-		MaxPerIdentitySessions: streamCfg.MaxPerIdentitySessions,
+		TicketTTL: ticketTTL,
+		// Prepared tickets consume no STT capacity until the socket attaches.
+		MaxPreparedPerIdentitySessions: max(1, streamCfg.MaxPerIdentitySessions),
+		MaxGlobalSessions:              streamCfg.MaxGlobalSessions,
+		MaxPerIdentitySessions:         streamCfg.MaxPerIdentitySessions,
 	})
 	if err != nil {
 		app.Health.SetReadyWithOptions("mode.dictation_stream", StatusUnavailable, err.Error(), ComponentOptions{

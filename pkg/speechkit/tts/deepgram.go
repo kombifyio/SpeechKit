@@ -13,19 +13,19 @@ import (
 	"strings"
 	"time"
 
+	"github.com/kombifyio/SpeechKit/pkg/speechkit/internal/auravoice"
 	"github.com/kombifyio/SpeechKit/pkg/speechkit/netsec"
 	"github.com/kombifyio/SpeechKit/pkg/speechkit/provideropts"
 )
 
 const (
-	deepgramTTSBaseURL        = "https://api.eu.deepgram.com" // EU host, beside the hosted server
-	deepgramTTSPath           = "v1/speak"
-	deepgramTTSDefaultModel   = "aura-2-thalia-en"
-	deepgramTTSDefaultDEModel = "aura-2-viktoria-de"
-	deepgramTTSSampleRate     = 24000
-	deepgramTTSMaxChars       = 1900 // Aura REST hard limit is 2000 chars/request; stay under.
-	deepgramTTSMaxAudio       = 64 << 20
-	deepgramStreamFrameBytes  = 8192 // the live output's frame size (cascaded ChunkAudio)
+	deepgramTTSBaseURL       = "https://api.eu.deepgram.com" // EU host, beside the hosted server
+	deepgramTTSPath          = "v1/speak"
+	deepgramTTSDefaultModel  = "aura-2-thalia-en"
+	deepgramTTSSampleRate    = 24000
+	deepgramTTSMaxChars      = 1900 // Aura REST hard limit is 2000 chars/request; stay under.
+	deepgramTTSMaxAudio      = 64 << 20
+	deepgramStreamFrameBytes = 8192 // the live output's frame size (cascaded ChunkAudio)
 )
 
 // Deepgram implements Provider using the Deepgram Aura-2 text-to-speech REST
@@ -49,7 +49,11 @@ type Deepgram struct {
 // DeepgramOpts configures the Deepgram Aura TTS provider.
 type DeepgramOpts struct {
 	APIKey string
-	Model  string // Aura-2 voice id, e.g. "aura-2-thalia-en"; empty => locale default
+	// Model is the Aura-2 voice id of the configured voice, e.g.
+	// "aura-2-thalia-en". It reads its own language and requests without one;
+	// every other language is read by Aura-2's own voice of that language, of
+	// the same gender. Empty means the default voice of each language.
+	Model string
 }
 
 // NewDeepgram creates a Deepgram Aura TTS provider.
@@ -70,22 +74,27 @@ func (d *Deepgram) Name() string { return "deepgram" }
 // Kind reports [ProviderKindDirectProvider]: Deepgram's own API.
 func (d *Deepgram) Kind() ProviderKind { return ProviderKindDirectProvider }
 
-// resolveModel picks the Aura voice/model for a request: an explicit per-request
-// Voice override wins, then the provider's configured model, then a locale
-// default (German locales map to a German Aura voice, everything else to the
-// English default).
-func (d *Deepgram) resolveModel(opts SynthesizeOpts) string {
-	if v := strings.TrimSpace(opts.Voice); v != "" {
-		return v
-	}
+// resolve layers the options of one request and picks its voice: a voice the
+// request names wins, else the voice that reads the requested language.
+// Flux voices read English only, so one named for another language gives way to
+// that language's Aura-2 voice.
+func (d *Deepgram) resolve(opts SynthesizeOpts) (voice string, resolved ResolvedSynthesizeOptions, err error) {
+	overrides := provideropts.Values{}
 	if d.model != "" {
-		return d.model
+		overrides[provideropts.OptionVoice] = d.model
 	}
-	locale := strings.ToLower(strings.TrimSpace(opts.Locale))
-	if strings.HasPrefix(locale, "de") {
-		return deepgramTTSDefaultDEModel
+	resolved = ResolveSynthesizeOptions("deepgram", "tts.deepgram.aura-2", opts, provideropts.Values{
+		provideropts.OptionAudioFormat: "mp3",
+	}, overrides)
+	voice = firstNonEmptyTTS(resolved.Voice, deepgramTTSDefaultModel)
+	if strings.TrimSpace(opts.Voice) != "" && (!IsDeepgramFluxVoice(voice) || deepgramLocaleIsEnglish(resolved.Locale)) {
+		return voice, resolved, nil
 	}
-	return deepgramTTSDefaultModel
+	voice, ok := auravoice.Speaking(resolved.Locale, voice)
+	if !ok {
+		return "", resolved, fmt.Errorf("deepgram tts: %q: %w", resolved.Locale, ErrLanguageUnsupported)
+	}
+	return voice, resolved, nil
 }
 
 // speakParams maps a generic output format to Deepgram /v1/speak query params
@@ -118,13 +127,14 @@ func speakParams(model, format string) (url.Values, string) {
 	}
 }
 
-// Synthesize renders text with Aura. The voice is the resolved Voice option,
-// else the configured Model, else a locale default (German locales get a
-// German voice); Format selects mp3 (default), wav, pcm/linear16 or opus, all
-// at 24 kHz. Text beyond the Aura per-request limit is split on sentence
+// Synthesize renders text with Aura. The voice is the one the request names,
+// else the configured Model where it speaks the requested language, else that
+// language's own voice; Format selects mp3 (default), wav, pcm/linear16 or
+// opus, all at 24 kHz. Text beyond the Aura per-request limit is split on sentence
 // boundaries and the chunks joined; multi-chunk WAV is fetched as PCM and
 // re-wrapped in one header. It fails on empty text, a missing API key, an
-// endpoint that fails validation, a transport error, or a non-200 response.
+// endpoint that fails validation, a transport error, a non-200 response, or
+// with [ErrLanguageUnsupported] when no Aura voice speaks the language.
 func (d *Deepgram) Synthesize(ctx context.Context, text string, opts SynthesizeOpts) (*Result, error) {
 	text = strings.TrimSpace(text)
 	if text == "" {
@@ -134,22 +144,12 @@ func (d *Deepgram) Synthesize(ctx context.Context, text string, opts SynthesizeO
 		return nil, fmt.Errorf("deepgram tts: no API key configured")
 	}
 
-	providerOverrides := provideropts.Values{}
-	if strings.TrimSpace(d.model) != "" {
-		providerOverrides[provideropts.OptionVoice] = strings.TrimSpace(d.model)
+	model, resolved, err := d.resolve(opts)
+	if err != nil {
+		return nil, err
 	}
-	resolved := ResolveSynthesizeOptions("deepgram", "tts.deepgram.aura-2", opts, provideropts.Values{
-		provideropts.OptionAudioFormat: "mp3",
-	}, providerOverrides)
-
-	model := d.resolveModel(SynthesizeOpts{Locale: resolved.Locale, Voice: resolved.Voice})
 	if IsDeepgramFluxVoice(model) {
-		if deepgramLocaleIsEnglish(resolved.Locale) {
-			return d.synthesizeFlux(ctx, model, text, resolved)
-		}
-		// Flux TTS voices are English-only; any other locale keeps its
-		// Aura-2 voice rather than reading German text in an English voice.
-		model = deepgramLocaleAuraVoice(resolved.Locale)
+		return d.synthesizeFlux(ctx, model, text, resolved)
 	}
 	_, actualFormat := speakParams(model, resolved.Format)
 	chunks := splitForDeepgramTTS(text, deepgramTTSMaxChars)
@@ -259,14 +259,6 @@ func deepgramLocaleIsEnglish(locale string) bool {
 	return locale == "" || locale == "en" || strings.HasPrefix(locale, "en-") || strings.HasPrefix(locale, "en_")
 }
 
-// deepgramLocaleAuraVoice returns the Aura-2 voice for a non-English locale.
-func deepgramLocaleAuraVoice(locale string) string {
-	if strings.HasPrefix(strings.ToLower(strings.TrimSpace(locale)), "de") {
-		return deepgramTTSDefaultDEModel
-	}
-	return deepgramTTSDefaultModel
-}
-
 // buildSpeakEndpoint resolves the /v1/speak request URL for a model + output
 // format, applying the provider's endpoint validation.
 func (d *Deepgram) buildSpeakEndpoint(model, format string) (string, error) {
@@ -322,26 +314,16 @@ func (d *Deepgram) speak(ctx context.Context, endpoint, text string) (*http.Resp
 
 // SynthesizePCMStream implements [PCMStreamer]: Aura streams raw 16-bit PCM at
 // its native 24 kHz while it renders, so playback can start after the first
-// bytes instead of the whole clip. Another rate, an empty text, a missing key
-// and the English Flux voices (a socket protocol of their own) are not streamed.
+// bytes instead of the whole clip. Another rate, an empty text, a missing key,
+// a language without an Aura voice and the English Flux voices (a socket protocol of their own) are not streamed.
 func (d *Deepgram) SynthesizePCMStream(ctx context.Context, text string, opts SynthesizeOpts, sampleRate int, emit func(pcm []byte) error) (bool, error) {
 	text = strings.TrimSpace(text)
 	if text == "" || d.apiKey == "" || sampleRate != deepgramTTSSampleRate || emit == nil {
 		return false, nil
 	}
-	providerOverrides := provideropts.Values{}
-	if strings.TrimSpace(d.model) != "" {
-		providerOverrides[provideropts.OptionVoice] = strings.TrimSpace(d.model)
-	}
-	resolved := ResolveSynthesizeOptions("deepgram", "tts.deepgram.aura-2", opts, provideropts.Values{
-		provideropts.OptionAudioFormat: "mp3",
-	}, providerOverrides)
-	model := d.resolveModel(SynthesizeOpts{Locale: resolved.Locale, Voice: resolved.Voice})
-	if IsDeepgramFluxVoice(model) {
-		if deepgramLocaleIsEnglish(resolved.Locale) {
-			return false, nil
-		}
-		model = deepgramLocaleAuraVoice(resolved.Locale)
+	model, _, err := d.resolve(opts)
+	if err != nil || IsDeepgramFluxVoice(model) {
+		return false, nil //nolint:nilerr // left to Synthesize, which reports the language or moves on to the next provider
 	}
 	endpoint, err := d.buildSpeakEndpoint(model, "pcm")
 	if err != nil {

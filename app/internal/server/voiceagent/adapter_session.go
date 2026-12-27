@@ -163,6 +163,30 @@ func (a *Adapter) resolvePersonaConfig(start *StartFrame, personaFromPref bool) 
 	return cfg, err
 }
 
+func (a *Adapter) mediaOnly() bool {
+	return a.Session != nil && a.Session.Owner.VoiceInDoubt
+}
+
+// standaloneProvider only considers locally configured voice routes. A
+// personal agent, a private endpoint or a provider requiring extra recording
+// consent cannot be the fallback. The EU qualification still runs afterwards.
+func (a *Adapter) standaloneProvider() string {
+	for _, raw := range []string{a.DefaultProvider, a.FailoverProvider, a.SecondFailover, "deepgram", "openai", "gemini", "gpt-live", "xai", "cascaded"} {
+		if name := normalizeProviderName(raw); standaloneVoiceProvider(name) && a.Providers[name] != nil {
+			return name
+		}
+	}
+	return ""
+}
+
+func standaloneVoiceProvider(name string) bool {
+	switch name {
+	case "gemini", "openai", "gpt-live", "xai", "deepgram", "cascaded":
+		return true
+	}
+	return false
+}
+
 // selectProvider resolves the client-requested provider name (or the server
 // default when empty) to a fresh provider instance. Returns the resolved name
 // so the caller can normalise the StartFrame for downstream resolution.
@@ -201,7 +225,11 @@ var euVoiceOrder = []string{"gemini", "deepgram"}
 
 // euQualified reports whether provider runs its sessions inside the EU.
 func (a *Adapter) euQualified(provider string) bool {
-	qualifier, ok := a.Providers[normalizeProviderName(provider)].(EUQualifier)
+	name := normalizeProviderName(provider)
+	if a.mediaOnly() && !standaloneVoiceProvider(name) {
+		return false
+	}
+	qualifier, ok := a.Providers[name].(EUQualifier)
 	return ok && qualifier.EUQualified()
 }
 

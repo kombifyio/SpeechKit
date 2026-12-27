@@ -30,9 +30,14 @@ func ensureStore(cfg *config.Config, app *App) error {
 	if backend == "" {
 		backend = "sqlite"
 	}
+	contentDir := strings.TrimSpace(os.Getenv("SPEECHKIT_DATA_ROOT"))
+	if contentDir == "" {
+		contentDir = strings.TrimSpace(cfg.Store.DataRoot)
+	}
 	storeCfg := store.StoreConfig{
 		Backend:                     backend,
 		SQLitePath:                  cfg.Store.SQLitePath,
+		ContentDir:                  contentDir,
 		PostgresDSN:                 cfg.Store.PostgresDSN,
 		VoiceTurnCustodyProof:       os.Getenv("SPEECHKIT_VOICE_TURN_CUSTODY_PROOF"),
 		VoiceTurnAdmission:          os.Getenv("SPEECHKIT_VOICE_TURN_ADMISSION"),
@@ -44,6 +49,7 @@ func ensureStore(cfg *config.Config, app *App) error {
 		VoiceTurnRoute:              os.Getenv("SPEECHKIT_VOICE_TURN_PARTICIPANT_ROUTE"),
 		VoiceTurnSubjectReference:   store.SubjectReference,
 		PostgresRuntimeRole:         cfg.Store.PostgresRuntimeRole,
+		PostgresEnforceDBContext:    cfg.Store.PostgresEnforceDBContext,
 		SaveAudio:                   cfg.Store.SaveAudio,
 		AudioRetentionDays:          cfg.Store.AudioRetentionDays,
 		MaxAudioStorageMB:           cfg.Store.MaxAudioStorageMB,

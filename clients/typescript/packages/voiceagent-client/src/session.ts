@@ -71,6 +71,8 @@ export interface SessionOptions {
   readyTimeoutMs?: number;
   /** Maximum queued outbound bytes, including the next frame; defaults to 64,000, capped at 960,000. */
   maxOutboundBytes?: number;
+  /** Isolated sessions never carry chat instructions or host-side capabilities. */
+  mediaOnly?: boolean;
   /** Initial frame sent on `open`. */
   start: Omit<StartFrame, "type">;
   hooks?: SessionHooks;
@@ -92,6 +94,7 @@ export class VoiceAgentSession {
   private readonly hooks: SessionHooks;
   private readonly tools: Record<string, ToolHandler>;
   private readonly start: Omit<StartFrame, "type">;
+  private readonly mediaOnly: boolean;
   private opened = false;
   private terminal = false;
   private listening = false;
@@ -142,8 +145,15 @@ export class VoiceAgentSession {
   constructor(socket: WireSocket, options: SessionOptions) {
     this.socket = socket;
     this.hooks = options.hooks ?? {};
-    this.tools = options.tools ?? {};
-    this.start = options.start;
+    this.mediaOnly = options.mediaOnly === true;
+    this.tools = this.mediaOnly ? {} : (options.tools ?? {});
+    this.start = this.mediaOnly
+      ? {
+          ...(options.start.locale ? { locale: options.start.locale } : {}),
+          ...(options.start.media_transport ? { media_transport: options.start.media_transport } : {}),
+          ...(options.start.wake ? { wake: options.start.wake } : {}),
+        }
+      : options.start;
     this.signal = options.signal;
     this.readyTimeoutMs = positiveLimit(options.readyTimeoutMs, 20_000);
     this.maxOutboundBytes = positiveLimit(options.maxOutboundBytes, MAX_OUTBOUND_BYTES, 960_000);
@@ -288,6 +298,7 @@ export class VoiceAgentSession {
   }
 
   private sendFrame(frame: ClientFrame): void {
+    if (this.mediaOnly && ["tool_response", "advance_step", "conversation_mode"].includes(frame.type)) return;
     if (this.terminal) return;
     let text: string;
     try {
@@ -401,10 +412,14 @@ export class VoiceAgentSession {
         this.hooks.onAgentTranscript?.(frame.text, frame.done === true);
         return;
       case "tool_call":
+        if (this.mediaOnly) return;
         this.hooks.onToolCall?.(frame);
         await this.dispatchTool(frame);
         return;
       case "event":
+        // One-shot hosts need the turn boundary and expects_reply to close
+        // or keep listening. Other generic events can carry private actions.
+        if (this.mediaOnly && frame.event_type !== "turn_end") return;
         this.hooks.onEvent?.(frame);
         return;
       case "error":

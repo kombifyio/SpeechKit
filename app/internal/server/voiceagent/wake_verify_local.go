@@ -168,6 +168,9 @@ func (v *localWakeVerifier) verifyLocal(ctx context.Context, pcm []byte, phrase 
 	if res == nil {
 		return WakeVerdict{}, errors.New("voiceagent: empty local wake transcription")
 	}
-	return matchWake(id, wakeRule{cores: spec.Cores, codes: spec.Codes, heard: spec.Heard, weak: spec.Weak,
-		codeMinLetters: wakeLocalCodeMinLetters, singleWordCodes: true}, res), nil
+	// The owner's own spellings widen a phrase the local rule knows; a phrase
+	// without one (a custom phrase) still goes to the cloud verifier, which
+	// reads the same calibration from ctx.
+	return matchWake(id, personalWakeFrom(ctx).extend(wakeRule{cores: spec.Cores, codes: spec.Codes, heard: spec.Heard, weak: spec.Weak,
+		codeMinLetters: wakeLocalCodeMinLetters, singleWordCodes: true}), res), nil
 }

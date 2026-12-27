@@ -15,6 +15,7 @@ import (
 	"github.com/kombifyio/SpeechKit/app/internal/config"
 	internalcustomize "github.com/kombifyio/SpeechKit/app/internal/customize"
 	vsserver "github.com/kombifyio/SpeechKit/app/internal/server/voiceagent"
+	"github.com/kombifyio/SpeechKit/app/internal/store"
 	speechcustomize "github.com/kombifyio/SpeechKit/pkg/speechkit/customize"
 	"github.com/kombifyio/SpeechKit/pkg/speechkit/netsec"
 	"github.com/kombifyio/SpeechKit/pkg/speechkit/provideropts"
@@ -164,6 +165,7 @@ func buildVoiceAgentHandler(ctx context.Context, cfg *config.Config, app *App) (
 		RegisteredAgentSigningSecret: func() string { return os.Getenv("KOMBIFY_A2A_DELEGATION_SIGNING_SECRET") },
 		NativeConsentReader:          buildNativeVoiceConsentReader(),
 		WakeVerifier:                 buildWakeVerifier(ctx, cfg),
+		PersonalWake:                 personalWakeLookup(app),
 		Vocabulary:                   buildVoiceAgentVocabulary(cfg, app),
 		NoticeTTS:                    buildVoiceNoticeTTS(app),
 	})
@@ -194,7 +196,7 @@ func buildVoiceNoticeTTS(app *App) vsserver.CascadedTTS {
 // owner's own words, narrowed by the signed vocabulary preference.
 func buildVoiceAgentVocabulary(cfg *config.Config, app *App) vsserver.VocabularyResolver {
 	active := append([]string(nil), cfg.Customization.ActiveTemplateIDs...)
-	return func(ctx context.Context, userID, orgID string, prefs vsserver.VoicePrefs, locale string) vsserver.SessionVocabulary {
+	return func(ctx context.Context, userID, orgID string, prefs vsserver.VoicePrefs, locale string) (vsserver.SessionVocabulary, error) {
 		scope := speechstorage.ScopeFromContext(ctx)
 		scope.UserID, scope.TenantID = userID, orgID
 		ctx = speechstorage.WithScope(ctx, scope)
@@ -211,8 +213,12 @@ func buildVoiceAgentVocabulary(cfg *config.Config, app *App) vsserver.Vocabulary
 			ActiveTemplateIDs: active,
 		})
 		if err != nil {
-			slog.Debug("voiceagent: resolve vocabulary failed", "err", err)
-			return vsserver.SessionVocabulary{}
+			if store.IsDBContextError(err) {
+				slog.Warn("voiceagent: resolve vocabulary rejected by database context", "db_context_error", true, "err", err)
+				return vsserver.SessionVocabulary{}, err
+			}
+			slog.Warn("voiceagent: resolve vocabulary failed", "err", err)
+			return vsserver.SessionVocabulary{}, nil
 		}
 		var normalize func(string) string
 		if resolved.Applier != nil && len(resolved.Replacements) > 0 {
@@ -230,7 +236,7 @@ func buildVoiceAgentVocabulary(cfg *config.Config, app *App) vsserver.Vocabulary
 			Prompt:    resolved.Prompt,
 			Hint:      resolved.VoiceAgentHint,
 			Normalize: normalize,
-		}
+		}, nil
 	}
 }
 

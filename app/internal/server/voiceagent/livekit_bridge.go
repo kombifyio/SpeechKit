@@ -222,16 +222,23 @@ func (b *liveKitMediaBridge) SendAudio(data []byte) error {
 		return nil
 	}
 	b.mu.Lock()
-	closed := b.closed
+	defer b.mu.Unlock()
 	output := b.output
-	b.mu.Unlock()
-	if closed {
+	if b.closed {
 		return errors.New("voiceagent: LiveKit media bridge is closed")
 	}
 	if output == nil {
 		return errors.New("voiceagent: LiveKit output track is not ready")
 	}
 	return output.WriteSample(sample)
+}
+
+func (b *liveKitMediaBridge) ClearQueue() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.output != nil {
+		b.output.ClearQueue()
+	}
 }
 
 func (b *liveKitMediaBridge) Close() error {

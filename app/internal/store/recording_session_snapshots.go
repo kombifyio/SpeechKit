@@ -20,13 +20,6 @@ var _ RecordingSessionSnapshotStore = (*PostgresStore)(nil)
 // records it against the session. Snapshots are captured locally and stay
 // local: the file never leaves the machine through this package.
 func (s *sqlStore) SaveRecordingSessionSnapshot(ctx context.Context, sessionID int64, input RecordingSessionSnapshotInput) (*RecordingSessionSnapshot, error) {
-	scopes, err := s.scopes(ctx)
-	if err != nil {
-		return nil, err
-	}
-	if err := s.ensureRecordingSessionInScope(ctx, sessionID, scopes.own); err != nil {
-		return nil, err
-	}
 	if len(input.Data) == 0 {
 		return nil, fmt.Errorf("save recording session snapshot: empty image")
 	}
@@ -36,6 +29,21 @@ func (s *sqlStore) SaveRecordingSessionSnapshot(ctx context.Context, sessionID i
 	}
 	if input.CapturedMs < 0 {
 		input.CapturedMs = 0
+	}
+	var scopes scopeSet
+	if err := s.withQuery(ctx, true, func(q sqlExecutor) error {
+		var found bool
+		var err error
+		scopes, found, err = s.readScopesIn(ctx, q)
+		if err != nil {
+			return err
+		}
+		if !found {
+			return sql.ErrNoRows
+		}
+		return s.ensureRecordingSessionInScopeIn(ctx, q, scopes, sessionID)
+	}); err != nil {
+		return nil, err
 	}
 	if err := os.MkdirAll(s.snapshotDir, 0o700); err != nil {
 		return nil, fmt.Errorf("create snapshot dir: %w", err)
@@ -57,69 +65,87 @@ func (s *sqlStore) SaveRecordingSessionSnapshot(ctx context.Context, sessionID i
 		Note:       strings.TrimSpace(input.Note),
 		CreatedAt:  time.Now().UTC(),
 	}
-	id, err := s.dialect.insertReturningID(ctx, s.db,
-		`INSERT INTO recording_session_snapshots
-			(session_id, captured_ms, path, mime_type, size_bytes, width, height, monitor, note, created_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		snapshot.SessionID,
-		snapshot.CapturedMs,
-		snapshot.Path,
-		snapshot.MimeType,
-		snapshot.SizeBytes,
-		snapshot.Width,
-		snapshot.Height,
-		snapshot.Monitor,
-		snapshot.Note,
-		s.dialect.timeArg(snapshot.CreatedAt),
-	)
+	err := s.withTx(ctx, nil, func(tx *sql.Tx) error {
+		id, err := s.dialect.insertReturningID(ctx, tx,
+			`INSERT INTO recording_session_snapshots
+				(session_id, captured_ms, path, mime_type, size_bytes, width, height, monitor, note, created_at)
+			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			snapshot.SessionID,
+			snapshot.CapturedMs,
+			snapshot.Path,
+			snapshot.MimeType,
+			snapshot.SizeBytes,
+			snapshot.Width,
+			snapshot.Height,
+			snapshot.Monitor,
+			snapshot.Note,
+			s.dialect.timeArg(snapshot.CreatedAt),
+		)
+		if err != nil {
+			return fmt.Errorf("save recording session snapshot: %w", err)
+		}
+		snapshot.ID = id
+		inScope, scopeArgs := scopes.where("scope_id")
+		_, _ = tx.ExecContext(ctx, s.dialect.rebind(fmt.Sprintf(
+			`UPDATE recording_sessions SET updated_at = %s WHERE id = ? AND `, s.dialect.now())+inScope),
+			scopedArgs(scopeArgs, sessionID)...,
+		)
+		return nil
+	})
 	if err != nil {
 		_ = os.Remove(path)
-		return nil, fmt.Errorf("save recording session snapshot: %w", err)
+		return nil, err
 	}
-	snapshot.ID = id
-	inScope, scopeArgs := scopes.where("scope_id")
-	_, _ = s.db.ExecContext(ctx, s.dialect.rebind(fmt.Sprintf(
-		`UPDATE recording_sessions SET updated_at = %s WHERE id = ? AND `, s.dialect.now())+inScope),
-		scopedArgs(scopeArgs, sessionID)...,
-	)
 	return &snapshot, nil
 }
 
 // GetRecordingSessionSnapshot returns one snapshot, path included, so callers
 // can serve the image file. Missing snapshots return sql.ErrNoRows.
 func (s *sqlStore) GetRecordingSessionSnapshot(ctx context.Context, id int64) (*RecordingSessionSnapshot, error) {
-	scopes, err := s.scopes(ctx)
-	if err != nil {
-		return nil, err
-	}
-	inScope, scopeArgs := scopes.where("rs.scope_id")
-	row := s.db.QueryRowContext(ctx, s.dialect.rebind(
-		recordingSessionSnapshotSelectSQL+`
-		 WHERE rss.id = ? AND `+inScope), scopedArgs(scopeArgs, id)...)
-	snapshot, err := scanRecordingSessionSnapshot(row)
-	if err != nil {
-		return nil, err
-	}
-	return snapshot, nil
+	var snapshot *RecordingSessionSnapshot
+	err := s.withQuery(ctx, true, func(q sqlExecutor) error {
+		scopes, found, err := s.readScopesIn(ctx, q)
+		if err != nil {
+			return err
+		}
+		if !found {
+			return sql.ErrNoRows
+		}
+		inScope, scopeArgs := scopes.where("rs.scope_id")
+		row := q.QueryRowContext(ctx, s.dialect.rebind(
+			recordingSessionSnapshotSelectSQL+`
+			 WHERE rss.id = ? AND `+inScope), scopedArgs(scopeArgs, id)...)
+		snapshot, err = scanRecordingSessionSnapshot(row)
+		return err
+	})
+	return snapshot, err
 }
 
 // ListRecordingSessionSnapshots returns the session's snapshots in timeline
 // order.
 func (s *sqlStore) ListRecordingSessionSnapshots(ctx context.Context, sessionID int64) ([]RecordingSessionSnapshot, error) {
-	scopes, err := s.scopes(ctx)
-	if err != nil {
-		return nil, err
-	}
-	if err := s.ensureRecordingSessionInScope(ctx, sessionID, scopes.own); err != nil {
-		return nil, err
-	}
-	return s.loadRecordingSessionSnapshots(ctx, sessionID)
+	var out []RecordingSessionSnapshot
+	err := s.withQuery(ctx, true, func(q sqlExecutor) error {
+		scopes, found, err := s.readScopesIn(ctx, q)
+		if err != nil {
+			return err
+		}
+		if !found {
+			return sql.ErrNoRows
+		}
+		if err := s.ensureRecordingSessionInScopeIn(ctx, q, scopes, sessionID); err != nil {
+			return err
+		}
+		out, err = s.loadRecordingSessionSnapshotsIn(ctx, q, sessionID)
+		return err
+	})
+	return out, err
 }
 
-// loadRecordingSessionSnapshots reads snapshots for a session the caller has
+// loadRecordingSessionSnapshotsIn reads snapshots for a session the caller has
 // already established access to.
-func (s *sqlStore) loadRecordingSessionSnapshots(ctx context.Context, sessionID int64) ([]RecordingSessionSnapshot, error) {
-	rows, err := s.db.QueryContext(ctx, s.dialect.rebind(
+func (s *sqlStore) loadRecordingSessionSnapshotsIn(ctx context.Context, q sqlExecutor, sessionID int64) ([]RecordingSessionSnapshot, error) {
+	rows, err := q.QueryContext(ctx, s.dialect.rebind(
 		recordingSessionSnapshotSelectSQL+`
 		 WHERE rss.session_id = ?
 		 ORDER BY rss.captured_ms ASC, rss.id ASC`), sessionID)
@@ -140,25 +166,34 @@ func (s *sqlStore) loadRecordingSessionSnapshots(ctx context.Context, sessionID 
 
 // DeleteRecordingSessionSnapshot removes the row and its image file.
 func (s *sqlStore) DeleteRecordingSessionSnapshot(ctx context.Context, id int64) error {
-	scopes, err := s.scopes(ctx)
+	var path string
+	err := s.withTx(ctx, nil, func(tx *sql.Tx) error {
+		scopes, found, err := s.readScopesIn(ctx, tx)
+		if err != nil {
+			return err
+		}
+		if !found {
+			return sql.ErrNoRows
+		}
+		inScope, scopeArgs := scopes.where("rs.scope_id")
+		err = tx.QueryRowContext(ctx, s.dialect.rebind(
+			`SELECT rss.path FROM recording_session_snapshots rss
+			 JOIN recording_sessions rs ON rs.id = rss.session_id
+			 WHERE rss.id = ? AND `+inScope), scopedArgs(scopeArgs, id)...).Scan(&path)
+		if errors.Is(err, sql.ErrNoRows) {
+			return sql.ErrNoRows
+		}
+		if err != nil {
+			return fmt.Errorf("delete recording session snapshot: %w", err)
+		}
+		if _, err := tx.ExecContext(ctx, s.dialect.rebind(
+			`DELETE FROM recording_session_snapshots WHERE id = ?`), id); err != nil {
+			return fmt.Errorf("delete recording session snapshot: %w", err)
+		}
+		return nil
+	})
 	if err != nil {
 		return err
-	}
-	inScope, scopeArgs := scopes.where("rs.scope_id")
-	var path string
-	err = s.db.QueryRowContext(ctx, s.dialect.rebind(
-		`SELECT rss.path FROM recording_session_snapshots rss
-		 JOIN recording_sessions rs ON rs.id = rss.session_id
-		 WHERE rss.id = ? AND `+inScope), scopedArgs(scopeArgs, id)...).Scan(&path)
-	if errors.Is(err, sql.ErrNoRows) {
-		return sql.ErrNoRows
-	}
-	if err != nil {
-		return fmt.Errorf("delete recording session snapshot: %w", err)
-	}
-	if _, err := s.db.ExecContext(ctx, s.dialect.rebind(
-		`DELETE FROM recording_session_snapshots WHERE id = ?`), id); err != nil {
-		return fmt.Errorf("delete recording session snapshot: %w", err)
 	}
 	s.removeSnapshotFiles(ctx, []string{path})
 	return nil
@@ -198,7 +233,11 @@ func scanRecordingSessionSnapshot(row recordingSessionSnapshotRow) (*RecordingSe
 // (or the retention sweep) would orphan, so the caller can remove the files
 // after the rows cascade away.
 func (s *sqlStore) snapshotFilesForSessionDelete(ctx context.Context, where string, args ...any) []string {
-	rows, err := s.db.QueryContext(ctx, s.dialect.rebind(
+	return s.snapshotFilesForSessionDeleteIn(ctx, s.db, where, args...)
+}
+
+func (s *sqlStore) snapshotFilesForSessionDeleteIn(ctx context.Context, q sqlExecutor, where string, args ...any) []string {
+	rows, err := q.QueryContext(ctx, s.dialect.rebind(
 		`SELECT rss.path FROM recording_session_snapshots rss
 		 JOIN recording_sessions rs ON rs.id = rss.session_id
 		 WHERE `+where), args...)

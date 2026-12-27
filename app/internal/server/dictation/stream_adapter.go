@@ -17,6 +17,7 @@ import (
 	"github.com/coder/websocket"
 	internalcustomize "github.com/kombifyio/SpeechKit/app/internal/customize"
 	"github.com/kombifyio/SpeechKit/app/internal/server/wssession"
+	"github.com/kombifyio/SpeechKit/app/internal/store"
 	"github.com/kombifyio/SpeechKit/pkg/speechkit"
 	speechcustomize "github.com/kombifyio/SpeechKit/pkg/speechkit/customize"
 	"github.com/kombifyio/SpeechKit/pkg/speechkit/speaker"
@@ -68,22 +69,13 @@ type StreamAdapter struct {
 	// one the recording started with, so a long recording can continue under
 	// a later window. It mirrors the Voice Agent adapter's seam.
 	SetVoiceBudgetRenewer func(func(wssession.VoiceBudget) error)
-	// budgetMu guards the reserved Voice window below. The renewer runs on the
-	// HTTP request goroutine that answers POST .../renew, while the recording
-	// reads the deadline on its own goroutine, so the window is handed over
-	// under this lock rather than shared.
-	budgetMu sync.Mutex
-	// budgetTimer ends the current reserved window. A renewal replaces it.
-	budgetTimer *time.Timer
 
 	writeMu sync.Mutex
 	closed  bool
 	idle    *wssession.IdleWatchdog
 
-	// audioBudget is the remaining PCM-byte budget derived from
-	// MaxStreamAudio and the active segment's format. Guarded by the read
-	// pump (single goroutine).
-	audioBytesSent int64
+	// Account for each segment in its own PCM format. Only readPump writes it.
+	audioDuration time.Duration
 }
 
 // streamSegment tracks one active provider stream.
@@ -159,63 +151,37 @@ func (a *StreamAdapter) Run(parent context.Context) {
 		maxDuration = maxTimer.C
 	}
 
-	// The reserved Voice window bounds this recording. The renewer lets the
-	// edge move the deadline forward when a fresh reservation replaces it;
-	// without a renewal the recording ends when the window closes, so a
-	// recording never runs outside the quota the edge granted.
-	//
-	// The window is shared under budgetMu: the renewer runs on the HTTP
-	// request goroutine that answers POST .../renew, while the recording
-	// watches the deadline on its own goroutine. The recording watches a
-	// channel that only the timer closes, so a renewal can replace the
-	// deadline without the recording ever seeing a half-written state.
+	// Use the conversation deadline for dictation too. A missing renewal
+	// starts a single grace window, even if the hold lapsed before attach.
 	var budgetExpired <-chan struct{}
-	if a.Session != nil && a.Session.VoiceBudget.ReservationID != "" {
-		deadline := time.Unix(a.Session.VoiceBudget.ExpiresAt, 0)
-		if !deadline.After(time.Now()) {
-			// The window is already closed. End the recording before it
-			// admits any media.
-			a.sendJSON(ctx, StreamSessionEndFrame{Type: StreamMsgSessionEnd, Reason: StreamEndReasonVoiceBudget})
-			return
+	if a.Session != nil && (a.Session.VoiceBudget.ReservationID != "" || a.Session.VoiceBudget.Grace) {
+		admission := a.Session.VoiceBudget
+		if a.Session.Owner.VoiceInDoubt {
+			admission = wssession.GraceBudget(time.Now())
+			if a.MaxStreamAudio <= 0 || a.MaxStreamAudio > wssession.SoftQuotaGrace {
+				a.MaxStreamAudio = wssession.SoftQuotaGrace
+			}
+			defer func() {
+				slog.Info("voice.platform_usage", "workload", "stream_dictation", "audio_ms", a.audioDuration.Milliseconds())
+			}()
 		}
-		// expiry is closed by the timer that owns the current deadline.
 		expiry := make(chan struct{})
 		budgetExpired = expiry
-		// arm re-arms the timer for the current deadline. It runs on the
-		// renewer's goroutine, so it takes the same lock as the teardown.
-		// A timer that already fired cannot be stopped, so the channel is
-		// closed exactly once and never twice.
-		var expireOnce sync.Once
-		arm := func(until time.Duration) {
-			a.budgetMu.Lock()
-			defer a.budgetMu.Unlock()
-			if a.budgetTimer != nil {
-				a.budgetTimer.Stop()
+		lease := wssession.NewVoiceBudgetLease(admission, func() { close(expiry) }, nil)
+		lease.MarkConnected(time.Now(), "")
+		logOverage := func(segment wssession.VoiceBudgetSegment) {
+			if !a.Session.Owner.VoiceInDoubt && segment.Budget.Grace && segment.Duration > 0 {
+				slog.Info("voice.platform_usage", "workload", "stream_dictation", "grace_ms", segment.Duration.Milliseconds())
 			}
-			a.budgetTimer = time.AfterFunc(until, func() { expireOnce.Do(func() { close(expiry) }) })
 		}
-		arm(time.Until(deadline))
-		defer func() {
-			a.budgetMu.Lock()
-			defer a.budgetMu.Unlock()
-			if a.budgetTimer != nil {
-				a.budgetTimer.Stop()
-				a.budgetTimer = nil
-			}
-		}()
-		if a.SetVoiceBudgetRenewer != nil {
+		defer func() { logOverage(lease.Finish(time.Now())) }()
+		if !a.Session.Owner.VoiceInDoubt && a.SetVoiceBudgetRenewer != nil {
 			a.SetVoiceBudgetRenewer(func(next wssession.VoiceBudget) error {
-				if next.ReservationID == "" {
-					return wssession.ErrVoiceBudgetNotRenewable
+				previous, err := lease.Renew(next, time.Now())
+				if err == nil {
+					logOverage(previous)
 				}
-				deadline := time.Unix(next.ExpiresAt, 0)
-				if !deadline.After(time.Now()) {
-					return wssession.ErrVoiceBudgetUnavailable
-				}
-				// The same expiry channel stays: the recording keeps waiting
-				// on it, and the new deadline simply re-arms the timer.
-				arm(time.Until(deadline))
-				return nil
+				return err
 			})
 			defer a.SetVoiceBudgetRenewer(nil)
 		}
@@ -421,7 +387,20 @@ func (a *StreamAdapter) startSegment(ctx context.Context, id uint64, start Strea
 		if a.Session != nil {
 			segOpts.VocabularyHints.Keyterms = mergeKeyterms(a.Session.VoiceAgentBinding.KnowledgeKeyterms, segOpts.VocabularyHints.Keyterms)
 		}
-		request, rules := a.Customization.applyCustomizationHints(segCtx, segOpts)
+		var request stt.TranscribeOpts
+		var rules []speechcustomize.Replacement
+		switch {
+		case a.Session != nil && a.Session.DictationCustomization != nil:
+			// Use the customization resolved at HTTP session mint — zero
+			// Postgres queries on the ticketed/long-lived WebSocket.
+			request, rules = a.Customization.applyCustomizationFromSnapshot(a.Session.DictationCustomization, segOpts)
+		case store.IsPostgresRuntimeStore(a.Customization.store) && store.DBContextTokenFromContext(segCtx) == "":
+			// Never fire an unauthenticated tenant query on a runtime-role
+			// Postgres store from a ticketed WebSocket; resolve templates only.
+			request, rules = a.Customization.applyCustomizationFromSnapshot(nil, segOpts)
+		default:
+			request, rules, _ = a.Customization.applyCustomizationHints(segCtx, segOpts)
+		}
 		replacements = rules
 		streamOpts = request.DictationStreamOptions(streamOpts)
 	}
@@ -572,7 +551,11 @@ func (a *StreamAdapter) receiveSegment(ctx context.Context, seg *streamSegment) 
 			} else {
 				applied := seg.applier.Apply(event.Text)
 				event.Text = applied.Text
-				if event.IsFinal {
+				if event.IsFinal && a.Customization != nil && !store.IsPostgresRuntimeStore(a.Customization.store) {
+					// Long-lived ticketed WebSockets carry no fresh per-frame
+					// database context token; skip best-effort usage counter
+					// writes on runtime-role Postgres stores so Forced RLS never
+					// sees an absent or expired token after upgrade.
 					a.Customization.recordCustomizationUsage(ctx, seg.replacements, applied.Matches, event.Language)
 				}
 			}
@@ -657,15 +640,17 @@ func (a *StreamAdapter) sessionPreferredProfile(ctx context.Context) string {
 	return preferredSTTModel(ctx, a.Session.VoicePrefs.STTModel)
 }
 
-// exceedsAudioBudget accumulates uploaded PCM bytes and reports whether the
-// session's cumulative audio budget is exhausted.
+// exceedsAudioBudget bounds cumulative PCM duration across format changes.
 func (a *StreamAdapter) exceedsAudioBudget(frameBytes, bytesPerSecond int64) bool {
 	if a.MaxStreamAudio <= 0 || bytesPerSecond <= 0 {
 		return false
 	}
-	a.audioBytesSent += frameBytes
-	budgetBytes := int64(a.MaxStreamAudio/time.Second) * bytesPerSecond
-	return a.audioBytesSent > budgetBytes
+	duration := time.Duration(frameBytes) * time.Second / time.Duration(bytesPerSecond)
+	if duration > a.MaxStreamAudio-a.audioDuration {
+		return true
+	}
+	a.audioDuration += duration
+	return false
 }
 
 // endNow tears a segment down without the finalize/drain dance (session

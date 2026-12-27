@@ -1083,6 +1083,11 @@ paths:
               schema: { $ref: '#/components/schemas/TTSSynthesizeResponse' }
         '400': { $ref: '#/components/responses/BadRequest' }
         '401': { $ref: '#/components/responses/Unauthenticated' }
+        '422':
+          description: Requested locale is not supported by any configured TTS provider (`language_unsupported`).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
         '503': { $ref: '#/components/responses/ProviderUnavailable' }
 
   /v1/tts/voices:
@@ -3801,6 +3806,9 @@ components:
         ai_session_id:
           type: string
           description: Durable agent-conversation identifier supplied when the session was minted.
+        media_only:
+          type: boolean
+          description: True for an isolated voice session without private chat, device actions, tools, or renewal. Only send media settings in the start frame.
         ws_url:
           type: string
           format: uri

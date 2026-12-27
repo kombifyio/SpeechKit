@@ -129,25 +129,26 @@ func ContainedFile(st any, path string) (string, error) {
 
 // removeManagedFile deletes a store-supplied path only when it is one of
 // this store's own files (the exact name, safepath.RemoveExact). A file that
-// is already gone is not an error. Once the file is positively gone, the
-// record a row deletion left for it (subject_erasure_pending_files, written by
-// the delete triggers in the same transaction) is dropped; a file that stays
-// keeps its record, so an erasure still sees it.
+// is already gone locally is not an error. Only a host with custody of the
+// files may drop the record a row deletion left for it. Cloud Run still
+// removes any local copy, but another replica may have its own.
 func (s *sqlStore) removeManagedFile(ctx context.Context, path string) error {
 	gone, _, err := safepath.RemoveExact(path, s.managedRemovalRoots(path)...)
 	if err != nil {
 		return err
 	}
-	if gone {
-		_, err = s.db.ExecContext(context.WithoutCancel(ctx), s.dialect.rebind(`DELETE FROM subject_erasure_pending_files WHERE kind = 'managed' AND path = ?`), path)
+	if gone && !s.subjectFilesUnavailable {
+		err = s.withQuery(context.WithoutCancel(ctx), false, func(q sqlExecutor) error {
+			_, execErr := q.ExecContext(context.WithoutCancel(ctx), s.dialect.rebind(`DELETE FROM subject_erasure_pending_files WHERE kind = 'managed' AND path = ?`), path)
+			return execErr
+		})
 	}
 	return err
 }
 
 // RemoveManagedFile removes a file a deleted row of st named, by its exact
-// name and only inside st's own directories, and drops the deletion record it
-// left once the file is positively gone (removeManagedFile). It reports
-// whether the file is gone. A store without managed files removes nothing.
+// name inside st's directories. Its result describes only the local copy,
+// never the global erasure status. A store without managed files removes nothing.
 func RemoveManagedFile(ctx context.Context, st any, path string) (bool, error) {
 	remover, ok := st.(interface {
 		removeManagedFile(context.Context, string) error

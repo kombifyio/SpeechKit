@@ -17,6 +17,7 @@ import (
 
 	"github.com/coder/websocket"
 	"github.com/kombifyio/SpeechKit/app/internal/server/middleware"
+	"github.com/kombifyio/SpeechKit/app/internal/server/wssession"
 	"github.com/kombifyio/SpeechKit/app/internal/store"
 	"github.com/kombifyio/SpeechKit/pkg/speechkit/x/voiceagent/a2a"
 )
@@ -288,6 +289,15 @@ func TestProviderReadinessTimeoutEndsAndReleasesSession(t *testing.T) {
 	}
 }
 
+type continuityUsageRecorder struct {
+	reservations []string
+}
+
+func (r *continuityUsageRecorder) Report(_ context.Context, _ string, usage VoiceUsage) error {
+	r.reservations = append(r.reservations, usage.ReservationID)
+	return nil
+}
+
 func TestVoiceContinuityMintsWithNoBudgetOrPrivateBinding(t *testing.T) {
 	manager := mustManager(t, Options{})
 	handler := &Handler{manager: manager, requireVoiceBudget: true}
@@ -317,9 +327,52 @@ func TestVoiceContinuityMintsWithNoBudgetOrPrivateBinding(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !session.Owner.VoiceInDoubt || session.AISessionID != "" || session.AgentAuthority != nil || session.ModeAuthority != nil ||
+	if !reply.MediaOnly || !session.Owner.VoiceInDoubt || session.AISessionID != "" || session.AgentAuthority != nil || session.ModeAuthority != nil ||
 		session.VoiceBudget.ReservationID != "" || manager.VerifyTicket(reply.SessionID, reply.Ticket) != nil {
 		t.Fatal("continuity did not mint an isolated, ticketed session")
+	}
+	standalone := &Adapter{
+		Session: session, DefaultProvider: "kombify-agent", FailoverProvider: "assemblyai", SecondFailover: "openai",
+		Providers: map[string]ProviderFactory{
+			"assemblyai": adaptedProviderFactory{provider: newFakeProvider()},
+			"openai":     adaptedProviderFactory{provider: newFakeProvider()},
+		},
+	}
+	if standalone.standaloneProvider() != "openai" || standalone.failoverProviderFor("gemini") != "openai" ||
+		standalone.failoverProviderFor("openai") != "" {
+		t.Fatal("standalone voice selected a provider requiring a separate grant")
+	}
+	// Connecting alone does not grant permission to disclose an owner's usage.
+	accounting := &continuityUsageRecorder{}
+	handler.usage = accounting
+	segment := VoiceUsage{SessionID: session.ID, OwnerUserID: session.Owner.UserID, OwnerOrgID: session.Owner.OrgID}
+	handler.reportSessionUsage(t.Context(), session, segment)
+	if len(accounting.reservations) != 0 {
+		t.Fatal("continuity disclosed usage without a reservation")
+	}
+	// The server owns a single grace deadline. The device sees no paid
+	// reservation to renew, and a fresh mint is needed for private authority.
+	if !session.VoiceBudget.Grace || session.VoiceBudget.ExpiresAt != session.CreatedAt.Add(wssession.SoftQuotaGrace).Unix() ||
+		reply.BudgetExpiresAt != "" || reply.SessionExpiresAt != "" {
+		t.Fatal("continuity did not get its own server-only grace window")
+	}
+	renewal := wssession.VoiceBudget{ReservationID: "refused-renewal", ExpiresAt: time.Now().Add(time.Minute).Unix()}
+	if err := manager.RenewVoiceBudget(session.ID, session.Owner, renewal); !errors.Is(err, wssession.ErrVoiceBudgetNotRenewable) {
+		t.Fatalf("continuity renewal returned %v", err)
+	}
+	if err := manager.RenewVoiceBudget(session.ID, session.Owner, wssession.GraceBudget(time.Now())); !errors.Is(err, wssession.ErrVoiceBudgetNotRenewable) {
+		t.Fatalf("continuity grace renewed: %v", err)
+	}
+	if err := manager.RenewVoiceBudget(session.ID, Identity{UserID: "different"}, wssession.GraceBudget(time.Now())); !errors.Is(err, wssession.ErrSessionOwnerMismatch) {
+		t.Fatalf("wrong owner could request grace: %v", err)
+	}
+	regular := &ManagedSession{ID: "regular-session", Owner: Identity{UserID: session.Owner.UserID, OrgID: session.Owner.OrgID}}
+	segment.SessionID = regular.ID
+	handler.reportSessionUsage(t.Context(), regular, segment)
+	segment.ReservationID = "regular-hold"
+	handler.reportSessionUsage(t.Context(), regular, segment)
+	if len(accounting.reservations) != 2 || accounting.reservations[0] != "" || accounting.reservations[1] != segment.ReservationID {
+		t.Fatal("ordinary reporting changed for an unreserved or reserved session")
 	}
 }
 

@@ -3,11 +3,12 @@ package openai
 import (
 	"encoding/base64"
 	"encoding/json"
-	"github.com/kombifyio/SpeechKit/pkg/speechkit/voiceagent/live"
 	"strings"
 	"testing"
 
+	"github.com/coder/websocket"
 	"github.com/kombifyio/SpeechKit/pkg/speechkit/provideropts"
+	"github.com/kombifyio/SpeechKit/pkg/speechkit/voiceagent/live"
 )
 
 func TestUpsampleMicPCM16Mono16to24(t *testing.T) {
@@ -158,11 +159,12 @@ func TestParseEventInputTranscriptEvents(t *testing.T) {
 	final, swallow, err := p.parseEvent(mustMarshal(t, map[string]any{
 		"type":       "conversation.item.input_audio_transcription.completed",
 		"transcript": "Hallo",
+		"item_id":    "input-1",
 	}))
 	if err != nil || swallow {
 		t.Fatalf("input transcription completed: swallow=%v err=%v", swallow, err)
 	}
-	if final.InputTranscript != "Hallo" || !final.InputTranscriptDone || final.EventType != live.LiveEventInputFinal {
+	if final.ProviderMetadata["item_id"] != "input-1" || final.InputTranscript != "Hallo" || !final.InputTranscriptDone || final.EventType != live.LiveEventInputFinal {
 		t.Fatalf("final input transcript mismatch: %+v", final)
 	}
 }
@@ -523,17 +525,40 @@ func TestServerVADEnabledFromLastConfig(t *testing.T) {
 	ptt := live.LiveConfig{Policies: live.LivePolicies{ActivityDetection: live.ActivityDetectionPolicy{Automatic: false}}}
 
 	p := &Provider{}
-	if p.serverVADEnabled() {
-		t.Fatal("serverVADEnabled must be false when no session config is set")
+	if sessionActivity(p.lastConfig).Automatic {
+		t.Fatal("no session config should resolve to manual detection")
 	}
 
 	p.lastConfig = &auto
-	if !p.serverVADEnabled() {
-		t.Fatal("serverVADEnabled must be true when automatic activity detection is on")
+	if !sessionActivity(p.lastConfig).Automatic {
+		t.Fatal("session should retain automatic activity detection")
 	}
 
 	p.lastConfig = &ptt
-	if p.serverVADEnabled() {
-		t.Fatal("serverVADEnabled must be false in push-to-talk (automatic detection off)")
+	if !strings.Contains(string(mustMarshal(t, buildOpenAISession(ptt))), `"turn_detection":null`) {
+		t.Fatal("manual mode must disable GA turn detection explicitly")
+	}
+	if sessionActivity(p.lastConfig).Automatic {
+		t.Fatal("push-to-talk must disable automatic detection")
+	}
+
+	var tail micTail
+	conn := new(websocket.Conn)
+	tail.record(conn, make([]byte, 3200))
+	if tail.conn != nil {
+		t.Fatal("silence alone must not trigger an input turn")
+	}
+	tail.record(conn, append([]byte{0, 1}, make([]byte, 3200)...))
+	tail.record(conn, make([]byte, 1600))
+	if tail.conn != conn || tail.missingMs(700) != 650 || tail.missingMs(0) != 450 {
+		t.Fatalf("release must subtract both trailing spans of silence: %+v", tail)
+	}
+	tail.record(conn, make([]byte, 2*16_000))
+	if tail.missingMs(700) != 0 {
+		t.Fatal("already delivered silence must not be sent twice")
+	}
+	tail.record(conn, []byte{1, 0})
+	if tail.missingMs(700) != 800 || tail.missingMs(1<<31-1) != maxTailMs {
+		t.Fatal("new speech must reset the bounded silence window")
 	}
 }

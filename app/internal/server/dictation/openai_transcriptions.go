@@ -104,6 +104,9 @@ func (h *Handler) serveOpenAITranscription(w http.ResponseWriter, r *http.Reques
 	text, language, durationMs := "", opts.Language, int64(0)
 	switch {
 	case failure == nil:
+		if resp.persistenceDegraded {
+			w.Header().Set("X-SpeechKit-Persistence", "degraded")
+		}
 		text, language, durationMs = resp.Text, resp.Language, resp.DurationMs
 	case failure.code == "empty_transcript":
 		// OpenAI returns an empty transcript for silence rather than an

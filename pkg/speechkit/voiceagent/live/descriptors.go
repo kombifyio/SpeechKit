@@ -378,6 +378,20 @@ func DefaultLiveConfigForProvider(providerOrProfile string) (LiveConfig, bool) {
 	return cfg, true
 }
 
+// ResolveSilenceDurationMs resolves the host's optional VAD override at
+// the provider boundary. AssemblyAI Voice Agent disables adaptive pacing and
+// entity-aware waiting when min_silence is sent. Leave it unset unless chosen.
+// Other backends keep the host's existing 700 ms default.
+func ResolveSilenceDurationMs(provider string, override *int32) int32 {
+	if override != nil {
+		return *override
+	}
+	if NormalizeProviderID(provider) == "assemblyai" {
+		return 0
+	}
+	return 700
+}
+
 // NormalizeProviderID maps common provider aliases and public profile ids to
 // the canonical provider id used by [ProviderDescriptor.Provider].
 func NormalizeProviderID(providerOrProfile string) string {

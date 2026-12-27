@@ -14,22 +14,15 @@ func (s *sqlStore) ReplaceReplacements(ctx context.Context, language string, rep
 }
 
 func (s *sqlStore) ReplaceReplacementsWithOptions(ctx context.Context, opts CustomizationReplaceOpts, replacements []speechcustomize.Replacement) error {
-	scopes, err := s.scopes(ctx)
-	if err != nil {
-		return fmt.Errorf("%s: resolve scope: %w", s.dialect.name, err)
-	}
 	language := normalizeDictionaryLanguage(opts.Language)
 	source := normalizeCustomizationSource(opts.Source)
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return fmt.Errorf("%s: begin tx: %w", s.dialect.name, err)
-	}
-	defer tx.Rollback() //nolint:errcheck // rollback after commit is harmless
-
-	if err := s.replaceReplacementsTx(ctx, tx, scopes, language, source, replacements); err != nil {
-		return err
-	}
-	return tx.Commit()
+	return s.withTx(ctx, nil, func(tx *sql.Tx) error {
+		scopes, err := s.scopesIn(ctx, tx)
+		if err != nil {
+			return fmt.Errorf("%s: resolve scope: %w", s.dialect.name, err)
+		}
+		return s.replaceReplacementsTx(ctx, tx, scopes, language, source, replacements)
+	})
 }
 
 func (s *sqlStore) replaceReplacementsTx(ctx context.Context, tx *sql.Tx, scopes scopeSet, language, source string, replacements []speechcustomize.Replacement) error {
@@ -93,80 +86,91 @@ func (s *sqlStore) replaceReplacementsTx(ctx context.Context, tx *sql.Tx, scopes
 }
 
 func (s *sqlStore) ListReplacements(ctx context.Context, opts CustomizationListOpts) ([]speechcustomize.Replacement, error) {
-	scopes, err := s.scopes(ctx)
-	if err != nil {
-		return nil, err
-	}
 	language := normalizeDictionaryLanguage(opts.Language)
 	stage := speechcustomize.NormalizeStage(opts.Stage)
-	inScope, scopeArgs := scopes.where("scope_id")
-	query := fmt.Sprintf(`SELECT id, kind, match_type, match_pattern, match_case_sensitive, match_word_boundary,
-			output_text, output_intent, output_template, %s, language, %s, stage, priority, %s, source, enabled, usage_count, created_at, updated_at
-		FROM customization_replacements
-		WHERE `+inScope+` AND (? = '' OR language = ? OR language = '')`,
-		s.dialect.jsonbText("output_payload_json"), s.dialect.jsonbText("modes_json"), s.dialect.jsonbText("tags_json"))
-	args := append(append([]any{}, scopeArgs...), language, language)
-	if stage != "" {
-		query += " AND stage = ?"
-		args = append(args, stage)
-	}
-	if !opts.IncludeDisabled {
-		query += fmt.Sprintf(" AND enabled = %s", s.dialect.boolLit(true))
-	}
-	if strings.TrimSpace(opts.Source) != "" {
-		query += " AND source = ?"
-		args = append(args, strings.TrimSpace(strings.ToLower(opts.Source)))
-	}
-	query += " ORDER BY priority DESC, length(match_pattern) DESC, id ASC"
-	rows, err := s.db.QueryContext(ctx, s.dialect.rebind(query), args...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close() //nolint:errcheck // rows.Err below reports iteration failures; close error is not actionable
-
 	replacements := make([]speechcustomize.Replacement, 0)
-	for rows.Next() {
-		var replacement speechcustomize.Replacement
-		var payloadRaw, modesRaw, tagsRaw string
-		var enabled, caseSensitive, wordBoundary boolValue
-		if err := rows.Scan(
-			&replacement.ID, &replacement.Kind, &replacement.Match.Type, &replacement.Match.Pattern, &caseSensitive, &wordBoundary,
-			&replacement.Output.Text, &replacement.Output.Intent, &replacement.Output.Template, &payloadRaw,
-			&replacement.Language, &modesRaw, &replacement.Stage, &replacement.Priority, &tagsRaw, &replacement.Source, &enabled,
-			&replacement.UsageCount, &replacement.CreatedAt, &replacement.UpdatedAt,
-		); err != nil {
-			return nil, err
+	err := s.withQuery(ctx, true, func(q sqlExecutor) error {
+		scopes, found, err := s.readScopesIn(ctx, q)
+		if err != nil {
+			return err
 		}
-		replacement.Enabled = bool(enabled)
-		replacement.Match.CaseSensitive = bool(caseSensitive)
-		replacement.Match.WordBoundary = bool(wordBoundary)
-		replacement.Output.Payload = unmarshalMap(payloadRaw)
-		replacement.Modes = unmarshalModes(modesRaw)
-		replacement.Tags = unmarshalStringList(tagsRaw)
-		if opts.Mode != "" && len(replacement.Modes) > 0 && !replacementHasMode(replacement, speechcustomize.NormalizeMode(opts.Mode)) {
-			continue
+		if !found {
+			return nil
 		}
-		replacements = append(replacements, replacement)
-	}
-	if err := rows.Err(); err != nil {
+		inScope, scopeArgs := scopes.where("scope_id")
+		query := fmt.Sprintf(`SELECT id, kind, match_type, match_pattern, match_case_sensitive, match_word_boundary,
+				output_text, output_intent, output_template, %s, language, %s, stage, priority, %s, source, enabled, usage_count, created_at, updated_at
+			FROM customization_replacements
+			WHERE `+inScope+` AND (? = '' OR language = ? OR language = '')`,
+			s.dialect.jsonbText("output_payload_json"), s.dialect.jsonbText("modes_json"), s.dialect.jsonbText("tags_json"))
+		args := append(append([]any{}, scopeArgs...), language, language)
+		if stage != "" {
+			query += " AND stage = ?"
+			args = append(args, stage)
+		}
+		if !opts.IncludeDisabled {
+			query += fmt.Sprintf(" AND enabled = %s", s.dialect.boolLit(true))
+		}
+		if strings.TrimSpace(opts.Source) != "" {
+			query += " AND source = ?"
+			args = append(args, strings.TrimSpace(strings.ToLower(opts.Source)))
+		}
+		query += " ORDER BY priority DESC, length(match_pattern) DESC, id ASC"
+		rows, err := q.QueryContext(ctx, s.dialect.rebind(query), args...)
+		if err != nil {
+			return err
+		}
+		defer rows.Close() //nolint:errcheck // rows.Err below reports iteration failures; close error is not actionable
+
+		for rows.Next() {
+			var replacement speechcustomize.Replacement
+			var payloadRaw, modesRaw, tagsRaw string
+			var enabled, caseSensitive, wordBoundary boolValue
+			if err := rows.Scan(
+				&replacement.ID, &replacement.Kind, &replacement.Match.Type, &replacement.Match.Pattern, &caseSensitive, &wordBoundary,
+				&replacement.Output.Text, &replacement.Output.Intent, &replacement.Output.Template, &payloadRaw,
+				&replacement.Language, &modesRaw, &replacement.Stage, &replacement.Priority, &tagsRaw, &replacement.Source, &enabled,
+				&replacement.UsageCount, &replacement.CreatedAt, &replacement.UpdatedAt,
+			); err != nil {
+				return err
+			}
+			replacement.Enabled = bool(enabled)
+			replacement.Match.CaseSensitive = bool(caseSensitive)
+			replacement.Match.WordBoundary = bool(wordBoundary)
+			replacement.Output.Payload = unmarshalMap(payloadRaw)
+			replacement.Modes = unmarshalModes(modesRaw)
+			replacement.Tags = unmarshalStringList(tagsRaw)
+			if opts.Mode != "" && len(replacement.Modes) > 0 && !replacementHasMode(replacement, speechcustomize.NormalizeMode(opts.Mode)) {
+				continue
+			}
+			replacements = append(replacements, replacement)
+		}
+		return rows.Err()
+	})
+	if err != nil {
 		return nil, err
 	}
 	return speechcustomize.MergeReplacements(replacements), nil
 }
 
 func (s *sqlStore) RecordReplacementUsage(ctx context.Context, id string) error {
-	scopes, err := s.scopes(ctx)
-	if err != nil {
-		return fmt.Errorf("%s: resolve scope: %w", s.dialect.name, err)
-	}
 	id = strings.TrimSpace(id)
 	if id == "" {
 		return nil
 	}
-	inScope, scopeArgs := scopes.where("scope_id")
-	_, err = s.db.ExecContext(ctx, s.dialect.rebind(fmt.Sprintf(
-		`UPDATE customization_replacements SET usage_count = usage_count + 1, updated_at = %s WHERE `+inScope+` AND id = ?`,
-		s.dialect.now(),
-	)), append(scopeArgs, id)...)
-	return err
+	return s.withQuery(ctx, false, func(q sqlExecutor) error {
+		scopes, found, err := s.readScopesIn(ctx, q)
+		if err != nil {
+			return fmt.Errorf("%s: resolve scope: %w", s.dialect.name, err)
+		}
+		if !found {
+			return nil
+		}
+		inScope, scopeArgs := scopes.where("scope_id")
+		_, err = q.ExecContext(ctx, s.dialect.rebind(fmt.Sprintf(
+			`UPDATE customization_replacements SET usage_count = usage_count + 1, updated_at = %s WHERE `+inScope+` AND id = ?`,
+			s.dialect.now(),
+		)), append(scopeArgs, id)...)
+		return err
+	})
 }

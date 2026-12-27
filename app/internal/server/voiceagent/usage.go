@@ -68,6 +68,23 @@ type UsageReporter interface {
 	Report(context.Context, string, VoiceUsage) error
 }
 
+// A continuity stream has no spending authority. Keep ordinary reporting
+// and settlement of any independently reserved usage unchanged.
+func (h *Handler) reportSessionUsage(ctx context.Context, session *ManagedSession, usage VoiceUsage) {
+	if session.Owner.VoiceInDoubt && usage.ReservationID == "" {
+		if usage.Duration > 0 {
+			slog.Info("voice.platform_usage", "workload", "conversation", "provider", usage.Provider, "connected_ms", usage.Duration.Milliseconds())
+		}
+		return
+	}
+	credential := session.DelegatedCredential
+	if session.AgentAuthority != nil {
+		// A renewed delegation replaces the mint credential for every later report.
+		credential = session.AgentAuthority.Current().Credential
+	}
+	h.reportVoiceUsage(ctx, credential, usage)
+}
+
 func (h *Handler) reportUnstartedSession(ctx context.Context, session *ManagedSession) {
 	if session.AnonymousGuide || session.VoiceBudget.ReservationID == "" {
 		return
@@ -155,7 +172,7 @@ func (h *Handler) reportVoiceUsage(ctx context.Context, credential string, usage
 	err := h.sendVoiceUsage(ctx, credential, usage)
 	if err == nil || s == nil || !usageRetryable(err) {
 		if err != nil {
-			slog.Error("voiceagent: usage report failed", "session_id", usage.SessionID, "reservation_id", usage.ReservationID, "code", "usage_report_failed") // #nosec G706 -- IDs are structured attributes; upstream details may contain credentials.
+			slog.ErrorContext(ctx, "voiceagent: usage report failed", "session_id", usage.SessionID, "reservation_id", usage.ReservationID, "code", "usage_report_failed") // #nosec G706 -- IDs are structured attributes; upstream details may contain credentials.
 		}
 		if s != nil {
 			s.end()
@@ -176,7 +193,7 @@ func (h *Handler) reportVoiceUsage(ctx context.Context, credential string, usage
 				break
 			}
 		}
-		slog.Error("voiceagent: usage report failed", "session_id", usage.SessionID, "reservation_id", usage.ReservationID, "code", "usage_report_failed") // #nosec G706 -- IDs are structured attributes; upstream details may contain credentials.
+		slog.ErrorContext(ctx, "voiceagent: usage report failed", "session_id", usage.SessionID, "reservation_id", usage.ReservationID, "code", "usage_report_failed") // #nosec G706 -- IDs are structured attributes; upstream details may contain credentials.
 	}()
 }
 

@@ -131,16 +131,59 @@ func TestSessionStreamsAudioAndTranscripts(t *testing.T) {
 		t.Fatalf("audio frame = %v (%d bytes, err %v), want 10 ms of 24 kHz PCM16", appended["type"], len(sent), err)
 	}
 
-	speech := []byte{1, 2, 3, 4}
-	s.send <- map[string]any{"type": "session.output_audio.delta", "delta": base64.StdEncoding.EncodeToString(speech)}
+	sendAudio := func(data []byte) {
+		s.send <- map[string]any{"type": "session.output_audio.delta", "delta": base64.StdEncoding.EncodeToString(data)}
+	}
+	idle := make([]byte, 4800) // 100 ms of all-zero S16LE, also sent while the user speaks
+	speech := []byte{0, 0, 1, 0}
+	sendAudio(idle)
+	sendAudio(speech)
+	sendAudio(idle)
 	s.send <- map[string]any{"type": "session.output_transcript.delta", "event_id": "ev_2", "delta": "Hello", "start_ms": 0, "end_ms": 200}
 	msg := receive(t, ctx, p)
 	if msg.EventType != live.LiveEventOutputAudio || string(msg.Audio) != string(speech) {
 		t.Fatalf("first message = %+v, want output audio", msg)
 	}
 	msg = receive(t, ctx, p)
+	if msg.EventType != live.LiveEventOutputAudio || string(msg.Audio) != string(idle) {
+		t.Fatal("lost the pause inside the reply")
+	}
+	msg = receive(t, ctx, p)
 	if msg.EventType != live.LiveEventOutputText || msg.OutputTranscript != "Hello" {
-		t.Fatalf("second message = %+v, want output transcript", msg)
+		t.Fatalf("message = %+v, want output transcript", msg)
+	}
+	s.send <- map[string]any{"type": "session.input_transcript.delta", "delta": "wait", "start_ms": 160}
+	if !receive(t, ctx, p).Interrupted {
+		t.Fatal("missing interruption")
+	}
+	sendAudio(idle)
+	s.send <- map[string]any{"type": "session.output_transcript.delta", "delta": "Yes", "start_ms": 300, "end_ms": 500}
+	sendAudio(idle)
+	sendAudio(speech)
+	if receive(t, ctx, p).OutputTranscript != "Yes" || string(receive(t, ctx, p).Audio) != string(speech) {
+		t.Fatal("idle audio opened the next reply after an interruption")
+	}
+	if receive(t, ctx, p).EventType != live.LiveEventTurnEnd {
+		t.Fatal("missing settled turn end")
+	}
+	sendAudio(idle)
+	sendAudio(speech)
+	if string(receive(t, ctx, p).Audio) != string(speech) {
+		t.Fatal("idle audio opened a reply after the settled turn end")
+	}
+	// An isolated nonzero packet without a transcript cannot open the
+	// continuous idle stream indefinitely.
+	for range 4 {
+		sendAudio(idle)
+	}
+	sendAudio(speech)
+	for range 2 {
+		if string(receive(t, ctx, p).Audio) != string(idle) {
+			t.Fatal("missing short audio-only pause")
+		}
+	}
+	if string(receive(t, ctx, p).Audio) != string(speech) {
+		t.Fatal("audio-only tail never went idle")
 	}
 }
 

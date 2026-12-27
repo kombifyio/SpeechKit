@@ -506,7 +506,7 @@ func (a *companionTurnAgent) runFallback(ctx context.Context, input publiccascad
 const plainFallbackPrompt = "You answer only because the person's kombify Companion is not reachable right now; " +
 	"they have just been told so. You have no access to their memory, account, data, homelab or tools and cannot act " +
 	"for them. Answer general questions briefly in the person's language. When the request needs their data or an " +
-	"action, say plainly that only the Companion can do that and that they can ask again in a moment."
+	"action, say plainly that only the Companion can do that and that they can ask again in a moment." + spokenLengthRule
 
 // turnErrorCode is the safe typed code of a turn error; an untyped error (an answer without text) is a
 // failed turn.

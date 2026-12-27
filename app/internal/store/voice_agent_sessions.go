@@ -13,10 +13,6 @@ var _ VoiceAgentSessionStore = (*SQLiteStore)(nil)
 var _ VoiceAgentSessionStore = (*PostgresStore)(nil)
 
 func (s *sqlStore) SaveVoiceAgentSession(ctx context.Context, session VoiceAgentSession) (int64, error) {
-	scopeID, err := s.scopeID(ctx)
-	if err != nil {
-		return 0, err
-	}
 	owner, _ := RecordOwnerFromContext(ctx)
 	session = normalizeVoiceAgentSession(session)
 	j, err := marshalVoiceAgentSessionJSON(session)
@@ -24,105 +20,122 @@ func (s *sqlStore) SaveVoiceAgentSession(ctx context.Context, session VoiceAgent
 		return 0, err
 	}
 
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return 0, err
-	}
-	defer tx.Rollback() //nolint:errcheck // deferred rollback is harmless after commit and not actionable.
-
-	jc := s.dialect.jsonbInsert()
-	id, err := s.dialect.insertReturningID(ctx, tx,
-		`INSERT INTO voice_agent_sessions (
-			scope_id, title, summary, raw_summary, transcript, language, language_base, provider_profile_id, runtime_kind,
-			turns_json, ideas_json, decisions_json, open_questions_json, next_steps_json, started_at, ended_at,
-			owner_user_id, owner_org_id, owner_source
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?`+jc+`, ?`+jc+`, ?`+jc+`, ?`+jc+`, ?`+jc+`, ?, ?, ?, ?, ?)`,
-		scopeID,
-		session.Summary.Title,
-		session.Summary.Summary,
-		session.Summary.RawText,
-		session.Transcript,
-		session.Language,
-		normalizeDictionaryLanguage(session.Language),
-		session.ProviderProfileID,
-		session.RuntimeKind,
-		j.Turns,
-		j.Ideas,
-		j.Decisions,
-		j.Questions,
-		j.Steps,
-		session.StartedAt,
-		session.EndedAt,
-		owner.UserID,
-		owner.OrgID,
-		owner.Source,
-	)
-	if err != nil {
-		return 0, fmt.Errorf("insert voice agent session: %w", err)
-	}
-	if err = replaceVoiceAgentSessionChildren(ctx, tx, s.dialect, id, session); err != nil {
-		return 0, fmt.Errorf("insert voice agent session children: %w", err)
-	}
-	if err := tx.Commit(); err != nil {
-		return 0, err
-	}
-	return id, nil
+	var id int64
+	err = s.withTx(ctx, nil, func(tx *sql.Tx) error {
+		scopeID, err := s.scopeIDIn(ctx, tx)
+		if err != nil {
+			return err
+		}
+		jc := s.dialect.jsonbInsert()
+		id, err = s.dialect.insertReturningID(ctx, tx,
+			`INSERT INTO voice_agent_sessions (
+				scope_id, title, summary, raw_summary, transcript, language, language_base, provider_profile_id, runtime_kind,
+				turns_json, ideas_json, decisions_json, open_questions_json, next_steps_json, started_at, ended_at,
+				owner_user_id, owner_org_id, owner_source
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?`+jc+`, ?`+jc+`, ?`+jc+`, ?`+jc+`, ?`+jc+`, ?, ?, ?, ?, ?)`,
+			scopeID,
+			session.Summary.Title,
+			session.Summary.Summary,
+			session.Summary.RawText,
+			session.Transcript,
+			session.Language,
+			normalizeDictionaryLanguage(session.Language),
+			session.ProviderProfileID,
+			session.RuntimeKind,
+			j.Turns,
+			j.Ideas,
+			j.Decisions,
+			j.Questions,
+			j.Steps,
+			session.StartedAt,
+			session.EndedAt,
+			owner.UserID,
+			owner.OrgID,
+			owner.Source,
+		)
+		if err != nil {
+			return fmt.Errorf("insert voice agent session: %w", err)
+		}
+		if err = replaceVoiceAgentSessionChildren(ctx, tx, s.dialect, id, session); err != nil {
+			return fmt.Errorf("insert voice agent session children: %w", err)
+		}
+		return nil
+	})
+	return id, err
 }
 
 func (s *sqlStore) ListVoiceAgentSessions(ctx context.Context, opts ListOpts) ([]VoiceAgentSession, error) {
-	scopes, err := s.scopes(ctx)
+	sessions := make([]VoiceAgentSession, 0)
+	err := s.withQuery(ctx, true, func(q sqlExecutor) error {
+		scopes, found, err := s.readScopesIn(ctx, q)
+		if err != nil {
+			return err
+		}
+		if !found {
+			return nil
+		}
+		limit, offset := normalizedListPagination(opts)
+
+		transcriptSelect := "''"
+		if voiceAgentListIncludesTranscript(opts) {
+			transcriptSelect = "transcript"
+		}
+		query := `SELECT id, title, summary, ` + transcriptSelect + `, language, provider_profile_id, runtime_kind, started_at, ended_at, created_at,
+				COALESCE(owner_user_id, ''), COALESCE(owner_org_id, ''), COALESCE(owner_source, '')
+			 FROM voice_agent_sessions`
+		inScope, args := scopes.where("scope_id")
+		clauses := []string{inScope}
+		clauses, args = appendNormalizedLanguageFilter(clauses, args, opts.Language)
+		clauses, args = appendOwnerFilter(clauses, args, opts)
+		if !opts.After.IsZero() {
+			clauses = append(clauses, "created_at > ?")
+			args = append(args, s.dialect.timeArg(opts.After))
+		}
+		if len(clauses) > 0 {
+			query += " WHERE " + strings.Join(clauses, " AND ") // #nosec G202 -- clauses are fixed internal snippets; values are parameterized.
+		}
+		query += " ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?"
+		args = append(args, limit, offset)
+
+		rows, err := q.QueryContext(ctx, s.dialect.rebind(query), args...) //nolint:rowserrcheck // rows.Err() is checked inside scanVoiceAgentSessionList
+		if err != nil {
+			return err
+		}
+		defer rows.Close() //nolint:errcheck // deferred rows close, error not actionable
+
+		sessions, err = scanVoiceAgentSessionList(rows)
+		return err
+	})
 	if err != nil {
 		return nil, err
 	}
-	limit, offset := normalizedListPagination(opts)
-
-	transcriptSelect := "''"
-	if voiceAgentListIncludesTranscript(opts) {
-		transcriptSelect = "transcript"
-	}
-	query := `SELECT id, title, summary, ` + transcriptSelect + `, language, provider_profile_id, runtime_kind, started_at, ended_at, created_at,
-			COALESCE(owner_user_id, ''), COALESCE(owner_org_id, ''), COALESCE(owner_source, '')
-		 FROM voice_agent_sessions`
-	inScope, args := scopes.where("scope_id")
-	clauses := []string{inScope}
-	clauses, args = appendNormalizedLanguageFilter(clauses, args, opts.Language)
-	clauses, args = appendOwnerFilter(clauses, args, opts)
-	if !opts.After.IsZero() {
-		clauses = append(clauses, "created_at > ?")
-		args = append(args, s.dialect.timeArg(opts.After))
-	}
-	if len(clauses) > 0 {
-		query += " WHERE " + strings.Join(clauses, " AND ") // #nosec G202 -- clauses are fixed internal snippets; values are parameterized.
-	}
-	query += " ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?"
-	args = append(args, limit, offset)
-
-	rows, err := s.db.QueryContext(ctx, s.dialect.rebind(query), args...) //nolint:rowserrcheck // rows.Err() is checked inside scanVoiceAgentSessionList
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close() //nolint:errcheck // deferred rows close, error not actionable
-
-	return scanVoiceAgentSessionList(rows)
+	return sessions, nil
 }
 
 func (s *sqlStore) GetVoiceAgentSession(ctx context.Context, id int64) (*VoiceAgentSession, error) {
-	scopes, err := s.scopes(ctx)
+	var session *VoiceAgentSession
+	err := s.withQuery(ctx, true, func(q sqlExecutor) error {
+		scopes, found, err := s.readScopesIn(ctx, q)
+		if err != nil {
+			return err
+		}
+		if !found {
+			return sql.ErrNoRows
+		}
+		inScope, scopeArgs := scopes.where("scope_id")
+		row := q.QueryRowContext(ctx, s.dialect.rebind(
+			`SELECT id, title, summary, raw_summary, transcript, language, provider_profile_id, runtime_kind, started_at, ended_at, created_at,
+				COALESCE(owner_user_id, ''), COALESCE(owner_org_id, ''), COALESCE(owner_source, '')
+			 FROM voice_agent_sessions WHERE id = ? AND `+inScope),
+			scopedArgs(scopeArgs, id)...,
+		)
+		session, err = scanVoiceAgentSessionDetailRow(row)
+		if err != nil {
+			return err
+		}
+		return loadVoiceAgentSessionChildren(ctx, q, s.dialect, session)
+	})
 	if err != nil {
-		return nil, err
-	}
-	inScope, scopeArgs := scopes.where("scope_id")
-	row := s.db.QueryRowContext(ctx, s.dialect.rebind(
-		`SELECT id, title, summary, raw_summary, transcript, language, provider_profile_id, runtime_kind, started_at, ended_at, created_at,
-			COALESCE(owner_user_id, ''), COALESCE(owner_org_id, ''), COALESCE(owner_source, '')
-		 FROM voice_agent_sessions WHERE id = ? AND `+inScope),
-		scopedArgs(scopeArgs, id)...,
-	)
-	session, err := scanVoiceAgentSessionDetailRow(row)
-	if err != nil {
-		return nil, err
-	}
-	if err := loadVoiceAgentSessionChildren(ctx, s.db, s.dialect, session); err != nil {
 		return nil, err
 	}
 	return session, nil
@@ -250,7 +263,7 @@ func scanVoiceAgentSessionDetailRow(row voiceAgentSessionRow) (*VoiceAgentSessio
 	return &session, nil
 }
 
-func loadVoiceAgentSessionChildren(ctx context.Context, db *sql.DB, d sqlDialect, session *VoiceAgentSession) error {
+func loadVoiceAgentSessionChildren(ctx context.Context, db sqlExecutor, d sqlDialect, session *VoiceAgentSession) error {
 	turnRows, err := db.QueryContext(ctx, d.rebind(`SELECT role, text, created_at FROM voice_agent_session_turns WHERE session_id = ? ORDER BY turn_index ASC`), session.ID)
 	if err != nil {
 		return err

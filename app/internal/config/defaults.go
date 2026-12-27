@@ -275,7 +275,6 @@ func defaults() *Config {
 			VADStartSensitivity:             "medium",
 			VADEndSensitivity:               "low",
 			VADPrefixPaddingMs:              100,
-			VADSilenceDurationMs:            700,
 		},
 		Providers: ProvidersConfig{
 			OpenAI: OpenAIProviderConfig{

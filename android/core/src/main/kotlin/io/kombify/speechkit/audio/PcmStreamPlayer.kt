@@ -3,6 +3,8 @@ package io.kombify.speechkit.audio
 import android.media.AudioAttributes
 import android.media.AudioFormat as AndroidAudioFormat
 import android.media.AudioTrack
+import android.os.Build
+import android.os.SystemClock
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
@@ -115,6 +117,11 @@ internal interface PcmPlaybackTrack {
     fun release()
 }
 
+// Separate startup from the full 400 ms buffer. Preserve a larger reserve
+// when the link cannot sustain at least twice the playback rate on startup.
+private const val EARLY_START_MS = 320
+private const val PLAYBACK_STEP_MS = 20
+
 private fun createAndroidTrack(sampleRateHz: Int): PcmPlaybackTrack {
     val minBuffer = AudioTrack.getMinBufferSize(sampleRateHz,
         AndroidAudioFormat.CHANNEL_OUT_MONO, AndroidAudioFormat.ENCODING_PCM_16BIT)
@@ -136,8 +143,50 @@ private fun createAndroidTrack(sampleRateHz: Int): PcmPlaybackTrack {
     }
     VoiceLog.i(VoiceLog.AUDIO, "agent track opened rate=$sampleRateHz")
     return object : PcmPlaybackTrack {
-        override fun write(pcm: ByteArray, offset: Int, size: Int): Int =
-            active.write(pcm, offset, size, AudioTrack.WRITE_NON_BLOCKING)
+        private val startFrames = sampleRateHz * EARLY_START_MS / 1000
+        private val openedAt = SystemClock.elapsedRealtime()
+        private var lastBatch = openedAt - PLAYBACK_STEP_MS
+        private var batches = 0
+        private var remaining = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+            minBuffer <= startFrames * AudioFormat.BYTES_PER_SAMPLE
+        ) startFrames * AudioFormat.BYTES_PER_SAMPLE else 0
+
+        override fun write(pcm: ByteArray, offset: Int, size: Int): Int {
+            val written = active.write(pcm, offset, size, AudioTrack.WRITE_NON_BLOCKING)
+            if (remaining > 0 && written > 0) observeStartup(written)
+            return written
+        }
+
+        // A single burst (for example via a phone relay) proves nothing about
+        // the next packet. Require two more arrivals at least one frame apart.
+        private fun observeStartup(written: Int) {
+            val now = SystemClock.elapsedRealtime()
+            val elapsed = now - openedAt
+            if (elapsed > EARLY_START_MS / 2) {
+                remaining = 0
+                return
+            }
+            if (now - lastBatch >= PLAYBACK_STEP_MS) {
+                batches++
+                lastBatch = now
+            }
+            remaining -= written
+            if (remaining > 0 || batches < 3 || Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return
+            try {
+                // A routed device can require more than getMinBufferSize reported.
+                if (active.bufferCapacityInFrames > floor / AudioFormat.BYTES_PER_SAMPLE) return
+                val initial = active.startThresholdInFrames
+                val accepted = startFrames - remaining / AudioFormat.BYTES_PER_SAMPLE
+                if (initial > accepted) {
+                    val actual = active.setStartThresholdInFrames(startFrames)
+                    VoiceLog.i(VoiceLog.AUDIO, "agent track start frames=$initial->$actual fillMs=$elapsed")
+                }
+            } catch (_: RuntimeException) {
+                // This hint is optional. The successful write still counts.
+                VoiceLog.w(VoiceLog.AUDIO, "agent track kept platform start threshold")
+            }
+        }
+
         override fun stop() {
             active.pause()
             active.flush()

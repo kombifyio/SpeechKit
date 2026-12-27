@@ -127,6 +127,16 @@ var subjectFileColumns = map[string]struct{ path, mimeType string }{
 	"wakeword_activations":        {"audio_path", ""},
 }
 
+// Keep a row, its file references and all related counts in one snapshot.
+// SQLite takes the snapshot at the first read.
+func (s *sqlStore) beginSubjectSnapshot(ctx context.Context) (*sql.Tx, error) {
+	var opts *sql.TxOptions
+	if s.dialect == dialectPostgres {
+		opts = &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true}
+	}
+	return s.beginTx(ctx, opts)
+}
+
 func (s *sqlStore) ExportSubject(ctx context.Context, subject string, maxBytes int) (SubjectExport, error) {
 	var out SubjectExport
 	if strings.TrimSpace(subject) == "" {
@@ -135,12 +145,7 @@ func (s *sqlStore) ExportSubject(ctx context.Context, subject string, maxBytes i
 	if err := s.unhandledVoiceTurnSubjects(ctx); err != nil {
 		return out, err
 	}
-	// One snapshot, so a row and the row it refers to are both in it.
-	var opts *sql.TxOptions
-	if s.dialect == dialectPostgres {
-		opts = &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true}
-	}
-	tx, err := s.db.BeginTx(ctx, opts)
+	tx, err := s.beginSubjectSnapshot(ctx)
 	if err != nil {
 		return out, err
 	}

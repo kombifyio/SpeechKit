@@ -273,10 +273,8 @@ func voiceContinuityRoute(r *http.Request) bool {
 			return true
 		}
 	case http.MethodGet:
-		switch path {
-		case "/v1/words", "/v1/customization/vocabulary":
-			return !r.URL.Query().Has("scope") && !r.URL.Query().Has("scope_key")
-		}
+		// Reading a person's vocabulary is an account operation. Only
+		// the ticketed media handshake may use this envelope on GET.
 		return voiceTicketPath.MatchString(path) && strings.EqualFold(r.Header.Get("Upgrade"), "websocket")
 	}
 	return false

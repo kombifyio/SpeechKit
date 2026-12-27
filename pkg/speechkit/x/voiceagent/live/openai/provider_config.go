@@ -9,15 +9,14 @@ import (
 func buildOpenAISession(cfg live.LiveConfig) map[string]any {
 	resolved := live.ResolveLiveOptions("openai", "realtime.openai.gpt-realtime-2", cfg, nil, nil)
 	activity := ResolveActivityDetection(cfg.Policies.ActivityDetection, resolved)
-	turnDetection := buildOpenAITurnDetection(activity)
 	inputAudio := map[string]any{
+		// In the GA API an absent key retains the server default. A nil
+		// map encodes as JSON null, explicitly disabling VAD for push-to-talk.
+		"turn_detection": buildOpenAITurnDetection(activity),
 		"format": map[string]any{
 			"type": "audio/pcm",
 			"rate": openaiInputSampleRate,
 		},
-	}
-	if turnDetection != nil {
-		inputAudio["turn_detection"] = turnDetection
 	}
 	if cfg.Policies.EnableInputAudioTranscription {
 		transcription := map[string]any{

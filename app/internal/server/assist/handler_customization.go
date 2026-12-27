@@ -9,6 +9,7 @@ import (
 
 	internalcustomize "github.com/kombifyio/SpeechKit/app/internal/customize"
 	"github.com/kombifyio/SpeechKit/app/internal/server/middleware"
+	"github.com/kombifyio/SpeechKit/app/internal/server/storageauth"
 	"github.com/kombifyio/SpeechKit/app/internal/store"
 	"github.com/kombifyio/SpeechKit/pkg/speechkit"
 	speechcustomize "github.com/kombifyio/SpeechKit/pkg/speechkit/customize"
@@ -17,9 +18,26 @@ import (
 )
 
 func (h *Handler) resolveAssistCustomization(ctx context.Context, locale string) (internalcustomize.ResolvedSet, error) {
+	hosted := store.IsPostgresRuntimeStore(h.store)
+	var targetStore any = h.store
+	scopeOrder := speechcustomize.DefaultServerScopeOrder()
+	if hosted {
+		hostedOrder, ok := storageauth.HostedCustomizationReadScopeOrder(ctx)
+		if !ok {
+			// Hosted non-user callers (bearer/service/anonymous) never read
+			// tenant or legacy install:local store rows; resolve only in-memory
+			// active templates.
+			targetStore = nil
+		} else {
+			ctx, _ = storageauth.ContextWithTrustedUserScope(ctx)
+			scopeOrder = hostedOrder
+		}
+	} else {
+		ctx, _ = storageauth.ContextWithTrustedUserScope(ctx)
+	}
 	service := internalcustomize.NewService(internalcustomize.ServiceOptions{
-		Store:             h.store,
-		ScopeOrder:        speechcustomize.DefaultServerScopeOrder(),
+		Store:             targetStore,
+		ScopeOrder:        scopeOrder,
 		ActiveTemplateIDs: h.activeTemplates,
 	})
 	// The signed vocabulary preference of the caller selects the vocabulary set.
@@ -32,11 +50,15 @@ func (h *Handler) resolveAssistCustomization(ctx context.Context, locale string)
 	})
 }
 
-func (h *Handler) applyCustomizationHints(ctx context.Context, opts stt.TranscribeOpts) (stt.TranscribeOpts, []speechcustomize.Replacement) {
+func (h *Handler) applyCustomizationHints(ctx context.Context, opts stt.TranscribeOpts) (stt.TranscribeOpts, []speechcustomize.Replacement, error) {
 	resolved, err := h.resolveAssistCustomization(ctx, opts.Language)
 	if err != nil {
+		if store.IsDBContextError(err) {
+			slog.Warn("assist: resolve customization rejected by database context", "db_context_error", true, "err", err)
+			return opts, nil, err
+		}
 		slog.Debug("assist: resolve customization failed", "err", err)
-		return opts, nil
+		return opts, nil, nil
 	}
 	if resolved.Prompt != "" && !strings.Contains(opts.Prompt, resolved.Prompt) {
 		if strings.TrimSpace(opts.Prompt) == "" {
@@ -46,7 +68,7 @@ func (h *Handler) applyCustomizationHints(ctx context.Context, opts stt.Transcri
 		}
 	}
 	opts.Keyterms = mergeKeyterms(opts.Keyterms, resolved.Keyterms)
-	return opts, resolved.Replacements
+	return opts, resolved.Replacements, nil
 }
 
 // applyResolvedTranscriptCustomization applies the post-STT replacement rules
@@ -68,6 +90,12 @@ func (h *Handler) recordCustomizationUsage(ctx context.Context, replacements []s
 	if h.store == nil || len(matches) == 0 {
 		return
 	}
+	hosted := store.IsPostgresRuntimeStore(h.store)
+	var hasTrustedUser bool
+	ctx, hasTrustedUser = storageauth.ContextWithTrustedUserScope(ctx)
+	if hosted && !hasTrustedUser {
+		return
+	}
 	wordStore, _ := h.store.(store.WordStore)
 	dictionaryStore, _ := h.store.(store.UserDictionaryStore)
 	replacementStore, _ := h.store.(store.ReplacementStore)
@@ -82,14 +110,25 @@ func (h *Handler) recordCustomizationUsage(ctx context.Context, replacements []s
 	for _, match := range matches {
 		usageCtx := ctx
 		replacement := replacementsByID[match.ReplacementID]
-		if replacement.Scope != nil {
+		if hosted {
+			// Under hosted forced RLS, runtime callers may only mutate their
+			// own user scope; never increment shared org, catalog, or install
+			// usage rows.
+			if replacement.Scope == nil || speechcustomize.NormalizeScopeRef(*replacement.Scope).Kind != speechcustomize.ScopeUser {
+				continue
+			}
+		} else if replacement.Scope != nil {
 			if scoped, ok := internalcustomize.StorageScopeForRef(baseScope, *replacement.Scope); ok {
 				usageCtx = speechstorage.WithScope(ctx, scoped)
 			}
 		}
 		if replacementStore != nil && match.ReplacementID != "" {
 			if err := replacementStore.RecordReplacementUsage(usageCtx, match.ReplacementID); err != nil {
-				slog.Debug("assist: record replacement usage failed", "err", err)
+				if store.IsDBContextError(err) {
+					slog.Warn("assist: record replacement usage rejected by database context", "db_context_error", true, "err", err)
+				} else {
+					slog.Debug("assist: record replacement usage failed", "err", err)
+				}
 			}
 		}
 		term := match.Term
@@ -98,12 +137,20 @@ func (h *Handler) recordCustomizationUsage(ctx context.Context, replacements []s
 		}
 		if wordStore != nil {
 			if err := wordStore.RecordWordUsage(usageCtx, term, language); err != nil {
-				slog.Debug("assist: record word usage failed", "err", err)
+				if store.IsDBContextError(err) {
+					slog.Warn("assist: record word usage rejected by database context", "db_context_error", true, "err", err)
+				} else {
+					slog.Debug("assist: record word usage failed", "err", err)
+				}
 			}
 		}
 		if dictionaryStore != nil {
 			if err := dictionaryStore.RecordUserDictionaryUsage(ctx, term, language); err != nil {
-				slog.Debug("assist: record dictionary usage failed", "err", err)
+				if store.IsDBContextError(err) {
+					slog.Warn("assist: record dictionary usage rejected by database context", "db_context_error", true, "err", err)
+				} else {
+					slog.Debug("assist: record dictionary usage failed", "err", err)
+				}
 			}
 		}
 	}

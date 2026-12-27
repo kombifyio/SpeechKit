@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"os"
 	"sort"
 	"strings"
 	"time"
@@ -121,6 +122,17 @@ type SubjectDeleteResult struct {
 // that owns it clears its own record), then retry.
 var ErrFileOutsideManagedDirs = errors.New("store: recorded file outside the managed directories")
 
+// Cloud Run replicas have separate ephemeral filesystems. ENOENT on one
+// replica cannot prove that a different replica or an earlier host removed
+// a recording. This is decided by the host, never by a subject request.
+func cloudRunSubjectFilesUnavailable() bool {
+	return os.Getenv("K_SERVICE") != "" || os.Getenv("K_REVISION") != "" || os.Getenv("CLOUD_RUN_JOB") != ""
+}
+
+// ErrSubjectFilesUnavailable means this process cannot prove removal of a
+// recorded file. Keep the erasure fence and file records for recovery.
+var ErrSubjectFilesUnavailable = errors.New("store: subject files unavailable on this host")
+
 var _ SubjectRightsStore = (*SQLiteStore)(nil)
 var _ SubjectRightsStore = (*PostgresStore)(nil)
 
@@ -169,7 +181,17 @@ func repeatArg(subject string, n int) []any {
 	return args
 }
 
+func (s *sqlStore) requireNonRuntimeForSubjectRights(op string) error {
+	if s.dialect == dialectPostgres && s.postgresRuntimeRole && s.postgresEnforceDBContext {
+		return fmt.Errorf("%w: cross-tenant subject rights (%s) require the dedicated system role", ErrPostgresRuntimeRole, op)
+	}
+	return nil
+}
+
 func (s *sqlStore) SubjectIDs(ctx context.Context) ([]string, error) {
+	if err := s.requireNonRuntimeForSubjectRights("SubjectIDs"); err != nil {
+		return nil, err
+	}
 	if err := s.unhandledVoiceTurnSubjects(ctx); err != nil {
 		return nil, err
 	}
@@ -228,13 +250,56 @@ func (s *sqlStore) SubjectIDs(ctx context.Context) ([]string, error) {
 	return out, nil
 }
 
+// requireSubjectFileCustody checks both the original rows and earlier cleanup
+// attempts. Only fixed inventory predicates and column names enter the SQL.
+// Do not fetch paths, visit local directories, or infer deletion from ENOENT.
+// An empty subject checks just the persistent marks (also made by triggers).
+func (s *sqlStore) requireSubjectFileCustody(ctx context.Context, q interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}, subject, ref string) error {
+	if !s.subjectFilesUnavailable {
+		return nil
+	}
+	checks := []string{"SELECT 1 FROM subject_erasure_pending_files WHERE subject_ref = ?"}
+	args := []any{ref}
+	if subject != "" {
+		for _, t := range s.heldTables() {
+			if file, ok := subjectFileColumns[t.name]; ok {
+				checks = append(checks, "SELECT 1 FROM "+t.name+" WHERE ("+t.where+") AND "+file.path+" <> ''")
+				args = append(args, repeatArg(subject, countPlaceholders(t.where))...)
+			}
+		}
+	}
+	var held bool
+	query := "SELECT EXISTS (" + strings.Join(checks, " UNION ALL ") + ")"
+	if err := q.QueryRowContext(ctx, s.dialect.rebind(query), args...).Scan(&held); err != nil {
+		return fmt.Errorf("check subject file custody: %w", err)
+	}
+	confirmSubjectRightsEffect(ctx, SubjectRightsLookup)
+	if held {
+		return ErrSubjectFilesUnavailable
+	}
+	return nil
+}
+
 func (s *sqlStore) CountSubject(ctx context.Context, subject string) (map[string]int64, error) {
+	if err := s.requireNonRuntimeForSubjectRights("CountSubject"); err != nil {
+		return nil, err
+	}
 	if err := s.unhandledVoiceTurnSubjects(ctx); err != nil {
+		return nil, err
+	}
+	tx, err := s.beginSubjectSnapshot(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback() //nolint:errcheck // read-only snapshot
+	if err := s.requireSubjectFileCustody(ctx, tx, subject, SubjectReference(subject)); err != nil {
 		return nil, err
 	}
 	counts := map[string]int64{}
 	for _, t := range s.heldTables() {
-		n, err := s.countHeld(ctx, s.db, t, subject)
+		n, err := s.countHeld(ctx, tx, t, subject)
 		if err != nil {
 			return nil, fmt.Errorf("count %s: %w", t.name, err)
 		}
@@ -246,6 +311,9 @@ func (s *sqlStore) CountSubject(ctx context.Context, subject string) (map[string
 
 func (s *sqlStore) DeleteSubject(ctx context.Context, subject string) (SubjectDeleteResult, error) {
 	result := SubjectDeleteResult{Rows: map[string]int64{}}
+	if err := s.requireNonRuntimeForSubjectRights("DeleteSubject"); err != nil {
+		return result, err
+	}
 	if err := s.unhandledVoiceTurnSubjects(ctx); err != nil {
 		return result, err
 	}
@@ -262,6 +330,9 @@ func (s *sqlStore) DeleteSubject(ctx context.Context, subject string) (SubjectDe
 		return result, err
 	}
 	defer tx.Rollback() //nolint:errcheck // rollback after commit is harmless
+	if err := s.requireSubjectFileCustody(ctx, tx, subject, ref); err != nil {
+		return result, err
+	}
 	scopeIDs, err := s.subjectScopeIDsInTx(ctx, tx, subject)
 	if err != nil {
 		return result, err
@@ -302,6 +373,11 @@ func (s *sqlStore) DeleteSubject(ctx context.Context, subject string) (SubjectDe
 		if n, err := res.RowsAffected(); err == nil {
 			result.Rows["storage_scopes"] += n
 		}
+	}
+	// Recheck before commit. Even a newly captured file that the inventory
+	// missed must roll back all deletes. The independent write fence stays.
+	if err := s.requireSubjectFileCustody(ctx, tx, "", ref); err != nil {
+		return SubjectDeleteResult{}, err
 	}
 	if err := tx.Commit(); err != nil {
 		return result, err
@@ -445,6 +521,9 @@ func (s *sqlStore) clearPending(ctx context.Context, ref, kind, path string) err
 }
 
 func (s *sqlStore) PendingErasure(ctx context.Context, subjectRef string) (bool, error) {
+	if err := s.requireNonRuntimeForSubjectRights("PendingErasure"); err != nil {
+		return false, err
+	}
 	var n int64
 	if err := s.db.QueryRowContext(ctx, s.dialect.rebind(`SELECT COUNT(*) FROM subject_erasure_pending_files WHERE subject_ref = ?`), subjectRef).Scan(&n); err != nil {
 		return false, err
@@ -459,6 +538,12 @@ func (s *sqlStore) PendingErasure(ctx context.Context, subjectRef string) (bool,
 // tries again instead of claiming completion.
 func (s *sqlStore) ResumeErasure(ctx context.Context, subjectRef string) (SubjectDeleteResult, error) {
 	result := SubjectDeleteResult{Rows: map[string]int64{}}
+	if err := s.requireNonRuntimeForSubjectRights("ResumeErasure"); err != nil {
+		return result, err
+	}
+	if s.subjectFilesUnavailable {
+		return result, s.requireSubjectFileCustody(ctx, s.db, "", subjectRef)
+	}
 	managed, err := s.pendingFiles(ctx, subjectRef, pendingManaged)
 	if err != nil {
 		return result, fmt.Errorf("read pending files: %w", err)
@@ -496,6 +581,12 @@ func (s *sqlStore) ResumeErasure(ctx context.Context, subjectRef string) (Subjec
 }
 
 func (s *sqlStore) ClearPendingWakeword(ctx context.Context, subjectRef string, paths []string) error {
+	if err := s.requireNonRuntimeForSubjectRights("ClearPendingWakeword"); err != nil {
+		return err
+	}
+	if s.subjectFilesUnavailable {
+		return ErrSubjectFilesUnavailable
+	}
 	for _, p := range paths {
 		if err := s.clearPending(ctx, subjectRef, pendingWakeword, p); err != nil {
 			return fmt.Errorf("clear pending file: %w", err)
@@ -525,6 +616,9 @@ func (s *sqlStore) removeRecordedFile(ctx context.Context, path string) (bool, e
 // request can never lift the fence of an erasure still in progress, and a
 // fence whose erasure crashed is lifted by the next request that finds it done.
 func (s *sqlStore) FinishErasure(ctx context.Context, subjectRef string) error {
+	if err := s.requireNonRuntimeForSubjectRights("FinishErasure"); err != nil {
+		return err
+	}
 	tx, err := s.beginErasureTx(ctx)
 	if err != nil {
 		return err

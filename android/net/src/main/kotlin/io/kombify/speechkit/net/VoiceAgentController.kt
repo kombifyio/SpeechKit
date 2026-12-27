@@ -49,6 +49,8 @@ data class VoiceAgentUiState(
     val errorClass: VoiceErrorClass? = null,
     /** Last transcript event, independent of subsequent listening/processing phases. */
     val latestSpeaker: Speaker? = null,
+    /** No private chat binding or tool authority was granted for this session. */
+    val mediaOnly: Boolean = false,
 ) {
     /**
      * The conversation phases a surface has to render. Deliberately the
@@ -193,9 +195,19 @@ class VoiceAgentController(
             }
             throw failure
         }
-        require(target == null || mint.aiSessionId == target.aiSessionId) { "Voice session does not match the selected chat" }
+        // Only a server-declared, unbound media session can continue without
+        // the selected chat. Keep its audio separate from account receipts.
+        val bound = target != null && !mint.mediaOnly
+        if (mint.mediaOnly) {
+            require(mint.aiSessionId == null && mint.budgetExpiresAt.isEmpty() && mint.sessionExpiresAt.isEmpty()) {
+                "Media-only voice cannot carry a chat or renewal"
+            }
+        } else {
+            require(target == null || mint.aiSessionId == target.aiSessionId) { "Voice session does not match the selected chat" }
+        }
         require(sameVoiceOrigin(activeServer.normalizedBaseUrl, mint.wsUrl)) { "Voice session URL does not match the selected origin" }
-        if (target != null) {
+        _state.value = _state.value.copy(mediaOnly = mint.mediaOnly)
+        if (bound) {
             val store = io.kombify.speechkit.store.RoomStore(requireNotNull(context))
             try {
                 // Persist before opening media: recovery can list server-owned turns
@@ -206,7 +218,11 @@ class VoiceAgentController(
         val live = client.connect(mint, context?.let { StoredConnectionSelection(it) }, activeServer.takeIf { context != null })
         session = live
         try {
-            live.start(if (target != null) options.copy(turnReceipts = true) else options)
+            live.start(when {
+                mint.mediaOnly -> VoiceAgentStartFrame(locale = options.locale, mediaTransport = "websocket")
+                bound -> options.copy(turnReceipts = true)
+                else -> options
+            })
         } catch (failure: Throwable) {
             session = null
             runCatching { live.close() }
@@ -222,7 +238,9 @@ class VoiceAgentController(
             val renewing = if (session === live) scheduleRenewal(activeServer, mint) else null
             try {
                 live.events.collect { event ->
-                    if (event is VoiceAgentEvent.TurnReceipt && target != null) {
+                    if (mint.mediaOnly && (event is VoiceAgentEvent.TurnReceipt ||
+                            event is VoiceAgentEvent.ToolCall || event is VoiceAgentEvent.DeviceAction)) return@collect
+                    if (event is VoiceAgentEvent.TurnReceipt && bound) {
                         val turn = event.turn
                         require(turn.sessionId == mint.sessionId && turn.turnId.startsWith("${mint.sessionId}:") && turn.status in setOf("unknown", "dispatched", "completed"))
                         val store = context?.let { io.kombify.speechkit.store.RoomStore(it) }

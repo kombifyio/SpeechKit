@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	framework "github.com/kombifyio/SpeechKit/pkg/speechkit"
@@ -23,6 +24,13 @@ import (
 // via Go's field promotion.
 type sqlStore struct {
 	db                          *sql.DB
+	postgresRuntimeRole         bool
+	postgresSystemRole          bool
+	subjectFilesUnavailable     bool
+	postgresEnforceDBContext    bool
+	dbContextVerified           atomic.Int64
+	dbContextAbsent             atomic.Int64
+	dbContextRejected           atomic.Int64
 	voiceTurnCustodyProof       string
 	voiceTurnAdmission          string
 	voiceTurnAdmissionPublicKey string
@@ -102,18 +110,36 @@ func (s *sqlStore) SemanticCapabilities(context.Context) SemanticCapabilities {
 }
 
 func (s *sqlStore) scopeID(ctx context.Context) (int64, error) {
+	return s.scopeIDIn(ctx, s.db)
+}
+
+func (s *sqlStore) scopeIDIn(ctx context.Context, q sqlExecutor) (int64, error) {
 	scope, err := effectiveStoreScope(ctx, s.defaultScope, s.scopePolicy)
 	if err != nil {
 		return 0, err
 	}
-	return s.scopeIDForScope(ctx, scope)
+	return s.scopeIDForScopeIn(ctx, q, scope)
 }
 
 func (s *sqlStore) scopeIDForScope(ctx context.Context, scope speechstorage.Scope) (int64, error) {
+	var id int64
+	err := s.withQuery(ctx, false, func(q sqlExecutor) error {
+		var innerErr error
+		id, innerErr = s.scopeIDForScopeIn(ctx, q, scope)
+		return innerErr
+	})
+	return id, err
+}
+
+func (s *sqlStore) scopeIDForScopeIn(ctx context.Context, q sqlExecutor, scope speechstorage.Scope) (int64, error) {
 	if s.dialect.isPostgres() {
-		return ensurePostgresScopeID(ctx, s.db, scope)
+		return ensurePostgresScopeID(ctx, q, scope)
 	}
-	return ensureSQLiteScopeID(ctx, s.db, scope)
+	return ensureSQLiteScopeID(ctx, q, scope)
+}
+
+func (s *sqlStore) lookupScopeIDForScopeIn(ctx context.Context, q sqlExecutor, scope speechstorage.Scope) (int64, bool, error) {
+	return lookupScopeID(ctx, q, s.dialect, scope)
 }
 
 func (s *sqlStore) transcriptionModelHint(provider string) string {
@@ -178,7 +204,7 @@ func (s *sqlStore) discardUncommittedAudio(ctx context.Context, path string, com
 }
 
 func (s *sqlStore) scheduleMaintenance() {
-	if !s.maintenanceConfigured() && !s.hygieneConfigured() {
+	if (s.postgresRuntimeRole && s.postgresEnforceDBContext) || (!s.maintenanceConfigured() && !s.hygieneConfigured()) {
 		return
 	}
 	go s.runMaintenancePass()
@@ -192,7 +218,7 @@ func (s *sqlStore) scheduleMaintenance() {
 // opens and keeps applying it daily, whether or not anything is written
 // later: a store that is only read from must still forget on schedule.
 func (s *sqlStore) startMaintenance() {
-	if !s.maintenanceConfigured() && !s.hygieneConfigured() {
+	if (s.postgresRuntimeRole && s.postgresEnforceDBContext) || (!s.maintenanceConfigured() && !s.hygieneConfigured()) {
 		return
 	}
 	s.runMaintenancePass()

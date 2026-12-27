@@ -7,35 +7,49 @@ import (
 )
 
 func (s *sqlStore) ListRecordingSessions(ctx context.Context, opts ListOpts) ([]RecordingSession, error) {
-	scopes, err := s.scopes(ctx)
-	if err != nil {
-		return nil, err
-	}
-	return s.listRecordingSessionsIn(ctx, scopes, opts)
+	sessions := []RecordingSession{}
+	err := s.withQuery(ctx, true, func(q sqlExecutor) error {
+		scopes, found, err := s.readScopesIn(ctx, q)
+		if err != nil {
+			return err
+		}
+		if !found {
+			return nil
+		}
+		sessions, err = s.listRecordingSessionsIn(ctx, q, scopes, opts)
+		return err
+	})
+	return sessions, err
 }
 
 func (s *sqlStore) GetRecordingSession(ctx context.Context, id int64) (*RecordingSession, error) {
-	scopes, err := s.scopes(ctx)
-	if err != nil {
-		return nil, err
-	}
-	inScope, scopeArgs := scopes.where("scope_id")
-	row := s.db.QueryRowContext(ctx, s.dialect.rebind(recordingSessionSelectSQL+` WHERE id = ? AND `+inScope), scopedArgs(scopeArgs, id)...)
-	session, err := scanRecordingSession(row)
-	if err != nil {
-		return nil, err
-	}
-	session.Segments, err = s.listRecordingSessionSegments(ctx, session.ID)
-	if err != nil {
-		return nil, err
-	}
-	if session.Notes, err = s.GetRecordingSessionNotes(ctx, session.ID); err != nil {
-		return nil, err
-	}
-	if session.Snapshots, err = s.loadRecordingSessionSnapshots(ctx, session.ID); err != nil {
-		return nil, err
-	}
-	return session, nil
+	var session *RecordingSession
+	err := s.withQuery(ctx, true, func(q sqlExecutor) error {
+		scopes, found, err := s.readScopesIn(ctx, q)
+		if err != nil {
+			return err
+		}
+		if !found {
+			return sql.ErrNoRows
+		}
+		inScope, scopeArgs := scopes.where("scope_id")
+		row := q.QueryRowContext(ctx, s.dialect.rebind(recordingSessionSelectSQL+` WHERE id = ? AND `+inScope), scopedArgs(scopeArgs, id)...)
+		session, err = scanRecordingSession(row)
+		if err != nil {
+			return err
+		}
+		if session.Segments, err = s.listRecordingSessionSegmentsIn(ctx, q, session.ID); err != nil {
+			return err
+		}
+		if session.Notes, err = s.loadRecordingSessionNotesIn(ctx, q, session.ID); err != nil {
+			return err
+		}
+		if session.Snapshots, err = s.loadRecordingSessionSnapshotsIn(ctx, q, session.ID); err != nil {
+			return err
+		}
+		return nil
+	})
+	return session, err
 }
 
 const recordingSessionSelectSQL = `SELECT id, external_id, kind, status, capture_status, summary_status, summary_error,
@@ -111,25 +125,17 @@ func scanRecordingSession(row recordingSessionRow) (*RecordingSession, error) {
 	return &session, nil
 }
 
-func (s *sqlStore) ensureRecordingSessionInScope(ctx context.Context, id, _ int64) error {
-	scopes, err := s.scopes(ctx)
-	if err != nil {
-		return err
-	}
+func (s *sqlStore) ensureRecordingSessionInScopeIn(ctx context.Context, q sqlExecutor, scopes scopeSet, id int64) error {
 	inScope, scopeArgs := scopes.where("scope_id")
 	var found int64
-	err = s.db.QueryRowContext(ctx, s.dialect.rebind(`SELECT id FROM recording_sessions WHERE id = ? AND `+inScope), scopedArgs(scopeArgs, id)...).Scan(&found)
-	if err != nil {
-		return err
-	}
-	return nil
+	return q.QueryRowContext(ctx, s.dialect.rebind(`SELECT id FROM recording_sessions WHERE id = ? AND `+inScope), scopedArgs(scopeArgs, id)...).Scan(&found)
 }
 
-func (s *sqlStore) listRecordingSessionsByScopeID(ctx context.Context, scopeID int64, opts ...ListOpts) ([]RecordingSession, error) {
-	return s.listRecordingSessionsIn(ctx, scopeSet{own: scopeID, ids: []int64{scopeID}}, opts...)
+func (s *sqlStore) listRecordingSessionsByScopeIDIn(ctx context.Context, q sqlExecutor, scopeID int64, opts ...ListOpts) ([]RecordingSession, error) {
+	return s.listRecordingSessionsIn(ctx, q, scopeSet{own: scopeID, ids: []int64{scopeID}}, opts...)
 }
 
-func (s *sqlStore) listRecordingSessionsIn(ctx context.Context, scopes scopeSet, opts ...ListOpts) ([]RecordingSession, error) {
+func (s *sqlStore) listRecordingSessionsIn(ctx context.Context, q sqlExecutor, scopes scopeSet, opts ...ListOpts) ([]RecordingSession, error) {
 	inScope, args := scopes.where("scope_id")
 	query := recordingSessionSelectSQL + ` WHERE ` + inScope
 	if len(opts) > 0 {
@@ -146,26 +152,31 @@ func (s *sqlStore) listRecordingSessionsIn(ctx context.Context, scopes scopeSet,
 			args = append(args, limit)
 		}
 	}
-	rows, err := s.db.QueryContext(ctx, s.dialect.rebind(query), args...)
+	rows, err := q.QueryContext(ctx, s.dialect.rebind(query), args...)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close() //nolint:errcheck // deferred rows close, error not actionable.
-
-	var sessions []RecordingSession
+	sessions := []RecordingSession{}
 	for rows.Next() {
 		session, err := scanRecordingSession(rows)
 		if err != nil {
-			return nil, err
-		}
-		session.Segments, err = s.listRecordingSessionSegments(ctx, session.ID)
-		if err != nil {
+			_ = rows.Close()
 			return nil, err
 		}
 		sessions = append(sessions, *session)
 	}
-	if sessions == nil {
-		sessions = []RecordingSession{}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return nil, err
 	}
-	return sessions, rows.Err()
+	_ = rows.Close()
+	// Load segments after closing the outer cursor so a single transaction
+	// connection (pgx) never holds two active result sets at once.
+	for i := range sessions {
+		sessions[i].Segments, err = s.listRecordingSessionSegmentsIn(ctx, q, sessions[i].ID)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return sessions, nil
 }

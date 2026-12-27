@@ -8,17 +8,16 @@ import (
 // UpdateTranscriptionAudio completes an existing live entry using the same
 // scoped asset persistence and retention policy as batch dictation.
 func (s *sqlStore) UpdateTranscriptionAudio(ctx context.Context, id, durationMs int64, audioData []byte) error {
-	scopes, err := s.scopes(ctx)
-	if err != nil {
-		return err
-	}
 	// The file is written before the write transaction opens: no disk I/O while
 	// holding the write lock an erasure may be waiting for.
 	var existing int
-	if err := s.db.QueryRowContext(ctx, s.dialect.rebind(`SELECT COUNT(*) FROM transcription_audio_assets WHERE transcription_id = ? AND role = 'source'`), id).Scan(&existing); err != nil {
+	if err := s.withQuery(ctx, true, func(q sqlExecutor) error {
+		return q.QueryRowContext(ctx, s.dialect.rebind(`SELECT COUNT(*) FROM transcription_audio_assets WHERE transcription_id = ? AND role = 'source'`), id).Scan(&existing)
+	}); err != nil {
 		return err
 	}
 	var persisted string
+	var err error
 	if existing == 0 {
 		persisted, err = s.persistAudio(audioAssetInputFromBytes(audioData), "")
 		if err != nil {
@@ -27,11 +26,15 @@ func (s *sqlStore) UpdateTranscriptionAudio(ctx context.Context, id, durationMs 
 	}
 	committed := false
 	defer func() { s.discardUncommittedAudio(ctx, persisted, committed) }()
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.beginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback() //nolint:errcheck // rollback after commit is harmless
+	scopes, err := s.scopesIn(ctx, tx)
+	if err != nil {
+		return err
+	}
 	inScope, scopeArgs := scopes.where("scope_id")
 	result, err := tx.ExecContext(ctx, s.dialect.rebind(`UPDATE transcriptions SET duration_ms = ? WHERE id = ? AND `+inScope), append([]any{durationMs, id}, scopeArgs...)...)
 	if err != nil {

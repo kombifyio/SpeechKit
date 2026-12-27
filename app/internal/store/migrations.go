@@ -123,6 +123,13 @@ func runPostgresMigrationChain(ctx context.Context, db *sql.DB, pendingOnly bool
 	if err := ensureSchemaMigrations(ctx, db, "postgres"); err != nil {
 		return fmt.Errorf("migrate postgres ledger: %w", err)
 	}
+	// On databases where kombify_ctx.role_class already exists (for example,
+	// after 043/045), register the migration owner as class='system' before
+	// running the chain so replayed legacy DML steps and future backfill
+	// migrations satisfy FORCE ROW LEVEL SECURITY.
+	if err := ensurePostgresMigrationOwnerSystemRole(ctx, db); err != nil {
+		return err
+	}
 	for _, migration := range postgresMigrations() {
 		if pendingOnly {
 			if err := applyHostedPostgresMigration(ctx, db, migration, indexReadback[migration.version]); err != nil {
@@ -134,7 +141,7 @@ func runPostgresMigrationChain(ctx context.Context, db *sql.DB, pendingOnly bool
 			return fmt.Errorf("migrate %s: %w", migration.version, err)
 		}
 	}
-	return nil
+	return ensurePostgresMigrationOwnerSystemRole(ctx, db)
 }
 
 // postgresMigrations is the ordered Postgres chain. The governed migration
@@ -191,6 +198,9 @@ func postgresMigrations() []storeMigration {
 		postgresLedgerTxMigration("postgres:040_subject_erasure_clean_handles", subjectErasureProtocolStep(postgresMigration040)),
 		postgresLedgerTxMigration("postgres:041_voice_journal_subject_erasure", schemaQualifiedStep(postgresMigration041)),
 		postgresLedgerTxMigration("postgres:042_edge_nonces", schemaQualifiedStep(postgresMigration042)),
+		postgresLedgerTxMigration("postgres:043_kombify_ctx_v1", kombifyCtxStep(postgresMigration043)),
+		postgresLedgerTxMigration("postgres:044_edge_nonces_function_acl", schemaQualifiedStep(postgresMigration044)),
+		postgresLedgerTxMigration("postgres:045_tenant_rls_enforcement", tenantRLSEnforcementStep(postgresMigration045)),
 	}
 }
 

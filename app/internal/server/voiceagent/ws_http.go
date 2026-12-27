@@ -11,14 +11,14 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
 	"net/http"
-	"strconv"
 	"strings"
 	"time"
 
 	"github.com/kombifyio/SpeechKit/app/internal/server/httpx"
 	"github.com/kombifyio/SpeechKit/app/internal/server/middleware"
-	"github.com/kombifyio/SpeechKit/app/internal/server/storageauth"
+	"github.com/kombifyio/SpeechKit/app/internal/server/transcripts"
 	"github.com/kombifyio/SpeechKit/app/internal/server/wssession"
 	"github.com/kombifyio/SpeechKit/app/internal/store"
 	"github.com/kombifyio/SpeechKit/pkg/speechkit/x/voiceagent/responses"
@@ -29,6 +29,7 @@ import (
 type createSessionResponse struct {
 	SessionID       string `json:"session_id"`
 	AISessionID     string `json:"ai_session_id,omitempty"`
+	MediaOnly       bool   `json:"media_only,omitempty"`
 	WSURL           string `json:"ws_url"`
 	WSSubprotocol   string `json:"ws_subprotocol,omitempty"`
 	Ticket          string `json:"ticket"`
@@ -112,7 +113,7 @@ func (h *Handler) itemHandler(w http.ResponseWriter, r *http.Request) {
 	case subresource == "" && r.Method == http.MethodDelete:
 		h.deleteSession(w, r, sessionID)
 	case (subresource == "transcript" || subresource == "summary") && r.Method == http.MethodGet:
-		h.persistedSessionSubresource(w, r, sessionID, subresource)
+		transcripts.New(h.store).ServeVoiceAgentSession(w, r)
 	default:
 		w.Header().Set("Allow", "GET (ws/transcript/summary), DELETE")
 		httpx.WriteError(w, http.StatusMethodNotAllowed, "method_not_allowed",
@@ -168,50 +169,6 @@ func (h *Handler) turnReceipt(w http.ResponseWriter, r *http.Request, sessionID,
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
 	_ = json.NewEncoder(w).Encode(receipt)
-}
-
-func (h *Handler) persistedSessionSubresource(w http.ResponseWriter, r *http.Request, sessionID, subresource string) {
-	vs, ok := h.store.(store.VoiceAgentSessionStore)
-	if h.store == nil || !ok {
-		httpx.WriteError(w, http.StatusServiceUnavailable, "store_unavailable", "voice agent session storage is not configured")
-		return
-	}
-	id, err := strconv.ParseInt(strings.TrimSpace(sessionID), 10, 64)
-	if err != nil || id <= 0 {
-		httpx.WriteError(w, http.StatusNotFound, "session_not_found", "voice agent session id must be numeric")
-		return
-	}
-	session, err := vs.GetVoiceAgentSession(r.Context(), id)
-	if err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			httpx.WriteError(w, http.StatusNotFound, "session_not_found", "voice agent session not found")
-			return
-		}
-		httpx.WriteError(w, http.StatusInternalServerError, "session_read_failed", err.Error())
-		return
-	}
-	if !storageauth.CanReadOwned(r, session.OwnerUserID, session.OwnerOrgID) {
-		httpx.WriteError(w, http.StatusForbidden, "forbidden", "voice agent session is not owned by this caller")
-		return
-	}
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusOK)
-	if subresource == "transcript" {
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"id":         session.ID,
-			"transcript": session.Transcript,
-			"turns":      session.Turns,
-			"language":   session.Language,
-			"created_at": session.CreatedAt,
-		})
-		return
-	}
-	_ = json.NewEncoder(w).Encode(map[string]any{
-		"id":         session.ID,
-		"summary":    session.Summary,
-		"language":   session.Language,
-		"created_at": session.CreatedAt,
-	})
 }
 
 func (h *Handler) createSession(w http.ResponseWriter, r *http.Request) {
@@ -387,6 +344,28 @@ func (h *Handler) createSession(w http.ResponseWriter, r *http.Request) {
 			session.VoicePrefs = wssession.VoicePrefs{}
 			session.VoiceRoutePin = nil
 			session.VoiceAgentBinding = wssession.VoiceAgentBinding{}
+		} else if !id.VoiceInDoubt && h.vocabulary != nil {
+			// Resolve the owner's recognition vocabulary at HTTP session-mint
+			// time while the verified database context token is valid. The
+			// ticketed WebSocket upgrade carries no DB context token and may
+			// outlive its TTL.
+			mintLocale := strings.TrimSpace(input.Locale)
+			if strings.EqualFold(mintLocale, "auto") {
+				mintLocale = ""
+			}
+			vocab, vocabErr := h.vocabulary(r.Context(), id.UserID, id.OrgID, session.VoicePrefs, mintLocale)
+			if store.IsDBContextError(vocabErr) {
+				h.manager.Remove(session.ID)
+				writeVoiceAgentDBContextError(r.Context(), w, vocabErr)
+				return
+			}
+			session.Vocabulary = &wssession.VocabularySnapshot{
+				Locale:    mintLocale,
+				Keyterms:  append([]string(nil), vocab.Keyterms...),
+				Prompt:    vocab.Prompt,
+				Hint:      vocab.Hint,
+				Normalize: vocab.Normalize,
+			}
 		}
 	}
 	if err != nil {
@@ -428,6 +407,7 @@ func (h *Handler) createSession(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewEncoder(w).Encode(createSessionResponse{
 		SessionID:        session.ID,
 		AISessionID:      session.AISessionID,
+		MediaOnly:        session.Owner.VoiceInDoubt,
 		WSURL:            wsURL,
 		WSSubprotocol:    wsSubprotocol,
 		Ticket:           ticket,
@@ -538,8 +518,10 @@ func (h *Handler) renewSession(w http.ResponseWriter, r *http.Request, sessionID
 		h.reportVoiceUsage(settlement, "", VoiceUsage{SessionID: "renewal-" + budget.ReservationID, ReservationID: budget.ReservationID,
 			ReceiptToken: budget.ReceiptToken,
 			OwnerUserID:  id.UserID, OwnerOrgID: id.OrgID})
-		budget = h.manager.GrantGraceBudget(sessionID, Identity{UserID: id.UserID, OrgID: id.OrgID})
-		err = nil
+		budget = wssession.GraceBudget(time.Now())
+		// The same owner and live renewer must accept this deadline. A
+		// failed swap never becomes a successful renewal.
+		err = h.manager.RenewVoiceBudget(sessionID, Identity{UserID: id.UserID, OrgID: id.OrgID}, budget)
 	}
 	if err == nil {
 		// The session adopted the renewed reservation and settles it itself; a swap that fails now (the session's
@@ -564,9 +546,11 @@ func (h *Handler) renewSession(w http.ResponseWriter, r *http.Request, sessionID
 			SessionExpiresAt: sessionDeadline(h.manager.AgentAuthorityOf(sessionID), budget.ExpiresAt)})
 		return
 	}
-	h.reportVoiceUsage(settlement, "", VoiceUsage{SessionID: "renewal-" + budget.ReservationID, ReservationID: budget.ReservationID,
-		ReceiptToken: budget.ReceiptToken,
-		OwnerUserID:  id.UserID, OwnerOrgID: id.OrgID})
+	if !budget.Grace {
+		h.reportVoiceUsage(settlement, "", VoiceUsage{SessionID: "renewal-" + budget.ReservationID, ReservationID: budget.ReservationID,
+			ReceiptToken: budget.ReceiptToken,
+			OwnerUserID:  id.UserID, OwnerOrgID: id.OrgID})
+	}
 	switch {
 	case errors.Is(err, wssession.ErrSessionNotFound):
 		httpx.WriteError(w, http.StatusNotFound, "session_not_found", "No live voice session matches this renewal.")
@@ -664,6 +648,17 @@ func (h *Handler) issueSessionLiveKitToken(ctx context.Context, session *Managed
 // declares it, and the Gateway release refuses to publish an edge that enforces another
 // kind (platform-mf1b4z), so the edge and this server cannot drift apart again.
 const VoiceBudgetKind = "speechkit.minutes"
+
+func writeVoiceAgentDBContextError(ctx context.Context, w http.ResponseWriter, err error) {
+	slog.ErrorContext(ctx, "voiceagent: session mint vocabulary rejected by database context", "db_context_error", true, "err", err)
+	if errors.Is(err, store.ErrMissingDBContext) {
+		httpx.WriteError(w, http.StatusServiceUnavailable, "db_context_required",
+			"verified database context token is required for this request")
+		return
+	}
+	httpx.WriteError(w, http.StatusForbidden, "db_context_rejected",
+		"database context token was rejected or does not match the authenticated caller")
+}
 
 // All SpeechKit voice modes (dictation, assist and voice agent) settle 1:1 against
 // Cloud voice minutes (D-2026-12-20-02). Any legacy credit-settlement reporter still

@@ -194,7 +194,8 @@ func parseHomeIntent(transcript string) (homeIntent, bool) {
 	for len(words) > 0 && homeLeadingAddress[words[0]] {
 		words = words[1:]
 	}
-	if len(words) == 0 || len(words) > maxHomeIntentWords || questionOpeners[words[0]] || homeQuestionStart[words[0]] {
+	if len(words) == 0 || len(words) > maxHomeIntentWords || homeOpenEnd[words[len(words)-1]] ||
+		questionOpeners[words[0]] || homeQuestionStart[words[0]] {
 		return homeIntent{}, false
 	}
 	var intent homeIntent
@@ -713,16 +714,16 @@ func planHomeCommands(intent homeIntent, devices []*homeDevice) (*homePlan, bool
 	return plan, len(plan.commands) > 0
 }
 
-// currentLevel is a light's brightness now: 0 when it is off, unknown without a state.
+// Turning a lamp on can restore any previous brightness. Its state alone
+// never establishes a level unless the light is off.
 func (d *homeDevice) currentLevel() (int, bool) {
 	switch d.State {
 	case "off":
 		return 0, true
 	case "on":
-		if d.BrightnessPct != nil {
+		if d.BrightnessPct != nil && *d.BrightnessPct >= 0 && *d.BrightnessPct <= 100 {
 			return *d.BrightnessPct, true
 		}
-		return 100, true
 	}
 	return 0, false
 }

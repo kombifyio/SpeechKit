@@ -310,7 +310,7 @@ func (p *devicePairing) poll(w http.ResponseWriter, r *http.Request, id string) 
 	dev, token, err := p.registry.Issue(taken.Name, taken.Kind, taken.HardwareID, taken.Source, now)
 	if err != nil {
 		p.requests.Restore(taken, secret)
-		slog.Error("device pairing: could not store the device", "request_id", taken.ID, "err", err)
+		slog.ErrorContext(r.Context(), "device pairing: could not store the device", "request_id", taken.ID, "err", err)
 		writePairingError(w, http.StatusInternalServerError, "device_store_failed", "the server could not store the device; poll again")
 		return
 	}
@@ -355,7 +355,7 @@ func (p *devicePairing) serveDevice(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err != nil {
-		slog.Error("device revoked in memory but not persisted", "device_id", dev.ID, "err", err)
+		slog.ErrorContext(r.Context(), "device revoked in memory but not persisted", "device_id", dev.ID, "err", err)
 		writePairingError(w, http.StatusInternalServerError, "device_store_failed", "revoked until restart; the registry file could not be written")
 		return
 	}

@@ -65,7 +65,7 @@ func applyNativeDelegation(cfg *LiveConfigFrame, provider string) {
 	prompt := "\n\nYou are the user's Companion. Speak naturally." + replyLanguageRule(cfg.Locale) + spokenLengthRule +
 		" Answer ordinary conversation directly. Never claim you cannot do something, look something up, control a device, set a timer, play media, or save a note when one of your tools can fulfill or delegate it." +
 		" Always route personal account data, memory, Supply Dock tools, homelab/device state, web lookups, or multi-step actions through " + nativeCompanionTool + "." +
-		" Call the needed tool immediately without speaking a filler phrase first." +
+		" Call the needed tool immediately. Never announce the lookup or narrate tool use." +
 		" If a tool returns \"" + nativeInterruptedResult + "\", the user interrupted: say nothing and listen."
 	// Gemini Live (with thinking enabled) and legacy extended-thinking Live models reject blocking tools, and Gemini calls non-blocking natively.
 	behavior := "blocking"
@@ -77,7 +77,7 @@ func applyNativeDelegation(cfg *LiveConfigFrame, provider string) {
 	cfg.Tools = append(cfg.Tools, notesAndSummaryToolDefinitions(behavior, cfg.notesToolAvailable(), cfg.summaryToolAvailable())...)
 	prompt += " Use " + nativeVoiceTimerTool + " for timers/alarms and " + nativeVoiceMediaTool + " for music/media or device volume/mute directly (no Supply Dock required)."
 	if cfg.HomeEndpoint != "" {
-		prompt += " Use " + nativeVoiceHomeTool + " for quick smart-home device control."
+		prompt += " For a direct light, scene or blind command call " + nativeVoiceHomeTool + " once, without a second delegation. Relay its brief confirmation exactly. Never retry a handled command."
 	}
 	if cfg.notesToolAvailable() {
 		prompt += " Use " + nativeSaveNoteTool + " to save spoken notes in the user's notes workspace."
@@ -151,10 +151,8 @@ func (cfg LiveConfigFrame) wikiToolsAvailable() bool {
 // has not arrived), that turn's Done is still in flight: it joins
 // heardStaleDones so the delayed Done is later recognised as stale and
 // never clears the successor's captured transcript. The captured heard
-// transcript at bind time belongs to the newly bound final (delegateTurns
-// captured it from this same message before bindFinalTurn ran), so
-// heardTurnID follows it — unless a delegation already took the transcript,
-// in which case there is nothing captured to associate. Lock order: this
+// transcript at bind time belongs to the newly bound final. Binding its
+// identity must not retire a tool that arrived before it. Lock order: this
 // takes heardMu while bindFinalTurn holds delegMu; no path takes delegMu
 // while holding heardMu, so the order cannot deadlock.
 func (p *registeredNativeProvider) noteBoundHeardTurn(turnID string) {
@@ -164,8 +162,6 @@ func (p *registeredNativeProvider) noteBoundHeardTurn(turnID string) {
 	p.heardMu.Lock()
 	defer p.heardMu.Unlock()
 	if p.boundTurnID != turnID {
-		p.heardEpoch++
-		p.clearActiveEscalation()
 		if p.boundTurnID != "" && p.heardReplySeen {
 			p.heardStaleDones = append(p.heardStaleDones, p.boundTurnID)
 			p.heardReplySeen = false
@@ -205,6 +201,7 @@ func (p *registeredNativeProvider) consumeHeardStaleDoneLocked(message *LiveMess
 
 func (p *registeredNativeProvider) delegateTurns(message *LiveMessage) bool {
 	consumed := len(message.ToolCalls) > 0 || len(message.ToolCallCancellationIDs) > 0
+	p.filterCallerItem(message)
 	p.noteSpoken(message)
 	p.heardMu.Lock()
 	if message.Interrupted {
@@ -223,25 +220,14 @@ func (p *registeredNativeProvider) delegateTurns(message *LiveMessage) bool {
 				p.heardStaleDones = append(p.heardStaleDones, p.boundTurnID)
 			}
 		}
-		p.heard, p.heardObserved, p.heardDone, p.heardTaken, p.heardTurnID = "", "", false, false, ""
+		// receive already canceled and retired the previous capture.
 		p.heardReplySeen = false
-		p.heardEpoch++
-		p.clearActiveEscalation()
 	}
-	if message.InputTranscript != "" {
-		if full, ok := message.ProviderMetadata["transcript"].(string); ok {
-			p.heard = full // Cumulative transcript that may correct earlier words.
-		} else {
-			if p.heard != "" && !strings.HasSuffix(p.heard, " ") && !strings.HasPrefix(message.InputTranscript, " ") {
-				p.heard += " "
-			}
-			p.heard += message.InputTranscript
-		}
-		p.heardObserved = p.heard
-		p.heardAt = time.Now()
-	}
-	if message.InputTranscriptDone {
-		p.heardDone = true
+	p.captureHeardLocked(message)
+	if message.InputTranscriptDone && p.provider == "gemini" {
+		// Gemini can finish with just the last fragment or an empty marker.
+		// Bind delegation to the same words the tools will consume.
+		message.InputTranscript = p.heard
 	}
 	if !message.Interrupted && len(message.ToolCalls) == 0 {
 		if len(message.Audio) > 0 || message.OutputTranscript != "" {
@@ -250,7 +236,9 @@ func (p *registeredNativeProvider) delegateTurns(message *LiveMessage) bool {
 			// a later synthetic tool call with stale caller speech. The
 			// reply counts as started for this turn either way.
 			p.heardReplySeen = true
-			p.heard, p.heardObserved, p.heardDone, p.heardTaken, p.heardTurnID = "", "", false, false, ""
+			if (p.heard != "" || p.heardChanged != nil || p.speechWork != nil) && !p.speechPendingLocked() {
+				p.resetHeardLocked()
+			}
 		}
 		if message.Done {
 			// A Done that closes a superseded turn must not clear the
@@ -259,13 +247,16 @@ func (p *registeredNativeProvider) delegateTurns(message *LiveMessage) bool {
 			// tracker makes the same decision for delivery from its own
 			// queue; this provider-local record is consumed here only.
 			if !p.consumeHeardStaleDoneLocked(message) {
-				p.heard, p.heardObserved, p.heardDone, p.heardTaken, p.heardTurnID = "", "", false, false, ""
+				// OpenAI closes a tool-only response before the tool's input
+				// transcript can arrive. It does not end the caller's turn.
+				if !p.speechPendingLocked() {
+					p.resetHeardLocked()
+				}
 				p.heardReplySeen = false
-				p.heardEpoch++
-				p.clearActiveEscalation()
 			}
 		}
 	}
+	epoch := p.heardEpoch
 	p.heardMu.Unlock()
 	if flush := p.noteSpeaking(message); flush != "" {
 		// An idle boundary: the vendor finished its turn, so the oldest finished background result may speak.
@@ -275,27 +266,28 @@ func (p *registeredNativeProvider) delegateTurns(message *LiveMessage) bool {
 		p.cancelDelegations(message.ToolCallCancellationIDs)
 		message.ToolCallCancellationIDs = nil
 	}
+	// A co-issued request to delegate the same words must not beat a
+	// direct household command to the single execution slot.
+	if p.binding.HomeEndpoint != "" {
+		for _, call := range message.ToolCalls {
+			if call.Name == nativeVoiceHomeTool {
+				p.work(p.speechCall(call, epoch).run)
+			}
+		}
+	}
+	// Reserve foreground speech before any co-issued background task.
+	// A tool-only response.done may precede the final transcription.
+	var background []ToolCall
 	remaining := message.ToolCalls[:0]
 	for _, call := range message.ToolCalls {
 		switch {
-		case call.Name == nativeCompanionTool || call.Name == nativeDelegateTool || call.Name == openailive.ClientDelegationTool:
-			// The task/turn binding happens in the delegation goroutine
-			// before it answers (see answerDelegation): it pairs the call
-			// ID with the authoritative turn ID observed for this exact
-			// delegation, never a sequence re-read later by the pump.
-			// The turn runs on the provider's signed session lifetime (p.ctx),
-			// not on the context of the read that observed the vendor's tool
-			// call: the call outlives that read. p.ctx is written once, when
-			// Connect admits the session, before any read can reach it.
-			p.work(func() { p.answerDelegation(p.ctx, call) })
-		case call.Name == nativeBackgroundTool && p.provider != "gemini":
-			p.work(func() { p.startBackgroundTask(p.ctx, call) })
-		case call.Name == nativeVoiceTimerTool:
-			p.work(func() { p.answerVoiceTimer(call) })
-		case call.Name == nativeVoiceMediaTool:
-			p.work(func() { p.answerVoiceMedia(call) })
 		case call.Name == nativeVoiceHomeTool && p.binding.HomeEndpoint != "":
-			p.work(func() { p.answerVoiceHome(call) })
+			continue
+		case call.Name == nativeCompanionTool || call.Name == nativeDelegateTool || call.Name == openailive.ClientDelegationTool ||
+			call.Name == nativeVoiceTimerTool || call.Name == nativeVoiceMediaTool:
+			p.work(p.speechCall(call, epoch).run)
+		case call.Name == nativeBackgroundTool && p.provider != "gemini":
+			background = append(background, call)
 		case call.Name == nativeSaveNoteTool && p.binding.notesToolAvailable():
 			p.work(func() { p.answerSaveNote(call) })
 		case call.Name == nativeSaveDialogueSummaryTool && p.binding.summaryToolAvailable():
@@ -307,6 +299,9 @@ func (p *registeredNativeProvider) delegateTurns(message *LiveMessage) bool {
 		default:
 			remaining = append(remaining, call)
 		}
+	}
+	for _, call := range background {
+		p.work(p.speechCall(call, epoch).run)
 	}
 	message.ToolCalls = remaining
 	return consumed && len(message.ToolCalls) == 0 && len(message.Audio) == 0 && message.OutputTranscript == "" && !message.OutputTranscriptDone &&
@@ -432,79 +427,43 @@ func (p *registeredNativeProvider) bindDelegatedTurn(turns interface {
 	return turnID
 }
 
-// answerDelegation runs the registered agent strictly on the host-observed
-// caller utterance (never on model-invented arguments without caller speech)
-// and returns its answer, or a safe failure code, to the vendor.
-func (p *registeredNativeProvider) answerDelegation(ctx context.Context, call ToolCall) {
-	p.mu.Lock()
-	callback, turns, closed, locale := p.callback, p.turns, p.closed, p.binding.Locale
-	p.mu.Unlock()
-	responder, ok := p.LiveProviderAdapter.(LiveToolResponder)
-	if closed || callback == nil || turns == nil || ctx == nil || !ok {
-		return
-	}
-	callCtx, cancelCall := context.WithCancel(ctx)
-	p.registerDelegationCancel(call.ID, cancelCall)
-	defer func() {
-		p.unregisterDelegationCancel(call.ID)
-		cancelCall()
-	}()
-	code := "caller_speech_not_captured"
-	if observed, _ := p.takeHeard(callCtx); observed != "" {
-		p.bindDelegatedTurn(turns, observed, call.ID)
-		answer, err := callback.Answer(callCtx, observed)
-		switch {
-		case ctx.Err() != nil:
-			return // Teardown: the vendor session is closing.
-		case errors.Is(err, context.Canceled) || callCtx.Err() != nil:
-			frame := ToolResponseFrame{ID: call.ID, Name: call.Name, Response: map[string]any{"result": nativeInterruptedResult}}
-			if p.provider != "gemini" {
-				frame.Scheduling = string(live.ToolResponseSchedulingSilent)
-			}
-			_ = responder.SendToolResponse(frame)
-			return
-		case err != nil:
-			code = "agent_turn_failed"
-			var coded cascaded.CodedError
-			if errors.As(err, &coded) {
-				code = cascaded.SafeFailureCode(coded.Code())
-			}
-		case strings.TrimSpace(answer) == "":
-			code = "agent_turn_failed"
-		default:
-			frame := ToolResponseFrame{ID: call.ID, Name: call.Name, Response: map[string]any{"result": answer}}
-			if p.provider == "gemini" {
-				frame.Scheduling = string(live.ToolResponseSchedulingWhenIdle)
-			}
-			_ = responder.SendToolResponse(frame)
-			return
-		}
-	}
-	// A failed or empty turn never lets the vendor improvise: the result is
-	// a fixed host line, and the follow-up response may only say it.
-	line := nativeFailureLine(locale, code)
-	frame := ToolResponseFrame{ID: call.ID, Name: call.Name,
-		Response:             map[string]any{"error": code, "result": line},
-		FollowUpInstructions: "Say exactly this sentence and nothing else: " + line}
-	if p.provider == "gemini" {
-		frame.Scheduling = string(live.ToolResponseSchedulingWhenIdle)
-	}
-	_ = responder.SendToolResponse(frame)
-}
-
 // nativeFailureLine is the host-authored sentence spoken for a delegation
 // that produced no agent answer.
 func nativeFailureLine(locale, code string) string {
-	german := strings.HasPrefix(strings.ToLower(locale), "de")
-	switch {
-	case code == "caller_speech_not_captured" && german:
-		return "Entschuldigung, das habe ich nicht verstanden. Bitte sag es noch einmal."
-	case code == "caller_speech_not_captured":
-		return "Sorry, I didn't catch that. Please say it again."
-	case german:
-		return "Entschuldigung, das konnte ich gerade nicht erledigen. Bitte versuch es noch einmal."
+	missing := code == "caller_speech_not_captured"
+	if missing {
+		switch primaryLanguage(locale) {
+		case "de":
+			return "Bitte sag das noch einmal."
+		case "es":
+			return "¿Puedes repetirlo?"
+		case "fr":
+			return "Peux-tu répéter ?"
+		case "it":
+			return "Puoi ripetere?"
+		case "nl":
+			return "Kun je dat herhalen?"
+		case "ja":
+			return "もう一度お願いします。"
+		default:
+			return "Please say that again."
+		}
+	}
+	switch primaryLanguage(locale) {
+	case "de":
+		return "Ich konnte das nicht bestätigen."
+	case "es":
+		return "No pude confirmarlo."
+	case "fr":
+		return "Je n’ai pas pu le confirmer."
+	case "it":
+		return "Non ho potuto confermarlo."
+	case "nl":
+		return "Ik kon dat niet bevestigen."
+	case "ja":
+		return "確認できませんでした。"
 	default:
-		return "Sorry, I couldn't complete that request. Please try again."
+		return "I couldn't confirm that."
 	}
 }
 
@@ -517,91 +476,6 @@ func (p *registeredNativeProvider) normalizeCallerText(text string) string {
 		text = strings.TrimSpace(p.binding.NormalizeTranscript(text))
 	}
 	return text
-}
-
-func (p *registeredNativeProvider) currentHeardEpoch() uint64 {
-	p.heardMu.Lock()
-	defer p.heardMu.Unlock()
-	return p.heardEpoch
-}
-
-// takeHeard returns and clears the caller's transcript since the last
-// delegated turn. When the vendor's delegation arrives before or during
-// transcription it waits for a transcript-done event or a quiet pause after
-// the last fragment, bounded by nativeHeardWait.
-func (p *registeredNativeProvider) takeHeard(ctx context.Context) (string, bool) {
-	return p.takeHeardScoped(ctx, 0, false)
-}
-
-func (p *registeredNativeProvider) takeHeardForEpoch(ctx context.Context, expectedEpoch uint64) (string, bool) {
-	return p.takeHeardScoped(ctx, expectedEpoch, true)
-}
-
-// peekHeard waits for host-observed caller speech without consuming p.heard,
-// so built-in native utilities can authorize household actions on real caller
-// speech while leaving the transcript available for companion escalation in
-// the same turn. Unlike takeHeardForEpoch, it tolerates the initial turn-bind
-// epoch bump when the vendor emits ToolCall slightly ahead of InputTranscriptDone;
-// barge-in cancels ctx via cancelAllDelegations.
-func (p *registeredNativeProvider) peekHeard(ctx context.Context) (string, bool) {
-	deadline := time.Now().Add(nativeHeardWait)
-	for {
-		if ctx.Err() != nil {
-			return "", false
-		}
-		p.heardMu.Lock()
-		if ctx.Err() != nil {
-			p.heardMu.Unlock()
-			return "", false
-		}
-		heard := strings.TrimSpace(p.heard)
-		if heard == "" && p.heardTaken {
-			heard = strings.TrimSpace(p.heardObserved)
-		}
-		now := time.Now()
-		settled := heard != "" && (p.heardDone || p.heardTaken || now.Sub(p.heardAt) >= nativeHeardQuiet)
-		if settled || !now.Before(deadline) {
-			done := p.heardDone
-			p.heardMu.Unlock()
-			return p.normalizeCallerText(heard), done
-		}
-		p.heardMu.Unlock()
-		select {
-		case <-ctx.Done():
-			return "", false
-		case <-time.After(25 * time.Millisecond):
-		}
-	}
-}
-
-func (p *registeredNativeProvider) takeHeardScoped(ctx context.Context, expectedEpoch uint64, checkEpoch bool) (string, bool) {
-	deadline := time.Now().Add(nativeHeardWait)
-	for {
-		if ctx.Err() != nil {
-			return "", false
-		}
-		p.heardMu.Lock()
-		if ctx.Err() != nil || (checkEpoch && p.heardEpoch != expectedEpoch) {
-			p.heardMu.Unlock()
-			return "", false
-		}
-		heard := strings.TrimSpace(p.heard)
-		now := time.Now()
-		settled := heard != "" && (p.heardDone || now.Sub(p.heardAt) >= nativeHeardQuiet)
-		if settled || !now.Before(deadline) {
-			done := p.heardDone
-			p.heard, p.heardDone, p.heardTurnID = "", false, ""
-			p.heardTaken = heard != ""
-			p.heardMu.Unlock()
-			return p.normalizeCallerText(heard), done
-		}
-		p.heardMu.Unlock()
-		select {
-		case <-ctx.Done():
-			return "", false
-		case <-time.After(25 * time.Millisecond):
-		}
-	}
 }
 
 // noteSpeaking tracks who is talking from the vendor's events, so a finished background result is spoken only at an
@@ -723,12 +597,13 @@ func (p *registeredNativeProvider) cancelBackgroundTasks(final bool) {
 // startBackgroundTask runs Companion work off the vendor's tool call. Like ask_companion it runs strictly on the
 // host-observed caller utterance (never on model-authored arguments without caller speech). The vendor gets the
 // "running" acknowledgement at once and keeps talking; the answer is spoken later by deliverBackground.
-func (p *registeredNativeProvider) startBackgroundTask(ctx context.Context, call ToolCall) {
+func (c nativeSpeechCall) startBackgroundTask(observed string) {
+	p, call := c.p, c.call
 	p.mu.Lock()
-	callback, turns, closed, locale := p.callback, p.turns, p.closed, p.binding.Locale
+	callback, turns, closed, locale, ctx := p.callback, p.turns, p.closed, p.binding.Locale, p.ctx
 	p.mu.Unlock()
 	responder, ok := p.LiveProviderAdapter.(LiveToolResponder)
-	if closed || callback == nil || turns == nil || ctx == nil || !ok {
+	if closed || callback == nil || turns == nil || ctx == nil || !ok || c.ctx.Err() != nil {
 		return
 	}
 	refuse := func(code string) {
@@ -739,11 +614,6 @@ func (p *registeredNativeProvider) startBackgroundTask(ctx context.Context, call
 	}
 	taskCtx, cancelTask := context.WithCancel(ctx)
 	defer cancelTask()
-	observed, _ := p.takeHeard(taskCtx)
-	if observed == "" {
-		refuse("caller_speech_not_captured")
-		return
-	}
 	taskID := call.ID
 	if taskID == "" {
 		taskID = "bg-" + strconv.FormatInt(time.Now().UnixNano(), 36)
@@ -753,6 +623,9 @@ func (p *registeredNativeProvider) startBackgroundTask(ctx context.Context, call
 		return
 	}
 	defer p.unregisterBackgroundTask(taskID)
+	if c.ctx.Err() != nil {
+		return
+	}
 	p.bindDelegatedTurn(turns, observed, taskID)
 	if err := responder.SendToolResponse(ToolResponseFrame{ID: call.ID, Name: call.Name,
 		Response: map[string]any{"status": "running", "task_id": taskID}}); err != nil {

@@ -4,6 +4,7 @@ import (
 	"math"
 	"strings"
 
+	"github.com/kombifyio/SpeechKit/pkg/speechkit/internal/auravoice"
 	"github.com/kombifyio/SpeechKit/pkg/speechkit/provideropts"
 	"github.com/kombifyio/SpeechKit/pkg/speechkit/voiceagent/live"
 )
@@ -37,11 +38,15 @@ func (p *Provider) buildSettings(cfg live.LiveConfig) map[string]any {
 		// required for it and invalid for the Nova (v1) models. Turn detection is
 		// model-integrated, so the thresholds only exist on this path.
 		listenProvider["version"] = "v2"
+		// The eager threshold may never exceed the effective final one.
+		// Keep both fields absent when the caller uses provider defaults.
+		final := deepgramEOTThresholdDefault
 		if v, ok := dgClamp(p.EOTThreshold, deepgramEOTThresholdMin, deepgramEOTThresholdMax); ok {
 			listenProvider["eot_threshold"] = v
+			final = v
 		}
 		if v, ok := dgClamp(p.EagerEOTThreshold, deepgramEagerEOTThresholdMin, deepgramEagerEOTThresholdMax); ok {
-			listenProvider["eager_eot_threshold"] = v
+			listenProvider["eager_eot_threshold"] = min(v, final)
 		}
 		if v, ok := dgClamp(float64(p.EOTTimeoutMs), deepgramEOTTimeoutMinMs, deepgramEOTTimeoutMaxMs); ok {
 			listenProvider["eot_timeout_ms"] = int(v)
@@ -211,40 +216,15 @@ func (p *Provider) resolveSpeakModel(locale, voice string, hints []string) strin
 			"requested_voice", selected, "locale", locale, "language_hints", hints, "speak_model", fallback)
 		return fallback
 	}
-	language := deepgramLocaleLanguage(locale)
-	if voiceLanguage := deepgramVoiceLanguage(selected); language != "" && voiceLanguage != "" && voiceLanguage != language {
-		if native, ok := deepgramAuraVoices[language]; ok {
+	language := auravoice.Language(locale)
+	if voiceLanguage := auravoice.LanguageOf(selected); language != "" && voiceLanguage != "" && voiceLanguage != language {
+		if native, ok := auravoice.ForLanguage(language); ok {
 			p.log().Info("deepgram agent: voice language differs from the session locale; using the locale's native voice",
-				"requested_voice", selected, "locale", locale, "speak_model", native.feminine)
-			return native.feminine
+				"requested_voice", selected, "locale", locale, "speak_model", native.Feminine)
+			return native.Feminine
 		}
 	}
 	return selected
-}
-
-// deepgramLocaleLanguage is the primary language subtag of a BCP-47 locale, or
-// "" when the locale is empty or multilingual ("auto", "multi").
-func deepgramLocaleLanguage(locale string) string {
-	value := strings.ToLower(strings.TrimSpace(locale))
-	if idx := strings.IndexAny(value, "-_"); idx > 0 {
-		value = value[:idx]
-	}
-	if value == "auto" || value == "multi" {
-		return ""
-	}
-	return value
-}
-
-// deepgramVoiceLanguage is the language suffix of a Deepgram TTS model id
-// ("aura-2-thalia-en" -> "en", "flux-kit-en" -> "en"), or "" when the id
-// carries none.
-func deepgramVoiceLanguage(model string) string {
-	value := strings.ToLower(strings.TrimSpace(model))
-	idx := strings.LastIndex(value, "-")
-	if idx < 0 || len(value)-idx-1 != 2 {
-		return ""
-	}
-	return value[idx+1:]
 }
 
 // deepgramIsSpeakVoice reports whether a configured voice names a Deepgram TTS
@@ -255,8 +235,8 @@ func deepgramIsSpeakVoice(voice string) bool {
 }
 
 func deepgramAuraModelForLocale(locale string) string {
-	if native, ok := deepgramAuraVoices[deepgramLocaleLanguage(locale)]; ok {
-		return native.feminine
+	if native, ok := auravoice.ForLanguage(auravoice.Language(locale)); ok {
+		return native.Feminine
 	}
 	return deepgramSpeakModelDefaultEN
 }
@@ -310,7 +290,7 @@ func deepgramFluxSpeakExpressivity(expressivity int) int {
 // dgClamp reports whether an optional numeric tuning value was set (> 0) and
 // returns it clamped into the provider's accepted range.
 func dgClamp(value, lower, upper float64) (float64, bool) {
-	if value <= 0 {
+	if value <= 0 || math.IsNaN(value) || math.IsInf(value, 0) {
 		return 0, false
 	}
 	if value < lower {
@@ -398,9 +378,10 @@ func buildDeepgramFunctions(defs []live.ToolDefinition) []map[string]any {
 		entry := map[string]any{
 			"name":        def.Name,
 			"description": def.Description,
-		}
-		if def.Behavior == live.ToolBehaviorBlocking {
-			entry["defer_until_eot"] = true
+			// A non-blocking tool may still change a device or incur cost.
+			// Allow speculative speech, but wait for the caller's final words
+			// before dispatching client-side actions.
+			"defer_until_eot": true,
 		}
 		if def.ParametersJSONSchema != nil {
 			entry["parameters"] = def.ParametersJSONSchema

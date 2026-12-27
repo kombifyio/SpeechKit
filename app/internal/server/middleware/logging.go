@@ -4,12 +4,19 @@ package middleware
 
 import (
 	"bufio"
+	"context"
 	"errors"
 	"log/slog"
 	"net"
 	"net/http"
 	"time"
 )
+
+// A logger can opt in to observing the first 500 while the originating
+// handler is still on the stack. It gets no request, response or body.
+type internalErrorObserver interface {
+	ObserveInternalError(context.Context) (context.Context, func())
+}
 
 // Logging emits a structured slog record per request including method, path,
 // status, bytes written, and wall-clock duration. Kept dependency-free so the
@@ -19,6 +26,11 @@ func Logging() Middleware {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			start := time.Now()
 			rec := &responseRecorder{ResponseWriter: w, status: http.StatusOK}
+			if observer, ok := slog.Default().Handler().(internalErrorObserver); ok {
+				ctx, report := observer.ObserveInternalError(r.Context())
+				r = r.WithContext(ctx)
+				rec.onInternalError = report
+			}
 			next.ServeHTTP(rec, r)
 			slog.Info("http request", // #nosec G706 -- slog writes request values as structured attributes, not interpolated log text.
 				"method", r.Method,
@@ -39,15 +51,19 @@ func Logging() Middleware {
 // those explicitly so WebSocket upgrades work through the chain.
 type responseRecorder struct {
 	http.ResponseWriter
-	status      int
-	bytes       int
-	wroteHeader bool
+	status          int
+	bytes           int
+	wroteHeader     bool
+	onInternalError func()
 }
 
 func (r *responseRecorder) WriteHeader(code int) {
 	if !r.wroteHeader {
 		r.status = code
 		r.wroteHeader = true
+		if code == http.StatusInternalServerError && r.onInternalError != nil {
+			r.onInternalError()
+		}
 	}
 	r.ResponseWriter.WriteHeader(code)
 }

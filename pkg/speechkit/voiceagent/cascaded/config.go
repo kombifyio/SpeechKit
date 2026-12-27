@@ -1,10 +1,12 @@
 package cascaded
 
+const defaultSilenceRMS = 0.02
+
 // Config tunes turn detection and processing. Zero values are filled by
 // NewProvider with sensible defaults via WithDefaults().
 type Config struct {
-	// SilenceRMSThreshold is the RMS level (0.0-1.0) below which a frame
-	// is always considered silence. Default 0.02. In a room louder than that
+	// SilenceRMSThreshold is the RMS level (0.0-1.0) needed to start a voice.
+	// At the default (0.02) its last syllable can be quieter. In a room louder than that
 	// the provider learns the room's own level during the first second and
 	// asks a voice to stand 7 dB above it.
 	SilenceRMSThreshold float64
@@ -31,7 +33,7 @@ type Config struct {
 // a production default.
 func (cfg Config) WithDefaults() Config {
 	if cfg.SilenceRMSThreshold <= 0 {
-		cfg.SilenceRMSThreshold = 0.02
+		cfg.SilenceRMSThreshold = defaultSilenceRMS
 	}
 	if cfg.SilenceTurnMs <= 0 {
 		cfg.SilenceTurnMs = 800

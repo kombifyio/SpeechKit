@@ -135,6 +135,7 @@ func NewSQLiteStore(cfg StoreConfig) (*SQLiteStore, error) {
 	store := &SQLiteStore{sqlStore: &sqlStore{
 		db:                      db,
 		dialect:                 dialectSQLite,
+		subjectFilesUnavailable: cloudRunSubjectFilesUnavailable(),
 		audioDir:                filepath.Join(filepath.Dir(dbPath), "audio"),
 		snapshotDir:             filepath.Join(filepath.Dir(dbPath), "snapshots"),
 		maxStorageMB:            cfg.MaxAudioStorageMB,

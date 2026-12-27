@@ -10,26 +10,30 @@ import (
 // ── Stats ────────────────────────────────────────────────────────────────────
 
 func (s *sqlStore) Stats(ctx context.Context) (Stats, error) {
-	scopes, err := s.scopes(ctx)
-	if err != nil {
-		return Stats{}, err
-	}
 	var stats Stats
 	var totalLatency, latencyCount int64
-	if len(scopes.ids) == 1 {
-		err = s.db.QueryRowContext(ctx, s.dialect.rebind(`SELECT transcriptions_count, quick_notes_count, total_words,
-		total_audio_duration_ms, total_latency_ms, latency_count
-		FROM store_stats WHERE scope_id = ?`), scopes.ids[0]).
-			Scan(&stats.Transcriptions, &stats.QuickNotes, &stats.TotalWords, &stats.TotalAudioDurationMs, &totalLatency, &latencyCount)
-	} else {
+	err := s.withQuery(ctx, true, func(q sqlExecutor) error {
+		scopes, found, err := s.readScopesIn(ctx, q)
+		if err != nil {
+			return err
+		}
+		if !found {
+			return nil
+		}
+		if len(scopes.ids) == 1 {
+			return q.QueryRowContext(ctx, s.dialect.rebind(`SELECT transcriptions_count, quick_notes_count, total_words,
+			total_audio_duration_ms, total_latency_ms, latency_count
+			FROM store_stats WHERE scope_id = ?`), scopes.ids[0]).
+				Scan(&stats.Transcriptions, &stats.QuickNotes, &stats.TotalWords, &stats.TotalAudioDurationMs, &totalLatency, &latencyCount)
+		}
 		inScope, scopeArgs := scopes.where("scope_id")
-		err = s.db.QueryRowContext(ctx, s.dialect.rebind(`SELECT
+		return q.QueryRowContext(ctx, s.dialect.rebind(`SELECT
 		COALESCE(SUM(transcriptions_count), 0), COALESCE(SUM(quick_notes_count), 0),
 		COALESCE(SUM(total_words), 0), COALESCE(SUM(total_audio_duration_ms), 0),
 		COALESCE(SUM(total_latency_ms), 0), COALESCE(SUM(latency_count), 0)
 		FROM store_stats WHERE `+inScope), scopeArgs...).
 			Scan(&stats.Transcriptions, &stats.QuickNotes, &stats.TotalWords, &stats.TotalAudioDurationMs, &totalLatency, &latencyCount)
-	}
+	})
 	if err != nil {
 		return Stats{}, err
 	}
@@ -45,6 +49,9 @@ func (s *sqlStore) Stats(ctx context.Context) (Stats, error) {
 // ── Maintenance ──────────────────────────────────────────────────────────────
 
 func (s *sqlStore) enforceStorageLimit() {
+	if s.postgresRuntimeRole && s.postgresEnforceDBContext {
+		return
+	}
 	s.enforceAudioRetention()
 
 	maxMB := s.policySnapshot().maxStorageMB

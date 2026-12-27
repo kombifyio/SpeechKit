@@ -16,6 +16,7 @@ import (
 
 	"github.com/kombifyio/SpeechKit/app/internal/server/audio"
 	"github.com/kombifyio/SpeechKit/app/internal/server/httpx"
+	"github.com/kombifyio/SpeechKit/app/internal/store"
 	"github.com/kombifyio/SpeechKit/pkg/speechkit"
 	assistpkg "github.com/kombifyio/SpeechKit/pkg/speechkit/assist"
 	"github.com/kombifyio/SpeechKit/pkg/speechkit/speaker"
@@ -98,7 +99,11 @@ func (h *Handler) processAudioBytes(ctx context.Context, w http.ResponseWriter, 
 	}
 
 	durationSecs := float64(decoded.DurationMs) / 1000.0
-	sttOpts, _ := h.applyCustomizationHints(ctx, stt.TranscribeOpts{Language: opts.Locale, Speaker: speakerOpts})
+	sttOpts, _, custErr := h.applyCustomizationHints(ctx, stt.TranscribeOpts{Language: opts.Locale, Speaker: speakerOpts})
+	if store.IsDBContextError(custErr) {
+		writeAssistDBContextError(ctx, w, custErr)
+		return
+	}
 	sttResult, err := h.transcriber.Route(ctx, decoded.PCM, durationSecs, sttOpts)
 	if err != nil {
 		slog.Warn("assist: STT failed", "err", err, "duration_ms", decoded.DurationMs) // #nosec G706 -- slog writes structured fields; provider errors are attributes, not message format.
@@ -140,7 +145,15 @@ func (h *Handler) processAudioBytes(ctx context.Context, w http.ResponseWriter, 
 func (h *Handler) writeTranscriptOnly(ctx context.Context, w http.ResponseWriter, transcript string, source *sourceMeta, speakers *speaker.DiarizationResult, opts processOptions) {
 	var customizationActions []speechkit.CustomizationAction
 	if resolved, err := h.resolveAssistCustomization(ctx, opts.Locale); err != nil {
-		slog.Debug("assist: resolve customization failed", "err", err)
+		if store.IsDBContextError(err) {
+			// SpeechKit Golden Rule (D-2026-12-09-02): writeTranscriptOnly
+			// runs only after STT has already succeeded, so degrade rather
+			// than discarding the transcript.
+			slog.ErrorContext(ctx, "assist: post-STT customization rejected by database context",
+				"db_context_error", true, "persistence_degraded", true, "err", err)
+		} else {
+			slog.Debug("assist: resolve customization failed", "err", err)
+		}
 	} else {
 		transcript, customizationActions = h.applyResolvedTranscriptCustomization(ctx, resolved, transcript, opts.Locale)
 	}
@@ -171,7 +184,20 @@ func (h *Handler) processTranscript(ctx context.Context, w http.ResponseWriter, 
 	// duplicating the store and template work on every Assist call.
 	var customizationActions []speechkit.CustomizationAction
 	if resolved, err := h.resolveAssistCustomization(ctx, opts.Locale); err != nil {
-		slog.Debug("assist: resolve customization failed", "err", err)
+		if store.IsDBContextError(err) {
+			if source == nil {
+				// Pre-LLM text request: fail closed on missing/rejected DB context.
+				writeAssistDBContextError(ctx, w, err)
+				return
+			}
+			// Post-STT audio request (D-2026-12-09-02): pre-STT already checked
+			// DB context; do not discard the speech transcript if the token
+			// expired during STT.
+			slog.ErrorContext(ctx, "assist: post-STT customization rejected by database context",
+				"db_context_error", true, "persistence_degraded", true, "err", err)
+		} else {
+			slog.Debug("assist: resolve customization failed", "err", err)
+		}
 	} else {
 		transcript, customizationActions = h.applyResolvedTranscriptCustomization(ctx, resolved, transcript, opts.Locale)
 		opts.VocabularyHint = resolved.VoiceAgentHint
@@ -232,6 +258,17 @@ func (h *Handler) processTranscript(ctx context.Context, w http.ResponseWriter, 
 }
 
 // ── helpers ─────────────────────────────────────────────────────────────────
+
+func writeAssistDBContextError(ctx context.Context, w http.ResponseWriter, err error) {
+	slog.ErrorContext(ctx, "assist: database context rejected", "err", err)
+	if errors.Is(err, store.ErrMissingDBContext) {
+		httpx.WriteError(w, http.StatusServiceUnavailable, "db_context_required",
+			"verified database context token is required for this request")
+		return
+	}
+	httpx.WriteError(w, http.StatusForbidden, "db_context_rejected",
+		"database context token was rejected or does not match the authenticated caller")
+}
 
 // isConcreteLocale reports whether a language reported by an STT provider
 // names an actual locale. Providers echo routing pseudo-values back on the

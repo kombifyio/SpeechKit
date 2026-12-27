@@ -100,16 +100,17 @@ type liveChunk struct {
 // queue is written only with Provider.mu held and closed once, by the turn's
 // owner, with the same lock.
 type liveTurn struct {
-	chunks   chan liveChunk
-	worker   chan struct{} // closed when the worker returned
-	cancel   context.CancelFunc
-	judged   bool // the session judges the turn's words (RecognitionOptions.Complete)
-	mu       sync.Mutex
-	rec      Recognition
-	failed   bool
-	endHeard bool // the recogniser committed an utterance, or heard a complete one, after the last voiced chunk
-	flushed  bool // the turn's flush was queued after the last voiced chunk
-	flushes  int  // flushes queued in the turn: at most one
+	chunks    chan liveChunk
+	worker    chan struct{} // closed when the worker returned
+	cancel    context.CancelFunc
+	judged    bool // the session judges the turn's words (RecognitionOptions.Complete)
+	mu        sync.Mutex
+	rec       Recognition
+	failed    bool
+	endHeard  bool // the recogniser committed an utterance, or heard a complete one, after the last voiced chunk
+	flushed   bool // the turn's flush was queued after the last voiced chunk
+	flushedAt int  // buffer length when the flush was queued
+	flushes   int  // flushes queued in the turn: at most one
 	// said is the text of a turn that was judged complete on the answer to its flush, with nothing voiced since:
 	// it holds every word of the turn, so the turn ends without waiting for the recogniser to close.
 	said string
@@ -264,7 +265,7 @@ func (p *Provider) feedLiveTurnLocked(ctx context.Context, chunk []byte, voiced 
 // audio it received when it opened. Called with p.mu held.
 func (p *Provider) flushLiveTurnLocked(silentFor int64) {
 	turn := p.liveTurn
-	if turn == nil || !turn.judged || silentFor < recognitionFlushSilenceMs {
+	if turn == nil || !turn.judged || silentFor < recognitionFlushSilenceMs || p.awaitingVoiceConfirmLocked() {
 		return
 	}
 	turn.mu.Lock()
@@ -273,6 +274,7 @@ func (p *Provider) flushLiveTurnLocked(silentFor int64) {
 		return
 	}
 	turn.flushed = true
+	turn.flushedAt = len(p.buffer)
 	turn.flushes++
 	turn.mu.Unlock()
 	select {
@@ -290,12 +292,21 @@ func (p *Provider) flushLiveTurnLocked(silentFor int64) {
 // the silence since the last voiced chunk is long enough to commit the turn.
 func (p *Provider) liveTurnEndedLocked(silentFor int64) bool {
 	turn := p.liveTurn
-	if turn == nil || silentFor < earlyCommitSilenceMs {
+	if turn == nil || silentFor < earlyCommitSilenceMs || p.awaitingVoiceConfirmLocked() {
 		return false
 	}
 	turn.mu.Lock()
-	defer turn.mu.Unlock()
-	return turn.endHeard && !turn.failed
+	ended, said, flushedAt := turn.endHeard && !turn.failed, turn.said != "", turn.flushedAt
+	turn.mu.Unlock()
+	if !ended || !p.endingSettledLocked() {
+		return false
+	}
+	if said {
+		return p.pendingUntil <= flushedAt
+	}
+	// Finish reads the whole stream. Count the early pause from the
+	// quiet ending so a short decay does not cost a full silence timeout.
+	return silentFor >= earlyCommitSilenceMs+p.quietEndingMsLocked()
 }
 
 // takeLiveTurnLocked hands the turn's recognition to the caller and closes its
@@ -304,6 +315,13 @@ func (p *Provider) takeLiveTurnLocked() *liveTurn {
 	turn := p.liveTurn
 	p.liveTurn = nil
 	if turn != nil {
+		if p.pendingUntil > 0 {
+			turn.mu.Lock()
+			if p.pendingUntil > turn.flushedAt {
+				turn.said = ""
+			}
+			turn.mu.Unlock()
+		}
 		close(turn.chunks)
 	}
 	return turn

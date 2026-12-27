@@ -17,6 +17,8 @@ import (
 )
 
 func (a *Adapter) readPump(ctx context.Context, done chan<- struct{}) {
+	var sender audioSender
+	defer sender.close()
 	defer func() {
 		select {
 		case done <- struct{}{}:
@@ -51,7 +53,7 @@ func (a *Adapter) readPump(ctx context.Context, done chan<- struct{}) {
 			}
 			a.uplink.audio(len(data))
 		}
-		if !a.dispatchClientFrame(ctx, typ, data) {
+		if !a.dispatchClientFrame(ctx, &sender, typ, data) {
 			return
 		}
 	}
@@ -63,24 +65,26 @@ func (a *Adapter) readPump(ctx context.Context, done chan<- struct{}) {
 // the hold relayer feeds every frame to the provider in arrival order once it
 // is ready. Without a hold the provider is connected and the frame is
 // dispatched directly. It reports whether the caller goes on reading.
-func (a *Adapter) dispatchClientFrame(ctx context.Context, typ websocket.MessageType, data []byte) bool {
+func (a *Adapter) dispatchClientFrame(ctx context.Context, sender *audioSender, typ websocket.MessageType, data []byte) bool {
 	if a.uplinkHold != nil {
 		return a.uplinkHold.push(ctx, heldClientFrame{typ: typ, data: data})
 	}
-	return a.forwardClientFrame(ctx, typ, data)
+	return a.forwardClientFrame(ctx, sender, typ, data)
 }
 
 // forwardClientFrame is the uplink dispatch the read pump has always run: one
 // read client frame on its way to the provider. It reports whether the caller
 // goes on (false: the frame ended the session, or a provider send failed
 // fatally).
-func (a *Adapter) forwardClientFrame(ctx context.Context, typ websocket.MessageType, data []byte) bool {
+func (a *Adapter) forwardClientFrame(ctx context.Context, sender *audioSender, typ websocket.MessageType, data []byte) bool {
 	switch typ {
 	case websocket.MessageBinary:
 		// A stuck provider leg must end the session with
 		// audio_upstream_failed instead of blocking this pump silently.
-		if err := boundedUpstreamSend(func() error { return a.Provider.SendAudio(data) }); err != nil {
-			a.sendProviderError(ctx, "audio_upstream_failed", err, true)
+		if err := sender.send(ctx, a.Provider, data, false); err != nil {
+			if ctx.Err() == nil {
+				a.sendProviderError(ctx, "audio_upstream_failed", err, true)
+			}
 			return false
 		}
 	case websocket.MessageText:
@@ -89,11 +93,26 @@ func (a *Adapter) forwardClientFrame(ctx context.Context, typ websocket.MessageT
 			a.sendError(ctx, "invalid_frame", err.Error())
 			return true
 		}
+		if a.mediaOnly() {
+			switch env.Type {
+			case MsgToolResponse, MsgAdvanceStep, MsgConversationMode:
+				return true
+			}
+		}
 		switch env.Type {
 		case MsgAudioEnd:
+			// A WebSocket marker can overtake microphone packets still in
+			// the RTC jitter buffer. With automatic detection the decoder's
+			// writer closes the stream in media order. Keep explicit manual
+			// commits for push-to-talk.
+			if a.audioTransport() == MediaTransportLiveKit && a.bridgeAutomatic {
+				return true
+			}
 			a.uplink.turnBoundary()
-			if err := boundedUpstreamSend(a.Provider.SendAudioStreamEnd); err != nil {
-				a.sendProviderError(ctx, "audio_upstream_failed", err, true)
+			if err := sender.send(ctx, a.Provider, nil, true); err != nil {
+				if ctx.Err() == nil {
+					a.sendProviderError(ctx, "audio_upstream_failed", err, true)
+				}
 				return false
 			}
 		case MsgText:
@@ -182,8 +201,8 @@ func (a *Adapter) logClientControl(frame string) {
 // idempotently stop relaying the CURRENT agent reply's downlink audio, ask
 // the provider to abort generation where its protocol supports it, and always
 // ack with an `interrupted` event frame so client playback state converges.
-// A cancel while nothing is streaming is a pure ack — suppression stays
-// unarmed so the next reply is unaffected.
+// When generation is done, discard any audio still queued for playout
+// without arming suppression for the next reply.
 func (a *Adapter) handleCancel(ctx context.Context) {
 	// One atomic fence: settle, read replyActive, arm suppression and
 	// advance the mute epoch all under writeMu — never unlock/relock between
@@ -201,6 +220,7 @@ func (a *Adapter) handleCancel(ctx context.Context) {
 		a.suppressDownlink.set(true)
 		a.mutedThrough = max(a.mutedThrough, a.outputEpoch)
 	}
+	a.clearPlayoutLocked()
 	fields := a.eventFrameFields(nil, EventInterrupted)
 	fields.ProviderMetadata = map[string]any{"reason": "client_cancel"}
 	a.writeJSONLocked(ctx, InterruptedFrame{
@@ -219,6 +239,14 @@ func (a *Adapter) handleCancel(ctx context.Context) {
 					"session_id", a.Session.ID)
 			}
 		}
+	}
+}
+
+// A provider Done retires replyActive even when the LiveKit track still
+// has unplayed audio. Flush the local queue under the same write fence.
+func (a *Adapter) clearPlayoutLocked() {
+	if bridge := a.activeMediaBridge(); bridge != nil {
+		bridge.ClearQueue()
 	}
 }
 
@@ -245,6 +273,7 @@ func (a *Adapter) handleVoiceStop(ctx context.Context, pending *providerOutputQu
 		a.mutedThrough = max(a.mutedThrough, muteEpoch)
 		a.suppressDownlink.set(true)
 	}
+	a.clearPlayoutLocked()
 	a.voiceStopMuteUntil = now.Add(3 * time.Second)
 	if emitFrame {
 		fields := a.eventFrameFields(nil, EventInterrupted)
@@ -403,11 +432,10 @@ func (a *Adapter) admitProviderOutput(ctx context.Context, result providerReceiv
 			}
 		} else {
 			fullInput := strings.TrimSpace(msg.InputTranscript)
-			if draft := strings.TrimSpace(a.inputDraft.String()); draft != "" {
-				// Providers like OpenAI emit incremental transcript deltas and
-				// then a final frame carrying either the full text or the last
-				// delta; Gemini can synthesize InputTranscriptDone with empty
-				// text on interruption. Preserve draft before resetting.
+			// An authoritative final can correct or withdraw an earlier
+			// draft. Only fragment-based providers need it reassembled.
+			if draft := strings.TrimSpace(a.inputDraft.String()); draft != "" &&
+				(a.Provider == nil || !fullCallerFinal(normalizeProviderName(a.Provider.Name()))) {
 				if fullInput == "" {
 					fullInput = draft
 				} else if !strings.Contains(strings.ToLower(fullInput), strings.ToLower(draft)) {
@@ -481,6 +509,7 @@ func (a *Adapter) admitProviderOutput(ctx context.Context, result providerReceiv
 		pending.discardThrough(epoch)
 		a.writeMu.Lock()
 		a.mutedThrough = max(a.mutedThrough, epoch)
+		a.clearPlayoutLocked()
 		a.replyActive.set(false)
 		a.suppressDownlink.set(false)
 		a.writeMu.Unlock()
@@ -504,6 +533,7 @@ func (a *Adapter) admitProviderOutput(ctx context.Context, result providerReceiv
 		pending.muteThrough(interruptEpoch)
 		a.writeMu.Lock()
 		a.mutedThrough = max(a.mutedThrough, interruptEpoch)
+		a.clearPlayoutLocked()
 		if a.replyActive.get() {
 			a.suppressDownlink.set(true)
 		}
@@ -592,6 +622,9 @@ func (a *Adapter) forwardProviderOutput(ctx context.Context, msg *LiveMessage, s
 		}
 	}
 	for _, call := range msg.ToolCalls {
+		if a.mediaOnly() {
+			break
+		}
 		a.dialog.turnRecords.noteTaskID(call.ID)
 		if _, claimed := a.serverTools[call.Name]; claimed {
 			// Server-executed tool: the client still receives the

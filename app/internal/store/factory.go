@@ -10,8 +10,13 @@ import (
 
 // StoreConfig holds configuration for store backend selection.
 type StoreConfig struct {
-	Backend                     string              `toml:"backend"` // "sqlite" | "postgres" | registered name
-	SQLitePath                  string              `toml:"sqlite_path"`
+	Backend    string `toml:"backend"` // "sqlite" | "postgres" | registered name
+	SQLitePath string `toml:"sqlite_path"`
+	// ContentDir pins the managed audio and snapshot root (<ContentDir>/audio
+	// and <ContentDir>/snapshots) when non-empty. Hosted serving processes,
+	// `retention-sweep`, and `subject-rights` pass the same data root so DB
+	// deletions and file cleanups always operate on the exact same directory.
+	ContentDir                  string              `toml:"-"`
 	PostgresDSN                 string              `toml:"postgres_dsn"`
 	VoiceTurnCustodyProof       string              `toml:"-"`
 	VoiceTurnAdmission          string              `toml:"-"`
@@ -28,8 +33,21 @@ type StoreConfig struct {
 	// security (assertPostgresRuntimeRole). Off, a self-hosted server migrates
 	// its own database at start.
 	PostgresRuntimeRole bool `toml:"postgres_runtime_role"`
-	SaveAudio           bool `toml:"save_audio"`
-	AudioRetentionDays  int  `toml:"audio_retention_days"`
+	// PostgresEnforceDBContext, when true on a PostgresRuntimeRole store,
+	// fails closed with ErrMissingDBContext on any transaction lacking a signed
+	// database context token and disables in-process cross-tenant retention
+	// and subject-rights operations on the runtime store. Default false during
+	// Phase 1/2 expand rollout so absent tokens remain observable while every
+	// present token is strictly verified and fails closed on invalid or
+	// mismatched claims.
+	PostgresEnforceDBContext bool `toml:"postgres_enforce_db_context"`
+	// PostgresSystemRole opens a Postgres store as a separate, registered
+	// cross-tenant system role (for out-of-band retention sweeps and data
+	// subject erasure jobs). It is never read from serving TOML configuration
+	// and never combined with PostgresRuntimeRole.
+	PostgresSystemRole bool `toml:"-"`
+	SaveAudio          bool `toml:"save_audio"`
+	AudioRetentionDays int  `toml:"audio_retention_days"`
 	// MeetingRetentionDays discards finished meetings older than this. Zero
 	// keeps them forever, which is the default: a meeting is work, not a
 	// by-product, so nothing is thrown away unless the user asks for it.

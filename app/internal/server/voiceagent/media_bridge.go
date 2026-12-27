@@ -25,7 +25,11 @@ type MediaBridgeRequest struct {
 // MediaBridge moves provider output audio to the selected media transport and
 // delivers inbound transport audio to the provider.
 type MediaBridge interface {
+	// SendAudio and ClearQueue only manipulate the local playout queue.
+	// Neither may wait for a network write or for playback to complete.
+	// The adapter serializes both with reply interruption.
 	SendAudio([]byte) error
+	ClearQueue()
 	Close() error
 }
 

@@ -3,14 +3,17 @@
 package transcripts
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"net/http"
 	"strconv"
 	"strings"
 
 	"github.com/kombifyio/SpeechKit/app/internal/server/httpx"
+	"github.com/kombifyio/SpeechKit/app/internal/server/middleware"
 	"github.com/kombifyio/SpeechKit/app/internal/server/storageauth"
 	"github.com/kombifyio/SpeechKit/app/internal/store"
 )
@@ -29,7 +32,15 @@ func (h *Handler) Mount(mux *http.ServeMux) {
 }
 
 func (h *Handler) MountVoiceAgentReads(mux *http.ServeMux) {
-	mux.HandleFunc("/v1/voiceagent/sessions/", h.voiceAgentSessionSubresource)
+	mux.HandleFunc("/v1/voiceagent/sessions/", h.ServeVoiceAgentSession)
+}
+
+func requireReader(w http.ResponseWriter, r *http.Request) bool {
+	if strings.TrimSpace(middleware.IdentityFromContext(r.Context()).UserID) == "" {
+		httpx.WriteError(w, http.StatusUnauthorized, "unauthenticated", "authentication is required")
+		return false
+	}
+	return true
 }
 
 func (h *Handler) transcripts(w http.ResponseWriter, r *http.Request) {
@@ -46,10 +57,14 @@ func (h *Handler) transcripts(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteError(w, http.StatusBadRequest, "invalid_limit", "limit must be an integer from 1 to 200")
 		return
 	}
+	if !requireReader(w, r) {
+		return
+	}
 	opts := storageauth.ListOptsForIdentity(r, limit)
-	list, err := h.store.ListTranscriptions(r.Context(), opts)
+	ctx := storageauth.ContextWithRequestOwner(r.Context(), r)
+	list, err := h.store.ListTranscriptions(ctx, opts)
 	if err != nil {
-		httpx.WriteError(w, http.StatusInternalServerError, "transcripts_read_failed", err.Error())
+		writeReadFailure(r.Context(), w, "transcripts_read_failed", "transcripts could not be read", err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"transcripts": list})
@@ -69,13 +84,17 @@ func (h *Handler) transcriptItem(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteError(w, http.StatusNotFound, "transcript_not_found", "transcript id missing")
 		return
 	}
-	got, err := h.store.GetTranscription(r.Context(), id)
+	if !requireReader(w, r) {
+		return
+	}
+	ctx := storageauth.ContextWithRequestOwner(r.Context(), r)
+	got, err := h.store.GetTranscription(ctx, id)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			httpx.WriteError(w, http.StatusNotFound, "transcript_not_found", "transcript not found")
 			return
 		}
-		httpx.WriteError(w, http.StatusInternalServerError, "transcript_read_failed", err.Error())
+		writeReadFailure(r.Context(), w, "transcript_read_failed", "transcript could not be read", err)
 		return
 	}
 	if !storageauth.CanReadOwned(r, got.OwnerUserID, got.OwnerOrgID) {
@@ -85,7 +104,9 @@ func (h *Handler) transcriptItem(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, got)
 }
 
-func (h *Handler) voiceAgentSessionSubresource(w http.ResponseWriter, r *http.Request) {
+// ServeVoiceAgentSession uses the same ownership checks for persisted
+// transcripts and summaries with or without the live voice agent enabled.
+func (h *Handler) ServeVoiceAgentSession(w http.ResponseWriter, r *http.Request) {
 	if h.store == nil {
 		httpx.WriteError(w, http.StatusServiceUnavailable, "store_unavailable", "voice agent session storage is not configured")
 		return
@@ -104,13 +125,17 @@ func (h *Handler) voiceAgentSessionSubresource(w http.ResponseWriter, r *http.Re
 		httpx.WriteError(w, http.StatusNotFound, "session_not_found", "voice agent session subresource not found")
 		return
 	}
-	session, err := vs.GetVoiceAgentSession(r.Context(), id)
+	if !requireReader(w, r) {
+		return
+	}
+	ctx := storageauth.ContextWithRequestOwner(r.Context(), r)
+	session, err := vs.GetVoiceAgentSession(ctx, id)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			httpx.WriteError(w, http.StatusNotFound, "session_not_found", "voice agent session not found")
 			return
 		}
-		httpx.WriteError(w, http.StatusInternalServerError, "session_read_failed", err.Error())
+		writeReadFailure(r.Context(), w, "session_read_failed", "voice agent session could not be read", err)
 		return
 	}
 	if !storageauth.CanReadOwned(r, session.OwnerUserID, session.OwnerOrgID) {
@@ -141,7 +166,7 @@ func (h *Handler) voiceAgentSessionSubresource(w http.ResponseWriter, r *http.Re
 func sessionPath(path string) (int64, string, bool) {
 	rest := strings.TrimPrefix(path, "/v1/voiceagent/sessions/")
 	parts := strings.Split(strings.Trim(rest, "/"), "/")
-	if len(parts) != 2 {
+	if len(parts) != 2 || (parts[1] != "transcript" && parts[1] != "summary") {
 		return 0, "", false
 	}
 	id, err := strconv.ParseInt(parts[0], 10, 64)
@@ -180,6 +205,17 @@ func queryLimit(r *http.Request, fallback int) (int, bool) {
 		return 0, false
 	}
 	return n, true
+}
+
+// writeReadFailure answers a failed store read: 503/403 when the database
+// context is missing or rejected, else 500 with code. The cause is logged and
+// never sent, as it can name database objects.
+func writeReadFailure(ctx context.Context, w http.ResponseWriter, code, message string, err error) {
+	slog.ErrorContext(ctx, "transcripts: store read failed", "code", code, "db_context_error", store.IsDBContextError(err), "err", err)
+	if storageauth.WriteDBContextError(w, err) {
+		return
+	}
+	httpx.WriteError(w, http.StatusInternalServerError, code, message)
 }
 
 func writeJSON(w http.ResponseWriter, status int, body any) {

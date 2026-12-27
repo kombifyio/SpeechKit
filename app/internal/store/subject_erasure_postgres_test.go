@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -16,33 +17,21 @@ import (
 // Postgres: the erasure of a subject waits for a writer of that subject that is
 // already inside its transaction, deletes and records what that writer
 // committed, and refuses every writer after the fence, as the runtime role the
-// server runs as. SPEECHKIT_POSTGRES_TEST_DSN as for the runtime-role tests.
+// server runs as while cross-tenant erasure runs under the dedicated system
+// role. SPEECHKIT_POSTGRES_TEST_DSN as for the runtime-role tests.
 func TestPostgresSubjectErasureFenceAndCapture(t *testing.T) {
 	ctx := context.Background()
-	admin, exec := runtimeRoleAdmin(t)
-	role := freshRole("sk_app")
-	exec(`CREATE ROLE ` + role + ` LOGIN PASSWORD 'runtime' NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE`)
-	if err := MigratePostgres(ctx, admin, role); err != nil {
-		t.Fatalf("migrate: %v", err)
-	}
-	t.Setenv("APPDATA", t.TempDir())
-	runtime := dsnAs(t, admin, role)
-	s, err := NewPostgresStore(StoreConfig{Backend: "postgres", PostgresDSN: runtime, PostgresRuntimeRole: true})
-	if err != nil {
-		t.Fatalf("runtime store: %v", err)
-	}
-	defer s.Close()
-	s.audioDir = t.TempDir()
-	writer, err := sql.Open("pgx", runtime)
+	f := postgresRuntimeStore(t)
+	writer, err := sql.Open("pgx", f.appDSN)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer writer.Close()
 
-	early := filepath.Join(s.audioDir, "early.wav")
-	late := filepath.Join(s.audioDir, "late.wav")
-	for _, f := range []string{early, late} {
-		if err := os.WriteFile(f, []byte("audio"), 0o600); err != nil {
+	early := filepath.Join(f.system.audioDir, "early.wav")
+	late := filepath.Join(f.system.audioDir, "late.wav")
+	for _, path := range []string{early, late} {
+		if err := os.WriteFile(path, []byte("audio"), 0o600); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -53,26 +42,30 @@ func TestPostgresSubjectErasureFenceAndCapture(t *testing.T) {
 			VALUES (1, 'transcription', $1, 'local_file', $2, 'audio/wav', 5, 0)`, owner, path)
 		return err
 	}
+	etx := f.beginAs(t, ctx, writer, "alice", "", nil)
 	var earlyID int64
-	if err := writer.QueryRowContext(ctx, `INSERT INTO transcriptions (text, provider, owner_user_id) VALUES ('t', 'p', 'alice') RETURNING id`).Scan(&earlyID); err != nil {
+	if err := etx.QueryRowContext(ctx, `INSERT INTO transcriptions (text, provider, owner_user_id) VALUES ('t', 'p', 'alice') RETURNING id`).Scan(&earlyID); err != nil {
+		_ = etx.Rollback()
 		t.Fatal(err)
 	}
-	if err := insertAudio(writer, earlyID, early); err != nil {
+	if err := insertAudio(etx, earlyID, early); err != nil {
+		_ = etx.Rollback()
+		t.Fatal(err)
+	}
+	if err := etx.Commit(); err != nil {
 		t.Fatal(err)
 	}
 
 	// A writer of alice is inside its transaction (past the fence check) when
 	// the erasure starts; it adds audio while the erasure waits, then commits.
-	wtx, err := writer.BeginTx(ctx, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
+	wtx := f.beginAs(t, ctx, writer, "alice", "", nil)
 	var lateID int64
 	if err := wtx.QueryRowContext(ctx, `INSERT INTO transcriptions (text, provider, owner_user_id) VALUES ('t2', 'p', 'alice') RETURNING id`).Scan(&lateID); err != nil {
+		_ = wtx.Rollback()
 		t.Fatal(err)
 	}
 	done := make(chan error, 1)
-	go func() { _, err := s.DeleteSubject(ctx, "alice"); done <- err }()
+	go func() { _, err := f.system.DeleteSubject(ctx, "alice"); done <- err }()
 	time.Sleep(500 * time.Millisecond)
 	select {
 	case err := <-done:
@@ -80,6 +73,7 @@ func TestPostgresSubjectErasureFenceAndCapture(t *testing.T) {
 	default:
 	}
 	if err := insertAudio(wtx, lateID, late); err != nil {
+		_ = wtx.Rollback()
 		t.Fatal(err)
 	}
 	if err := wtx.Commit(); err != nil {
@@ -88,66 +82,89 @@ func TestPostgresSubjectErasureFenceAndCapture(t *testing.T) {
 	if err := <-done; err != nil {
 		t.Fatalf("erasure: %v", err)
 	}
-	for _, f := range []string{early, late} {
-		if _, err := os.Stat(f); !os.IsNotExist(err) {
-			t.Fatalf("%s remains: %v", filepath.Base(f), err)
+	for _, path := range []string{early, late} {
+		if _, err := os.Stat(path); !os.IsNotExist(err) {
+			t.Fatalf("%s remains: %v", filepath.Base(path), err)
 		}
 	}
 	var n int
-	if err := writer.QueryRowContext(ctx, `SELECT COUNT(*) FROM audio_assets`).Scan(&n); err != nil || n != 0 {
+	if err := f.system.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM audio_assets`).Scan(&n); err != nil || n != 0 {
 		t.Fatalf("audio rows remain: %d %v", n, err)
 	}
 
-	// After the fence: refused, as the runtime role.
-	_, err = writer.ExecContext(ctx, `INSERT INTO transcriptions (text, provider, owner_user_id) VALUES ('t3', 'p', 'alice')`)
+	// After the fence: refused, as the runtime role under verified DB context.
+	ftx := f.beginAs(t, ctx, writer, "alice", "", nil)
+	_, err = ftx.ExecContext(ctx, `INSERT INTO transcriptions (text, provider, owner_user_id) VALUES ('t3', 'p', 'alice')`)
+	_ = ftx.Rollback()
 	if err == nil || !strings.Contains(err.Error(), "subject erasure in progress") {
 		t.Fatalf("a writer after the fence: want refused, got %v", err)
 	}
-	if err := insertAudio(writer, lateID, filepath.Join(s.audioDir, "orphan.wav")); err == nil || !strings.Contains(err.Error(), "audio asset owner does not exist") {
+	atx := f.beginAs(t, ctx, writer, "alice", "", nil)
+	err = insertAudio(atx, lateID, filepath.Join(f.system.audioDir, "orphan.wav"))
+	_ = atx.Rollback()
+	if err == nil || !strings.Contains(err.Error(), "audio asset owner does not exist") {
 		t.Fatalf("audio for an erased transcription: want refused, got %v", err)
 	}
 	ref := SubjectReference("alice")
-	if err := s.FinishErasure(ctx, ref); err != nil {
+	if err := f.system.FinishErasure(ctx, ref); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := writer.ExecContext(ctx, `INSERT INTO transcriptions (text, provider, owner_user_id) VALUES ('t4', 'p', 'alice')`); err != nil {
+	ptx := f.beginAs(t, ctx, writer, "alice", "", nil)
+	if _, err := ptx.ExecContext(ctx, `INSERT INTO transcriptions (text, provider, owner_user_id) VALUES ('t4', 'p', 'alice')`); err != nil {
+		_ = ptx.Rollback()
 		t.Fatalf("after completion the subject may write again: %v", err)
+	}
+	if err := ptx.Commit(); err != nil {
+		t.Fatal(err)
 	}
 }
 
-// Postgres scoped erasure with audio, as the runtime role.
+// Postgres scoped erasure with audio: runtime writes under verified DB context,
+// cross-tenant erasure under the dedicated system role.
 func TestPostgresScopedSubjectErasureWithAudio(t *testing.T) {
 	ctx := context.Background()
-	admin, exec := runtimeRoleAdmin(t)
-	role := freshRole("sk_app")
-	exec(`CREATE ROLE ` + role + ` LOGIN PASSWORD 'runtime' NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE`)
-	if err := MigratePostgres(ctx, admin, role); err != nil {
-		t.Fatalf("migrate: %v", err)
-	}
-	t.Setenv("APPDATA", t.TempDir())
-	s, err := NewPostgresStore(StoreConfig{Backend: "postgres", PostgresDSN: dsnAs(t, admin, role), PostgresRuntimeRole: true})
-	if err != nil {
-		t.Fatalf("runtime store: %v", err)
-	}
-	defer s.Close()
-	s.audioDir = t.TempDir()
-	scopeID, err := s.scopeIDForScope(ctx, speechstorage.Scope{UserID: "alice"})
+	f := postgresRuntimeStore(t)
+	aliceCtx := f.ctxFor(ctx, "alice", "")
+	scopeID, err := f.runtime.scopeIDForScope(aliceCtx, speechstorage.Scope{UserID: "alice"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	file := filepath.Join(s.audioDir, "scoped.wav")
+	file := filepath.Join(f.system.audioDir, "scoped.wav")
 	if err := os.WriteFile(file, []byte("audio"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	var id int64
-	if err := s.db.QueryRowContext(ctx, `INSERT INTO transcriptions (text, provider, scope_id) VALUES ('t', 'p', $1) RETURNING id`, scopeID).Scan(&id); err != nil {
+	if err := f.runtime.withTx(aliceCtx, nil, func(tx *sql.Tx) error {
+		var id int64
+		if err := tx.QueryRowContext(aliceCtx, `INSERT INTO transcriptions (text, provider, scope_id) VALUES ('t', 'p', $1) RETURNING id`, scopeID).Scan(&id); err != nil {
+			return err
+		}
+		_, err := tx.ExecContext(aliceCtx, `INSERT INTO audio_assets (scope_id, owner_kind, owner_id, storage_kind, path, mime_type, size_bytes, duration_ms)
+			VALUES ($1, 'transcription', $2, 'local_file', $3, 'audio/wav', 5, 0)`, scopeID, id, file)
+		return err
+	}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.db.ExecContext(ctx, `INSERT INTO audio_assets (scope_id, owner_kind, owner_id, storage_kind, path, mime_type, size_bytes, duration_ms)
-		VALUES ($1, 'transcription', $2, 'local_file', $3, 'audio/wav', 5, 0)`, scopeID, id, file); err != nil {
-		t.Fatal(err)
-	}
-	out, err := s.DeleteSubject(ctx, "alice")
+	// The same scoped rows remain intact for the original host when a
+	// participant without access to the writer's storage reaches them first.
+	t.Run("hosted participant blocks before removal", func(t *testing.T) {
+		t.Setenv("K_SERVICE", "speechkit-subject-rights")
+		replica, err := NewPostgresSystemStore(StoreConfig{Backend: "postgres", PostgresDSN: f.sysDSN, PostgresSystemRole: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer replica.Close()
+		replica.audioDir = t.TempDir()
+		if _, err := replica.CountSubject(ctx, "alice"); !errors.Is(err, ErrSubjectFilesUnavailable) {
+			t.Fatalf("hosted inventory: %v", err)
+		}
+		if _, err := replica.DeleteSubject(ctx, "alice"); !errors.Is(err, ErrSubjectFilesUnavailable) {
+			t.Fatalf("hosted erasure: %v", err)
+		}
+		if _, err := os.Stat(file); err != nil {
+			t.Fatalf("writer lost the recorded file: %v", err)
+		}
+	})
+	out, err := f.system.DeleteSubject(ctx, "alice")
 	if err != nil {
 		t.Fatalf("scoped erasure: %v", err)
 	}
@@ -159,28 +176,81 @@ func TestPostgresScopedSubjectErasureWithAudio(t *testing.T) {
 	}
 }
 
-func postgresRuntimeStore(t *testing.T) (*PostgresStore, string, string) {
+type postgresErasureFixture struct {
+	runtime *PostgresStore
+	system  *PostgresStore
+	admin   string
+	appDSN  string
+	sysDSN  string
+	appRole string
+	keyID   string
+	secret  string
+}
+
+func (f postgresErasureFixture) token(sub, org string) string {
+	return signTestDBContextToken(f.keyID, f.secret, f.appRole, sub, org, 5*time.Minute)
+}
+
+func (f postgresErasureFixture) ctxFor(ctx context.Context, sub, org string) context.Context {
+	return WithDBContextToken(ctx, f.token(sub, org))
+}
+
+func (f postgresErasureFixture) beginAs(t *testing.T, ctx context.Context, db *sql.DB, sub, org string, opts *sql.TxOptions) *sql.Tx {
 	t.Helper()
-	admin, exec := runtimeRoleAdmin(t)
-	role := freshRole("sk_app")
-	exec(`CREATE ROLE ` + role + ` LOGIN PASSWORD 'runtime' NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE`)
-	if err := MigratePostgres(context.Background(), admin, role); err != nil {
-		t.Fatalf("migrate: %v", err)
+	tx, err := db.BeginTx(ctx, opts)
+	if err != nil {
+		t.Fatal(err)
 	}
+	if _, err := tx.ExecContext(ctx, `SELECT pg_catalog.set_config('kombify.ctx_token', $1, true)`, f.token(sub, org)); err != nil {
+		_ = tx.Rollback()
+		t.Fatal(err)
+	}
+	return tx
+}
+
+func postgresRuntimeStore(t *testing.T) postgresErasureFixture {
+	t.Helper()
+	ctx := context.Background()
+	admin, exec := runtimeRoleAdmin(t)
+	appRole := freshRole("sk_app")
+	sysRole := freshRole("sk_sys")
+	exec(`CREATE ROLE ` + appRole + ` LOGIN PASSWORD 'runtime' NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE`)
+	exec(`CREATE ROLE ` + sysRole + ` LOGIN PASSWORD 'runtime' NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE`)
+	const keyID = "sk-erasure-test-k1"
+	const keySecret = "erasure-test-secret-0123456789abcdef0123456789"
+	migratePostgresForRuntimeTest(t, ctx, admin, appRole, sysRole, keyID, keySecret)
 	t.Setenv("APPDATA", t.TempDir())
-	runtime := dsnAs(t, admin, role)
-	s, err := NewPostgresStore(StoreConfig{Backend: "postgres", PostgresDSN: runtime, PostgresRuntimeRole: true})
+	audioDir := t.TempDir()
+	appDSN := dsnAs(t, admin, appRole)
+	runtime, err := NewPostgresStore(StoreConfig{Backend: "postgres", PostgresDSN: appDSN, PostgresRuntimeRole: true})
 	if err != nil {
 		t.Fatalf("runtime store: %v", err)
 	}
-	t.Cleanup(func() { _ = s.Close() })
-	s.audioDir = t.TempDir()
-	return s, admin, runtime
+	t.Cleanup(func() { _ = runtime.Close() })
+	runtime.audioDir = audioDir
+	sysDSN := dsnAs(t, admin, sysRole)
+	system, err := NewPostgresSystemStore(StoreConfig{Backend: "postgres", PostgresDSN: sysDSN, PostgresSystemRole: true})
+	if err != nil {
+		t.Fatalf("system store: %v", err)
+	}
+	t.Cleanup(func() { _ = system.Close() })
+	system.audioDir = audioDir
+	return postgresErasureFixture{
+		runtime: runtime,
+		system:  system,
+		admin:   admin,
+		appDSN:  appDSN,
+		sysDSN:  sysDSN,
+		appRole: appRole,
+		keyID:   keyID,
+		secret:  keySecret,
+	}
 }
 
 // An instance that ran the ORIGINAL 032 (pending files only) upgrades through
-// the hosted route: the fence table and the protocol arrive in later steps,
-// and ordinary owner inserts keep working.
+// the hosted route: 034..044 arrive first, the active DB-context key is
+// registered in kombify_ctx.keys, then MigrateHostedPostgres completes through
+// 045 idempotently and authenticated runtime owner inserts keep working.
 func TestPostgresUpgradeFromOriginal032(t *testing.T) {
 	ctx := context.Background()
 	admin, exec := runtimeRoleAdmin(t)
@@ -206,6 +276,29 @@ func TestPostgresUpgradeFromOriginal032(t *testing.T) {
 	if err := db.QueryRow(`SELECT to_regclass('subject_erasure_fences')::text`).Scan(&fences); err != nil || fences.Valid {
 		t.Fatalf("the original 032 must not create the fence table: %v %v", fences, err)
 	}
+	var prefixTo044 []string
+	after032 := false
+	for _, m := range PostgresSchemaMigrations() {
+		if m.ID == "032_subject_erasure_pending_files" {
+			after032 = true
+			continue
+		}
+		if !after032 {
+			continue
+		}
+		if m.ID == "045_tenant_rls_enforcement" {
+			break
+		}
+		prefixTo044 = append(prefixTo044, m.ID)
+	}
+	if _, err := ApplyPostgresSchemaPrefix(ctx, db, prefixTo044, nil, role); err != nil {
+		t.Fatalf("hosted upgrade 034..044: %v", err)
+	}
+	const upgradeKeyID = "sk-upgrade-032-k1"
+	const upgradeKeySecret = "upgrade-032-secret-0123456789abcdef0123456789"
+	if err := RegisterPostgresContextKey(ctx, db, upgradeKeyID, []byte(upgradeKeySecret), time.Now().UTC().Add(-time.Minute), time.Time{}, []string{role}); err != nil {
+		t.Fatalf("register context key before 045: %v", err)
+	}
 	for i := 0; i < 2; i++ {
 		if err := MigrateHostedPostgres(ctx, admin, role, nil); err != nil {
 			t.Fatalf("hosted pass %d: %v", i, err)
@@ -216,8 +309,20 @@ func TestPostgresUpgradeFromOriginal032(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer runtime.Close()
-	if _, err := runtime.ExecContext(ctx, `INSERT INTO transcriptions (text, provider, owner_user_id) VALUES ('t', 'p', 'alice')`); err != nil {
+	rtx, err := runtime.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rtx.ExecContext(ctx, `SELECT pg_catalog.set_config('kombify.ctx_token', $1, true)`, signTestDBContextToken(upgradeKeyID, upgradeKeySecret, role, "alice", "", 5*time.Minute)); err != nil {
+		_ = rtx.Rollback()
+		t.Fatal(err)
+	}
+	if _, err := rtx.ExecContext(ctx, `INSERT INTO transcriptions (text, provider, owner_user_id) VALUES ('t', 'p', 'alice')`); err != nil {
+		_ = rtx.Rollback()
 		t.Fatalf("owner insert after the upgrade: %v", err)
+	}
+	if err := rtx.Commit(); err != nil {
+		t.Fatal(err)
 	}
 	if err := openRuntime(t, dsnAs(t, admin, role)); err != nil {
 		t.Fatalf("runtime role after the upgrade: %v", err)
@@ -227,7 +332,8 @@ func TestPostgresUpgradeFromOriginal032(t *testing.T) {
 // Account tables are fenced. Subject data takes the write lock first, while
 // service-wide replay protection must stay available during erasure.
 func TestPostgresEveryAccountTableIsFencedAndLocked(t *testing.T) {
-	s, _, _ := postgresRuntimeStore(t)
+	f := postgresRuntimeStore(t)
+	s := f.runtime
 	rows, err := s.db.Query(`SELECT c.table_name, c.column_name FROM information_schema.columns c
 		JOIN pg_tables p ON p.tablename = c.table_name AND p.schemaname = c.table_schema
 		WHERE c.table_schema = current_schema() AND c.column_name IN ('owner_user_id', 'user_id')`)
@@ -305,36 +411,41 @@ func TestPostgresEveryAccountTableIsFencedAndLocked(t *testing.T) {
 // waits for it, no deadlock, and the writer's audio is erased with its path.
 func TestPostgresAudioUpdateDuringErasureNoDeadlock(t *testing.T) {
 	ctx := context.Background()
-	s, _, runtime := postgresRuntimeStore(t)
-	writer, err := sql.Open("pgx", runtime)
+	f := postgresRuntimeStore(t)
+	writer, err := sql.Open("pgx", f.appDSN)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer writer.Close()
-	scopeID, err := s.scopeIDForScope(ctx, speechstorage.Scope{UserID: "alice"})
+	aliceCtx := f.ctxFor(ctx, "alice", "")
+	scopeID, err := f.runtime.scopeIDForScope(aliceCtx, speechstorage.Scope{UserID: "alice"})
 	if err != nil {
 		t.Fatal(err)
 	}
+	stx := f.beginAs(t, ctx, writer, "alice", "", nil)
 	var id int64
-	if err := writer.QueryRowContext(ctx, `INSERT INTO transcriptions (text, provider, owner_user_id, scope_id) VALUES ('t', 'p', 'alice', $1) RETURNING id`, scopeID).Scan(&id); err != nil {
+	if err := stx.QueryRowContext(ctx, `INSERT INTO transcriptions (text, provider, owner_user_id, scope_id) VALUES ('t', 'p', 'alice', $1) RETURNING id`, scopeID).Scan(&id); err != nil {
+		_ = stx.Rollback()
 		t.Fatal(err)
 	}
-	file := filepath.Join(s.audioDir, "updated.wav")
+	if err := stx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(f.system.audioDir, "updated.wav")
 	if err := os.WriteFile(file, []byte("audio"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	wtx, err := writer.BeginTx(ctx, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
+	wtx := f.beginAs(t, ctx, writer, "alice", "", nil)
 	if _, err := wtx.ExecContext(ctx, `UPDATE transcriptions SET text = 'u' WHERE id = $1`, id); err != nil {
+		_ = wtx.Rollback()
 		t.Fatal(err)
 	}
 	done := make(chan error, 1)
-	go func() { _, err := s.DeleteSubject(ctx, "alice"); done <- err }()
+	go func() { _, err := f.system.DeleteSubject(ctx, "alice"); done <- err }()
 	time.Sleep(500 * time.Millisecond)
 	if _, err := wtx.ExecContext(ctx, `INSERT INTO audio_assets (scope_id, owner_kind, owner_id, storage_kind, path, mime_type, size_bytes, duration_ms)
 		VALUES ($1, 'transcription', $2, 'local_file', $3, 'audio/wav', 5, 0)`, scopeID, id, file); err != nil {
+		_ = wtx.Rollback()
 		t.Fatalf("writer audio insert: %v", err)
 	}
 	if err := wtx.Commit(); err != nil {
@@ -357,22 +468,19 @@ func TestPostgresAudioUpdateDuringErasureNoDeadlock(t *testing.T) {
 // snapshot that predates a fence can never admit new owner data.
 func TestPostgresRepeatableReadWriterRefused(t *testing.T) {
 	ctx := context.Background()
-	s, _, runtime := postgresRuntimeStore(t)
-	writer, err := sql.Open("pgx", runtime)
+	f := postgresRuntimeStore(t)
+	writer, err := sql.Open("pgx", f.appDSN)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer writer.Close()
-	rr, err := writer.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead})
-	if err != nil {
-		t.Fatal(err)
-	}
+	rr := f.beginAs(t, ctx, writer, "alice", "", &sql.TxOptions{Isolation: sql.LevelRepeatableRead})
 	defer rr.Rollback() //nolint:errcheck
 	var one int
 	if err := rr.QueryRowContext(ctx, `SELECT 1`).Scan(&one); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.DeleteSubject(ctx, "alice"); err != nil {
+	if _, err := f.system.DeleteSubject(ctx, "alice"); err != nil {
 		t.Fatal(err)
 	}
 	_, err = rr.ExecContext(ctx, `INSERT INTO transcriptions (text, provider, owner_user_id) VALUES ('t', 'p', 'alice')`)
@@ -388,13 +496,13 @@ func TestPostgresOverlappingErasureKeepsFence(t *testing.T) {
 		t.Skip("root ignores directory permissions")
 	}
 	ctx := context.Background()
-	s, _, runtime := postgresRuntimeStore(t)
-	writer, err := sql.Open("pgx", runtime)
+	f := postgresRuntimeStore(t)
+	writer, err := sql.Open("pgx", f.appDSN)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer writer.Close()
-	dir := filepath.Join(s.audioDir, "held")
+	dir := filepath.Join(f.system.audioDir, "held")
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -402,30 +510,39 @@ func TestPostgresOverlappingErasureKeepsFence(t *testing.T) {
 	if err := os.WriteFile(file, []byte("audio"), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	stx := f.beginAs(t, ctx, writer, "alice", "", nil)
 	var id int64
-	if err := writer.QueryRowContext(ctx, `INSERT INTO transcriptions (text, provider, owner_user_id) VALUES ('t', 'p', 'alice') RETURNING id`).Scan(&id); err != nil {
+	if err := stx.QueryRowContext(ctx, `INSERT INTO transcriptions (text, provider, owner_user_id) VALUES ('t', 'p', 'alice') RETURNING id`).Scan(&id); err != nil {
+		_ = stx.Rollback()
 		t.Fatal(err)
 	}
-	if _, err := writer.ExecContext(ctx, `INSERT INTO audio_assets (scope_id, owner_kind, owner_id, storage_kind, path, mime_type, size_bytes, duration_ms)
+	if _, err := stx.ExecContext(ctx, `INSERT INTO audio_assets (scope_id, owner_kind, owner_id, storage_kind, path, mime_type, size_bytes, duration_ms)
 		VALUES (1, 'transcription', $1, 'local_file', $2, 'audio/wav', 5, 0)`, id, file); err != nil {
+		_ = stx.Rollback()
+		t.Fatal(err)
+	}
+	if err := stx.Commit(); err != nil {
 		t.Fatal(err)
 	}
 	unblock := blockFileRemoval(t, dir, file)
-	if _, err := s.DeleteSubject(ctx, "alice"); err == nil {
+	if _, err := f.system.DeleteSubject(ctx, "alice"); err == nil {
 		t.Fatal("erasure must stay incomplete")
 	}
 	ref := SubjectReference("alice")
-	if err := s.FinishErasure(ctx, ref); err == nil {
+	if err := f.system.FinishErasure(ctx, ref); err == nil {
 		t.Fatal("an overlapping request lifted the fence")
 	}
-	if _, err := writer.ExecContext(ctx, `INSERT INTO transcriptions (text, provider, owner_user_id) VALUES ('w', 'p', 'alice')`); err == nil || !strings.Contains(err.Error(), "subject erasure in progress") {
+	ftx := f.beginAs(t, ctx, writer, "alice", "", nil)
+	_, err = ftx.ExecContext(ctx, `INSERT INTO transcriptions (text, provider, owner_user_id) VALUES ('w', 'p', 'alice')`)
+	_ = ftx.Rollback()
+	if err == nil || !strings.Contains(err.Error(), "subject erasure in progress") {
 		t.Fatalf("writer during the pending cleanup: want the fence, got %v", err)
 	}
 	unblock()
-	if _, err := s.ResumeErasure(ctx, ref); err != nil {
+	if _, err := f.system.ResumeErasure(ctx, ref); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.FinishErasure(ctx, ref); err != nil {
+	if err := f.system.FinishErasure(ctx, ref); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -436,8 +553,8 @@ func TestPostgresOverlappingErasureKeepsFence(t *testing.T) {
 // empty search_path, still meets the real fence and owner check.
 func TestPostgresTempShadowingRefused(t *testing.T) {
 	ctx := context.Background()
-	s, admin, runtime := postgresRuntimeStore(t)
-	adminDB, err := sql.Open("pgx", admin)
+	f := postgresRuntimeStore(t)
+	adminDB, err := sql.Open("pgx", f.admin)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -445,7 +562,7 @@ func TestPostgresTempShadowingRefused(t *testing.T) {
 	if _, err := adminDB.ExecContext(ctx, `INSERT INTO subject_erasure_fences (subject, subject_ref, created_at) VALUES ('alice', $1, 0)`, SubjectReference("alice")); err != nil {
 		t.Fatal(err)
 	}
-	conn, err := sql.Open("pgx", runtime)
+	conn, err := sql.Open("pgx", f.appDSN)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -464,20 +581,30 @@ func TestPostgresTempShadowingRefused(t *testing.T) {
 			t.Fatalf("%s: %v", stmt, err)
 		}
 	}
-	if _, err := conn.ExecContext(ctx, `INSERT INTO `+schema+`.transcriptions (text, provider, owner_user_id) VALUES ('t', 'p', 'alice')`); err == nil || !strings.Contains(err.Error(), "subject erasure in progress") {
+	atx := f.beginAs(t, ctx, conn, "alice", "", nil)
+	_, err = atx.ExecContext(ctx, `INSERT INTO `+schema+`.transcriptions (text, provider, owner_user_id) VALUES ('t', 'p', 'alice')`)
+	_ = atx.Rollback()
+	if err == nil || !strings.Contains(err.Error(), "subject erasure in progress") {
 		t.Fatalf("a temporary fence table must not hide the real fence: %v", err)
 	}
-	if _, err := conn.ExecContext(ctx, `INSERT INTO `+schema+`.audio_assets (scope_id, owner_kind, owner_id, storage_kind, path, mime_type, size_bytes, duration_ms)
-		VALUES (1, 'transcription', 999999, 'local_file', '/x', 'audio/wav', 1, 0)`); err == nil || !strings.Contains(err.Error(), "audio asset owner does not exist") {
+	otx := f.beginAs(t, ctx, conn, "alice", "", nil)
+	_, err = otx.ExecContext(ctx, `INSERT INTO `+schema+`.audio_assets (scope_id, owner_kind, owner_id, storage_kind, path, mime_type, size_bytes, duration_ms)
+		VALUES (1, 'transcription', 999999, 'local_file', '/x', 'audio/wav', 1, 0)`)
+	_ = otx.Rollback()
+	if err == nil || !strings.Contains(err.Error(), "audio asset owner does not exist") {
 		t.Fatalf("a temporary transcriptions table must not satisfy the owner check: %v", err)
 	}
 	if _, err := conn.ExecContext(ctx, `SET search_path = ''`); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := conn.ExecContext(ctx, `INSERT INTO `+schema+`.transcriptions (text, provider, owner_user_id) VALUES ('t', 'p', 'bob')`); err != nil {
+	btx := f.beginAs(t, ctx, conn, "bob", "", nil)
+	if _, err := btx.ExecContext(ctx, `INSERT INTO `+schema+`.transcriptions (text, provider, owner_user_id) VALUES ('t', 'p', 'bob')`); err != nil {
+		_ = btx.Rollback()
 		t.Fatalf("an empty search_path must not break writes (42P01): %v", err)
 	}
-	_ = s
+	if err := btx.Commit(); err != nil {
+		t.Fatal(err)
+	}
 }
 
 // The deploy window: the protocol is installed while the runtime role holds
@@ -511,6 +638,9 @@ func TestPostgresDeployWindowNo42501(t *testing.T) {
 		t.Fatal(err)
 	}
 	for ; i < len(chain); i++ {
+		if chain[i].version == "postgres:045_tenant_rls_enforcement" {
+			break
+		}
 		if err := applyMigration(ctx, db, "postgres", chain[i]); err != nil {
 			t.Fatalf("%s: %v", chain[i].version, err)
 		}
@@ -542,22 +672,19 @@ func TestPostgresDeployWindowNo42501(t *testing.T) {
 // and a writer arriving after that is not blocked.
 func TestPostgresErasureLockTimeoutIsBounded(t *testing.T) {
 	ctx := context.Background()
-	s, _, runtime := postgresRuntimeStore(t)
-	idle, err := sql.Open("pgx", runtime)
+	f := postgresRuntimeStore(t)
+	idle, err := sql.Open("pgx", f.appDSN)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer idle.Close()
-	itx, err := idle.BeginTx(ctx, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
+	itx := f.beginAs(t, ctx, idle, "bob", "", nil)
 	defer itx.Rollback() //nolint:errcheck
 	if _, err := itx.ExecContext(ctx, `INSERT INTO transcriptions (text, provider, owner_user_id) VALUES ('t', 'p', 'bob')`); err != nil {
 		t.Fatal(err)
 	}
 	start := time.Now()
-	_, err = s.DeleteSubject(ctx, "alice")
+	_, err = f.system.DeleteSubject(ctx, "alice")
 	took := time.Since(start)
 	if err == nil {
 		t.Fatal("the erasure must give up while a writer holds the lock")
@@ -566,15 +693,20 @@ func TestPostgresErasureLockTimeoutIsBounded(t *testing.T) {
 		t.Fatalf("the erasure waited %s; it must be bounded", took)
 	}
 	t.Logf("erasure gave up after %s: %v", took.Round(time.Millisecond), err)
-	other, err := sql.Open("pgx", runtime)
+	other, err := sql.Open("pgx", f.appDSN)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer other.Close()
 	wctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	if _, err := other.ExecContext(wctx, `INSERT INTO transcriptions (text, provider, owner_user_id) VALUES ('t', 'p', 'carol')`); err != nil {
+	otx := f.beginAs(t, wctx, other, "carol", "", nil)
+	if _, err := otx.ExecContext(wctx, `INSERT INTO transcriptions (text, provider, owner_user_id) VALUES ('t', 'p', 'carol')`); err != nil {
+		_ = otx.Rollback()
 		t.Fatalf("a writer after the erasure gave up must not be stalled: %v", err)
+	}
+	if err := otx.Commit(); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -583,31 +715,36 @@ func TestPostgresErasureLockTimeoutIsBounded(t *testing.T) {
 // loses its row to an unrecorded cascade.
 func TestPostgresForUpdateWriterNoDeadlock(t *testing.T) {
 	ctx := context.Background()
-	s, _, runtime := postgresRuntimeStore(t)
-	writer, err := sql.Open("pgx", runtime)
+	f := postgresRuntimeStore(t)
+	writer, err := sql.Open("pgx", f.appDSN)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer writer.Close()
+	stx := f.beginAs(t, ctx, writer, "alice", "", nil)
 	var id int64
-	if err := writer.QueryRowContext(ctx, `INSERT INTO transcriptions (text, provider, owner_user_id) VALUES ('t', 'p', 'alice') RETURNING id`).Scan(&id); err != nil {
+	if err := stx.QueryRowContext(ctx, `INSERT INTO transcriptions (text, provider, owner_user_id) VALUES ('t', 'p', 'alice') RETURNING id`).Scan(&id); err != nil {
+		_ = stx.Rollback()
 		t.Fatal(err)
 	}
-	wtx, err := writer.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
-	if err != nil {
+	if err := stx.Commit(); err != nil {
 		t.Fatal(err)
 	}
+	wtx := f.beginAs(t, ctx, writer, "alice", "", &sql.TxOptions{Isolation: sql.LevelReadCommitted})
 	if _, err := wtx.ExecContext(ctx, `SELECT pg_advisory_xact_lock_shared(hashtextextended('speechkit-subject-erasure', 0))`); err != nil {
+		_ = wtx.Rollback()
 		t.Fatal(err)
 	}
 	var text string
 	if err := wtx.QueryRowContext(ctx, `SELECT text FROM transcriptions WHERE id = $1 FOR UPDATE`, id).Scan(&text); err != nil {
+		_ = wtx.Rollback()
 		t.Fatal(err)
 	}
 	done := make(chan error, 1)
-	go func() { _, err := s.DeleteSubject(ctx, "alice"); done <- err }()
+	go func() { _, err := f.system.DeleteSubject(ctx, "alice"); done <- err }()
 	time.Sleep(300 * time.Millisecond)
 	if _, err := wtx.ExecContext(ctx, `UPDATE transcriptions SET text = 'u' WHERE id = $1`, id); err != nil {
+		_ = wtx.Rollback()
 		t.Fatalf("writer update: %v", err)
 	}
 	if err := wtx.Commit(); err != nil {
@@ -622,8 +759,8 @@ func TestPostgresForUpdateWriterNoDeadlock(t *testing.T) {
 // others, with owner indexes. Logged as a measurement.
 func TestPostgresErasureLockHoldTime(t *testing.T) {
 	ctx := context.Background()
-	s, admin, _ := postgresRuntimeStore(t)
-	adminDB, err := sql.Open("pgx", admin)
+	f := postgresRuntimeStore(t)
+	adminDB, err := sql.Open("pgx", f.admin)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -633,7 +770,7 @@ func TestPostgresErasureLockHoldTime(t *testing.T) {
 			WITH t AS (INSERT INTO transcriptions (text, provider, owner_user_id)
 			           SELECT 'x', 'p', $1 FROM generate_series(1, 2000) RETURNING id)
 			INSERT INTO audio_assets (scope_id, owner_kind, owner_id, storage_kind, path, mime_type, size_bytes, duration_ms)
-			SELECT 1, 'transcription', id, 'local_file', $2 || '/' || $1 || id || '.wav', 'audio/wav', 1, 0 FROM t`, owner, s.audioDir); err != nil {
+			SELECT 1, 'transcription', id, 'local_file', $2 || '/' || $1 || id || '.wav', 'audio/wav', 1, 0 FROM t`, owner, f.system.audioDir); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -643,7 +780,7 @@ func TestPostgresErasureLockHoldTime(t *testing.T) {
 			t.Errorf("missing index %s", index)
 		}
 	}
-	tx, err := s.beginErasureTx(ctx)
+	tx, err := f.system.beginErasureTx(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -658,7 +795,7 @@ func TestPostgresErasureLockHoldTime(t *testing.T) {
 		stalled <- time.Since(w)
 	}()
 	start := time.Now()
-	if _, err := s.DeleteSubject(ctx, "alice"); err != nil {
+	if _, err := f.system.DeleteSubject(ctx, "alice"); err != nil {
 		t.Fatalf("erasure: %v", err)
 	}
 	t.Logf("a concurrent writer of another account waited %s", (<-stalled).Round(time.Millisecond))
@@ -671,19 +808,19 @@ func TestPostgresErasureLockHoldTime(t *testing.T) {
 	}
 }
 
-// Retention on Postgres, as the runtime role: several assets evicted, rows
-// first and files after the commit, no record left behind.
+// Retention on Postgres, under the dedicated cross-tenant system role: several
+// assets evicted, rows first and files after the commit, no record left behind.
 func TestPostgresRetentionEvictsSeveralAssetsCleanly(t *testing.T) {
 	ctx := context.Background()
-	s, admin, _ := postgresRuntimeStore(t)
-	adminDB, err := sql.Open("pgx", admin)
+	f := postgresRuntimeStore(t)
+	adminDB, err := sql.Open("pgx", f.admin)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer adminDB.Close()
 	var files []string
 	for i := 0; i < 3; i++ {
-		file := filepath.Join(s.audioDir, fmt.Sprintf("old-%d.wav", i))
+		file := filepath.Join(f.system.audioDir, fmt.Sprintf("old-%d.wav", i))
 		if err := os.WriteFile(file, []byte("audio"), 0o600); err != nil {
 			t.Fatal(err)
 		}
@@ -694,12 +831,12 @@ func TestPostgresRetentionEvictsSeveralAssetsCleanly(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if removed := s.removeAudioCreatedBefore(time.Now().Add(time.Hour)); removed != 3 {
+	if removed := f.system.removeAudioCreatedBefore(time.Now().Add(time.Hour)); removed != 3 {
 		t.Fatalf("removed %d of 3", removed)
 	}
-	for _, f := range files {
-		if _, err := os.Stat(f); !os.IsNotExist(err) {
-			t.Fatalf("%s remains: %v", filepath.Base(f), err)
+	for _, path := range files {
+		if _, err := os.Stat(path); !os.IsNotExist(err) {
+			t.Fatalf("%s remains: %v", filepath.Base(path), err)
 		}
 	}
 	var assets, recorded int
@@ -743,11 +880,19 @@ func TestPostgresRuntimeRoleMinimalErasureGrants(t *testing.T) {
 	exec(`CREATE ROLE ` + etl + ` LOGIN PASSWORD 'etl' NOSUPERUSER NOBYPASSRLS`)
 	exec(`GRANT INSERT ON transcriptions TO ` + etl)
 	rctx := withMigrationRuntimeRole(ctx, role)
+	const minGrantKeyID = "sk-min-grants-k1"
+	const minGrantSecret = "min-grants-secret-0123456789abcdef0123456789"
 	for ; i < len(chain); i++ {
 		if chain[i].version == "postgres:040_subject_erasure_clean_handles" {
 			exec(`GRANT DELETE ON subject_erasure_pending_files TO ` + etl)
 			exec(`GRANT INSERT, DELETE ON subject_erasure_fences TO ` + etl)
 			exec(`GRANT SELECT ON subject_erasure_pending_files TO PUBLIC`)
+		}
+		if chain[i].version == "postgres:045_tenant_rls_enforcement" {
+			// Satisfy H2 in-DB prerequisite guard before enforcing 045 FORCE RLS.
+			if err := RegisterPostgresContextKey(ctx, db, minGrantKeyID, []byte(minGrantSecret), time.Now().UTC().Add(-time.Minute), time.Time{}, []string{"speechkit_app", role}); err != nil {
+				t.Fatalf("register context key before 045: %v", err)
+			}
 		}
 		if err := applyMigration(rctx, db, "postgres", chain[i]); err != nil {
 			t.Fatal(err)
@@ -770,7 +915,7 @@ func TestPostgresRuntimeRoleMinimalErasureGrants(t *testing.T) {
 	want := map[string]bool{
 		"subject_erasure_pending_files:SELECT": true, "subject_erasure_pending_files:DELETE": true,
 		"subject_erasure_pending_files:INSERT": false, "subject_erasure_pending_files:UPDATE": false,
-		"subject_erasure_fences:SELECT": true, "subject_erasure_fences:INSERT": true, "subject_erasure_fences:DELETE": true,
+		"subject_erasure_fences:SELECT": false, "subject_erasure_fences:INSERT": false, "subject_erasure_fences:DELETE": false,
 		"subject_erasure_fences:UPDATE": false,
 	}
 	check := func(stage string) {
@@ -797,10 +942,12 @@ func TestPostgresRuntimeRoleMinimalErasureGrants(t *testing.T) {
 	if err := os.WriteFile(file, []byte("audio"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db.ExecContext(ctx, `INSERT INTO subject_erasure_pending_files (subject_ref, kind, path, created_at) VALUES ('sr1_x', 'managed', $1, 0)`, file); err != nil {
+	aliceTok := signTestDBContextToken(minGrantKeyID, minGrantSecret, role, "alice", "", 5*time.Minute)
+	aliceCtx := WithDBContextToken(ctx, aliceTok)
+	if _, err := db.ExecContext(ctx, `INSERT INTO subject_erasure_pending_files (subject_ref, kind, path, created_at) VALUES ($1, 'managed', $2, 0)`, SubjectReference("alice"), file); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.removeManagedFile(ctx, file); err != nil {
+	if err := s.removeManagedFile(aliceCtx, file); err != nil {
 		t.Fatalf("the store's remover in the deploy window: %v", err)
 	}
 	var left int
@@ -817,8 +964,8 @@ func TestPostgresRuntimeRoleMinimalErasureGrants(t *testing.T) {
 // <org>/<user>/<id>.wav path's ids never reach the record.
 func TestPostgresWakewordRecordKeepsNoRawIds(t *testing.T) {
 	ctx := context.Background()
-	s, admin, _ := postgresRuntimeStore(t)
-	adminDB, err := sql.Open("pgx", admin)
+	f := postgresRuntimeStore(t)
+	adminDB, err := sql.Open("pgx", f.admin)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -827,7 +974,8 @@ func TestPostgresWakewordRecordKeepsNoRawIds(t *testing.T) {
 		VALUES ('act-1', 'user-secret', 'org-secret', 'p', 'p', 'b', 0, now(), now(), '', 'org-secret/user-secret/act-1.wav', 1)`); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.DeleteWakewordActivation(ctx, "act-1", "user-secret", "org-secret"); err != nil {
+	userCtx := f.ctxFor(ctx, "user-secret", "org-secret")
+	if _, err := f.runtime.DeleteWakewordActivation(userCtx, "act-1", "user-secret", "org-secret"); err != nil {
 		t.Fatal(err)
 	}
 	var ref, path string
@@ -837,7 +985,7 @@ func TestPostgresWakewordRecordKeepsNoRawIds(t *testing.T) {
 	if path != FileHandle("org-secret/user-secret/act-1.wav") || ref != SubjectReference("user-secret") || strings.Contains(path, "secret") {
 		t.Fatalf("record (%s, %s): want the handle under the owner's reference", ref, path)
 	}
-	if err := s.ClearWakewordFileRecord(ctx, "user-secret", "org-secret/user-secret/act-1.wav"); err != nil {
+	if err := f.runtime.ClearWakewordFileRecord(userCtx, "user-secret", "org-secret/user-secret/act-1.wav"); err != nil {
 		t.Fatalf("clear as the runtime role: %v", err)
 	}
 }
@@ -845,8 +993,8 @@ func TestPostgresWakewordRecordKeepsNoRawIds(t *testing.T) {
 // The SQL handle function equals store.FileHandle, cleaning included.
 func TestPostgresFileHandleEqualsGo(t *testing.T) {
 	ctx := context.Background()
-	_, admin, _ := postgresRuntimeStore(t)
-	db, err := sql.Open("pgx", admin)
+	f := postgresRuntimeStore(t)
+	db, err := sql.Open("pgx", f.admin)
 	if err != nil {
 		t.Fatal(err)
 	}

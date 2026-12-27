@@ -36,6 +36,7 @@ import (
 	"github.com/kombifyio/SpeechKit/app/internal/safepath"
 	"github.com/kombifyio/SpeechKit/app/internal/server/httpx"
 	"github.com/kombifyio/SpeechKit/app/internal/server/middleware"
+	"github.com/kombifyio/SpeechKit/app/internal/server/storageauth"
 	"github.com/kombifyio/SpeechKit/app/internal/store"
 )
 
@@ -230,6 +231,31 @@ type uploadMetadata struct {
 	PostRollMs int       `json:"post_roll_ms"`
 	SampleRate int       `json:"sample_rate"`
 	Label      string    `json:"label,omitempty"`
+	// Source says how the clip came about: "activation" (a live wake),
+	// "enrollment" (recorded on purpose in Settings) or "missed_trigger"
+	// (the person said the phrase and nothing woke). Optional.
+	Source string `json:"source,omitempty"`
+	// Style is the enrollment speaking style (normal, quiet, loud, far,
+	// fast). Optional.
+	Style string `json:"style,omitempty"`
+	// ConsentGlobal is the owner's separate, default-off permission to use
+	// the clip for the shared model.
+	ConsentGlobal bool `json:"consent_global,omitempty"`
+}
+
+// Upload sources (uploadMetadata.Source).
+const (
+	SourceActivation    = "activation"
+	SourceEnrollment    = "enrollment"
+	SourceMissedTrigger = "missed_trigger"
+)
+
+func validSource(s string) bool {
+	switch s {
+	case "", SourceActivation, SourceEnrollment, SourceMissedTrigger:
+		return true
+	}
+	return false
 }
 
 func (h *Handler) upload(w http.ResponseWriter, r *http.Request) {
@@ -282,6 +308,16 @@ func (h *Handler) upload(w http.ResponseWriter, r *http.Request) {
 			"metadata.label must be 'correct', 'false_positive', or omitted")
 		return
 	}
+	if !validSource(meta.Source) {
+		httpx.WriteError(w, http.StatusBadRequest, "invalid_source",
+			"metadata.source must be 'activation', 'enrollment', 'missed_trigger', or omitted")
+		return
+	}
+	if !validStyles[strings.ToLower(strings.TrimSpace(meta.Style))] {
+		httpx.WriteError(w, http.StatusBadRequest, "invalid_style",
+			"metadata.style must be normal, quiet, loud, far, fast, or omitted")
+		return
+	}
 	if meta.CapturedAt.IsZero() {
 		meta.CapturedAt = h.now()
 	}
@@ -299,11 +335,12 @@ func (h *Handler) upload(w http.ResponseWriter, r *http.Request) {
 	unlock := h.lockOwner(id.OrgID, id.UserID)
 	defer unlock()
 
+	ctx := storageauth.ContextWithRequestOwner(r.Context(), r)
 	// Quota check before reading audio bytes — fails fast.
 	if h.perUserQuotaBytes > 0 {
-		used, err := h.store.SumWakewordActivationBytesForUser(r.Context(), id.UserID, id.OrgID)
+		used, err := h.store.SumWakewordActivationBytesForUser(ctx, id.UserID, id.OrgID)
 		if err != nil {
-			httpx.WriteError(w, http.StatusInternalServerError, "quota_check_failed", err.Error())
+			writeStoreFailure(r.Context(), w, "quota_check_failed", "storage quota could not be checked", err)
 			return
 		}
 		if used >= h.perUserQuotaBytes {
@@ -332,11 +369,11 @@ func (h *Handler) upload(w http.ResponseWriter, r *http.Request) {
 	relPath := filepath.Join(safePathSegment(id.OrgID), safePathSegment(id.UserID), safePathSegment(meta.ID)+".wav")
 	absPath, err := h.audioPath(relPath)
 	if err != nil {
-		httpx.WriteError(w, http.StatusBadRequest, "invalid_audio_path", err.Error())
+		httpx.WriteError(w, http.StatusBadRequest, "invalid_audio_path", "activation audio path is invalid")
 		return
 	}
 	if err := os.MkdirAll(filepath.Dir(absPath), 0o700); err != nil {
-		httpx.WriteError(w, http.StatusInternalServerError, "storage_init_failed", err.Error())
+		httpx.WriteError(w, http.StatusInternalServerError, "storage_init_failed", "activation storage could not be prepared")
 		return
 	}
 	out, err := os.OpenFile(absPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600) // #nosec G304 -- absPath is validated by audioPath to stay under Handler.audioDir.
@@ -346,14 +383,16 @@ func (h *Handler) upload(w http.ResponseWriter, r *http.Request) {
 				fmt.Sprintf("activation id %q already exists for this owner", meta.ID))
 			return
 		}
-		httpx.WriteError(w, http.StatusInternalServerError, "storage_write_failed", err.Error())
+		httpx.WriteError(w, http.StatusInternalServerError, "storage_write_failed", "activation audio could not be written")
 		return
 	}
 	n, err := io.Copy(out, file)
-	_ = out.Close()
+	if closeErr := out.Close(); err == nil {
+		err = closeErr
+	}
 	if err != nil {
 		_ = os.Remove(absPath)
-		httpx.WriteError(w, http.StatusInternalServerError, "storage_write_failed", err.Error())
+		httpx.WriteError(w, http.StatusInternalServerError, "storage_write_failed", "activation audio could not be written")
 		return
 	}
 
@@ -375,12 +414,12 @@ func (h *Handler) upload(w http.ResponseWriter, r *http.Request) {
 		PostRollMs:   meta.PostRollMs,
 		MetadataJSON: metadataPart,
 	}
-	saved, err := h.store.SaveWakewordActivation(r.Context(), row)
+	saved, err := h.store.SaveWakewordActivation(ctx, row)
 	if err != nil {
 		// Persistence failed; unlink the orphaned audio file so the
 		// next upload doesn't trip the O_EXCL duplicate check.
 		_ = os.Remove(absPath)
-		httpx.WriteError(w, http.StatusInternalServerError, "store_save_failed", err.Error())
+		writeStoreFailure(r.Context(), w, "store_save_failed", "activation could not be saved", err)
 		return
 	}
 
@@ -401,9 +440,9 @@ func (h *Handler) list(w http.ResponseWriter, r *http.Request) {
 			limit = n
 		}
 	}
-	rows, err := h.store.ListWakewordActivations(r.Context(), id.UserID, id.OrgID, store.ListOpts{Limit: limit})
+	rows, err := h.store.ListWakewordActivations(storageauth.ContextWithRequestOwner(r.Context(), r), id.UserID, id.OrgID, store.ListOpts{Limit: limit})
 	if err != nil {
-		httpx.WriteError(w, http.StatusInternalServerError, "list_failed", err.Error())
+		writeStoreFailure(r.Context(), w, "list_failed", "activations could not be listed", err)
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
@@ -420,9 +459,9 @@ func (h *Handler) getMetadata(w http.ResponseWriter, r *http.Request, id string)
 		httpx.WriteError(w, http.StatusUnauthorized, "unauthenticated", "identity not available on context")
 		return
 	}
-	row, err := h.store.GetWakewordActivation(r.Context(), id, caller.UserID, caller.OrgID)
+	row, err := h.store.GetWakewordActivation(storageauth.ContextWithRequestOwner(r.Context(), r), id, caller.UserID, caller.OrgID)
 	if err != nil {
-		writeStoreError(w, err)
+		writeStoreError(r.Context(), w, err)
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
@@ -450,8 +489,8 @@ func (h *Handler) patchLabel(w http.ResponseWriter, r *http.Request, id string) 
 			"label must be 'correct', 'false_positive', or empty")
 		return
 	}
-	if err := h.store.UpdateWakewordActivationLabel(r.Context(), id, caller.UserID, caller.OrgID, req.Label); err != nil {
-		writeStoreError(w, err)
+	if err := h.store.UpdateWakewordActivationLabel(storageauth.ContextWithRequestOwner(r.Context(), r), id, caller.UserID, caller.OrgID, req.Label); err != nil {
+		writeStoreError(r.Context(), w, err)
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
@@ -463,9 +502,10 @@ func (h *Handler) delete(w http.ResponseWriter, r *http.Request, id string) {
 		httpx.WriteError(w, http.StatusUnauthorized, "unauthenticated", "identity not available on context")
 		return
 	}
-	audioPath, err := h.store.DeleteWakewordActivation(r.Context(), id, caller.UserID, caller.OrgID)
+	ctx := storageauth.ContextWithRequestOwner(r.Context(), r)
+	audioPath, err := h.store.DeleteWakewordActivation(ctx, id, caller.UserID, caller.OrgID)
 	if err != nil {
-		writeStoreError(w, err)
+		writeStoreError(r.Context(), w, err)
 		return
 	}
 	if audioPath != "" {
@@ -478,12 +518,68 @@ func (h *Handler) delete(w http.ResponseWriter, r *http.Request, id string) {
 		if gone {
 			// Gone: drop this owner's record of it; while the clip stays, the
 			// record keeps an erasure of this account from completing.
-			if cerr := h.store.ClearWakewordFileRecord(r.Context(), caller.UserID, audioPath); cerr != nil {
+			if cerr := h.store.ClearWakewordFileRecord(ctx, caller.UserID, audioPath); cerr != nil {
 				slog.Warn("wakeword: clear deleted clip record", "err", cerr)
 			}
 		}
 	}
 	w.WriteHeader(http.StatusNoContent)
+}
+
+// saveClip stores a clip the server itself received (a calibration clip)
+// as a training activation of the caller, under the same quota, path and
+// record rules as an upload.
+func (h *Handler) saveClip(r *http.Request, id middleware.Identity, meta uploadMetadata, audio io.Reader) error {
+	if !wakewordIDPattern.MatchString(meta.ID) {
+		return errors.New("wakeword: invalid activation id")
+	}
+	metaJSON, err := json.Marshal(meta)
+	if err != nil {
+		return err
+	}
+	unlock := h.lockOwner(id.OrgID, id.UserID)
+	defer unlock()
+	ctx := storageauth.ContextWithRequestOwner(r.Context(), r)
+	if h.perUserQuotaBytes > 0 {
+		used, err := h.store.SumWakewordActivationBytesForUser(ctx, id.UserID, id.OrgID)
+		if err != nil {
+			return err
+		}
+		if used >= h.perUserQuotaBytes {
+			return errors.New("wakeword: storage quota reached")
+		}
+	}
+	relPath := filepath.Join(safePathSegment(id.OrgID), safePathSegment(id.UserID), safePathSegment(meta.ID)+".wav")
+	absPath, err := h.audioPath(relPath)
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(absPath), 0o700); err != nil {
+		return err
+	}
+	out, err := os.OpenFile(absPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600) // #nosec G304 -- absPath is validated by audioPath to stay under Handler.audioDir.
+	if err != nil {
+		return err
+	}
+	n, err := io.Copy(out, io.LimitReader(audio, h.maxUploadBytes))
+	if closeErr := out.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		_ = os.Remove(absPath)
+		return err
+	}
+	_, err = h.store.SaveWakewordActivation(ctx, store.WakewordActivation{
+		ID: meta.ID, OwnerUserID: id.UserID, OwnerOrgID: id.OrgID,
+		PhraseID: meta.PhraseID, Phrase: meta.Phrase, Backend: meta.Backend,
+		CapturedAt: meta.CapturedAt, UploadedAt: h.now(), Label: meta.Label,
+		AudioPath: relPath, AudioBytes: n, SampleRate: meta.SampleRate,
+		MetadataJSON: string(metaJSON),
+	})
+	if err != nil {
+		_ = os.Remove(absPath)
+	}
+	return err
 }
 
 // ── helpers ────────────────────────────────────────────────────────────────
@@ -559,16 +655,27 @@ func pathWithinBase(baseAbs, targetAbs string) (bool, error) {
 }
 
 // writeStoreError maps the small set of store errors we care about
-// to HTTP status codes. Anything else is 500.
-func writeStoreError(w http.ResponseWriter, err error) {
+// to HTTP status codes. Anything else goes through writeStoreFailure.
+func writeStoreError(ctx context.Context, w http.ResponseWriter, err error) {
 	switch {
 	case errors.Is(err, store.ErrInvalidWakewordActivation):
 		httpx.WriteError(w, http.StatusBadRequest, "invalid_activation", err.Error())
 	case errors.Is(err, sql.ErrNoRows):
 		httpx.WriteError(w, http.StatusNotFound, "not_found", "activation not found for this owner")
 	case errors.Is(err, context.DeadlineExceeded):
-		httpx.WriteError(w, http.StatusGatewayTimeout, "store_timeout", err.Error())
+		httpx.WriteError(w, http.StatusGatewayTimeout, "store_timeout", "activation storage did not answer in time")
 	default:
-		httpx.WriteError(w, http.StatusInternalServerError, "store_error", err.Error())
+		writeStoreFailure(ctx, w, "store_error", "activation storage failed", err)
 	}
+}
+
+// writeStoreFailure answers a failed store call: 503/403 when the database
+// context is missing or rejected, else 500 with code. The cause is logged and
+// never sent, as it can name database objects.
+func writeStoreFailure(ctx context.Context, w http.ResponseWriter, code, message string, err error) {
+	slog.ErrorContext(ctx, "wakeword: store call failed", "code", code, "db_context_error", store.IsDBContextError(err), "err", err)
+	if storageauth.WriteDBContextError(w, err) {
+		return
+	}
+	httpx.WriteError(w, http.StatusInternalServerError, code, message)
 }

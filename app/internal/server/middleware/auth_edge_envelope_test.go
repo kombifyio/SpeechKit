@@ -15,6 +15,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/kombifyio/SpeechKit/app/internal/store"
 )
 
 const envelopeTestSecret = "edge-envelope-secret"
@@ -415,7 +417,11 @@ func TestVoiceContinuityEnvelopeIsScopedAndIgnoresAuthorityOverlays(t *testing.T
 	}{
 		{http.MethodPost, "/api/v1/voiceagent/sessions", "auth0|subject", "", http.StatusOK},
 		{http.MethodPost, "/api/v1/dictation/stream/sessions", "anonymous:voice:device-key", "anonymous", http.StatusOK},
-		{http.MethodGet, "/api/v1/words", "auth0|subject", "", http.StatusOK},
+		{http.MethodGet, "/api/v1/words", "auth0|subject", "", http.StatusUnauthorized},
+		{http.MethodGet, "/api/v1/customization/vocabulary", "auth0|subject", "", http.StatusUnauthorized},
+		{http.MethodPost, "/api/v1/voiceagent/sessions/record/renew", "auth0|subject", "", http.StatusUnauthorized},
+		{http.MethodPost, "/api/v1/voiceagent/home", "auth0|subject", "", http.StatusUnauthorized},
+		{http.MethodPost, "/api/v1/audio/transcriptions", "auth0|subject", "", http.StatusOK},
 		{http.MethodGet, "/api/v1/words?scope=user&scope_key=other", "auth0|subject", "", http.StatusUnauthorized},
 		{http.MethodDelete, "/api/v1/voiceagent/sessions/record", "auth0|subject", "", http.StatusUnauthorized},
 		{http.MethodPost, "/api/v1/words", "auth0|subject", "", http.StatusUnauthorized},
@@ -594,5 +600,80 @@ func TestVoiceContinuityV4InteroperabilityVector(t *testing.T) {
 	const expected = "zNMqIdrT8o-yGXO77JJsbN1A7qwgZZXe61ve1vqYM_0"
 	if actual := signEdgePayload("voice-continuity-vector-secret", payload); actual != expected {
 		t.Fatalf("v4 signature differs from the Gateway vector: %q", actual)
+	}
+}
+
+func TestAuthPropagatesDBContextTokenOnEdgeHMACOnly(t *testing.T) {
+	if dbContextHeaderName == "" {
+		t.Skip("hosted database context header is disabled in OSS build")
+	}
+	const bearerToken = "static-bearer-token-0123456789"
+	const dbToken = "v1.sk-dbctx-v1.eyJzdWIiOiJ1c3JfMSIsIm9yZyI6Im9yZ18xIiwiYXVkIjpbInNwZWVjaGtpdF9hcHAiXSwiaWF0IjoxODAwMDAwMDAwLCJleHAiOjE4MDAwMDAzMDB9.sig"
+
+	var gotToken string
+	var gotMalformed bool
+	next := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotToken = store.DBContextTokenFromContext(r.Context())
+		gotMalformed = store.DBContextTokenMalformed(r.Context())
+		w.WriteHeader(http.StatusOK)
+	})
+
+	key := EdgeKey{ID: "primary", Secret: envelopeTestSecret}
+	h := envelopeAuth(t, next)
+
+	// 1. Edge-HMAC authenticated request propagates a valid database context header.
+	req := signedEnvelopeRequest(t, http.MethodGet, "/api/v1/history", key)
+	req.Header.Set(dbContextHeaderName, dbToken)
+	gotToken, gotMalformed = "", true
+	if code := serve(h, req); code != http.StatusOK {
+		t.Fatalf("edge request status = %d, want 200", code)
+	}
+	if gotToken != dbToken || gotMalformed {
+		t.Fatalf("edge DB context token = %q malformed=%v, want %q / false", gotToken, gotMalformed, dbToken)
+	}
+
+	// 2. Absent database context header leaves both token empty and malformed false (Phase 1 expand-safe).
+	reqAbsent := signedEnvelopeRequest(t, http.MethodGet, "/api/v1/history", key)
+	gotToken, gotMalformed = "sentinel", true
+	if code := serve(h, reqAbsent); code != http.StatusOK || gotToken != "" || gotMalformed {
+		t.Fatalf("absent header: status=%d token=%q malformed=%v, want 200 / empty / false", code, gotToken, gotMalformed)
+	}
+
+	// 3. Duplicate database context headers mark malformed so the store always fails closed.
+	reqDup := signedEnvelopeRequest(t, http.MethodGet, "/api/v1/history", key)
+	reqDup.Header.Add(dbContextHeaderName, dbToken)
+	reqDup.Header.Add(dbContextHeaderName, dbToken)
+	gotToken, gotMalformed = "sentinel", false
+	if code := serve(h, reqDup); code != http.StatusOK || gotToken != "" || !gotMalformed {
+		t.Fatalf("duplicate header: status=%d token=%q malformed=%v, want 200 / empty / true", code, gotToken, gotMalformed)
+	}
+
+	// 4. Empty present database context header marks malformed.
+	reqEmpty := signedEnvelopeRequest(t, http.MethodGet, "/api/v1/history", key)
+	reqEmpty.Header.Set(dbContextHeaderName, "   ")
+	gotToken, gotMalformed = "sentinel", false
+	if code := serve(h, reqEmpty); code != http.StatusOK || gotToken != "" || !gotMalformed {
+		t.Fatalf("empty present header: status=%d token=%q malformed=%v, want 200 / empty / true", code, gotToken, gotMalformed)
+	}
+
+	// 5. Oversized database context header marks malformed.
+	reqBig := signedEnvelopeRequest(t, http.MethodGet, "/api/v1/history", key)
+	reqBig.Header.Set(dbContextHeaderName, strings.Repeat("a", maxDBContextTokenBytes+1))
+	gotToken, gotMalformed = "sentinel", false
+	if code := serve(h, reqBig); code != http.StatusOK || gotToken != "" || !gotMalformed {
+		t.Fatalf("oversized header: status=%d token=%q malformed=%v, want 200 / empty / true", code, gotToken, gotMalformed)
+	}
+
+	// 6. Bearer-authenticated request does NOT propagate or inspect the database context header.
+	hBearer := Auth(AuthOptions{
+		Mode:                string(AuthModeBearer),
+		BearerTokenProvider: func() string { return bearerToken },
+	})(next)
+	reqBearer := httptest.NewRequest(http.MethodGet, "/api/v1/history", nil)
+	reqBearer.Header.Set("Authorization", "Bearer "+bearerToken)
+	reqBearer.Header.Set(dbContextHeaderName, dbToken)
+	gotToken, gotMalformed = "sentinel", true
+	if code := serve(hBearer, reqBearer); code != http.StatusOK || gotToken != "" || gotMalformed {
+		t.Fatalf("bearer request: status=%d token=%q malformed=%v, want 200 / empty / false", code, gotToken, gotMalformed)
 	}
 }

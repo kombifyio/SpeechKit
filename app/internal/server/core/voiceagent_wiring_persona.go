@@ -70,7 +70,7 @@ func (r *personaResolver) resolve(start vsserver.StartFrame, stepIndex int) (vss
 		StartSensitivity:                va.VADStartSensitivity,
 		EndSensitivity:                  va.VADEndSensitivity,
 		PrefixPaddingMs:                 intToInt32Clamp(va.VADPrefixPaddingMs),
-		SilenceDurationMs:               intToInt32Clamp(va.VADSilenceDurationMs),
+		SilenceDurationMs:               va.VADSilenceDurationMs,
 		ActivityHandling:                va.ActivityHandling,
 		TurnCoverage:                    va.TurnCoverage,
 		EnableAffectiveDialog:           va.EnableAffectiveDialog,
@@ -141,7 +141,7 @@ func (r *personaResolver) resolve(start vsserver.StartFrame, stepIndex int) (vss
 			frame.PrefixPaddingMs = resolved.PrefixPaddingMs
 		}
 		if resolved.SilenceDurationMs != 0 {
-			frame.SilenceDurationMs = resolved.SilenceDurationMs
+			frame.SilenceDurationMs = new(resolved.SilenceDurationMs)
 		}
 		if resolved.ActivityHandling != "" {
 			frame.ActivityHandling = resolved.ActivityHandling
@@ -183,7 +183,7 @@ func (r *personaResolver) resolve(start vsserver.StartFrame, stepIndex int) (vss
 			frame.PrefixPaddingMs = ad.PrefixPaddingMs
 		}
 		if ad.SilenceDurationMs != 0 {
-			frame.SilenceDurationMs = ad.SilenceDurationMs
+			frame.SilenceDurationMs = new(ad.SilenceDurationMs)
 		}
 		if ad.ActivityHandling != "" {
 			frame.ActivityHandling = ad.ActivityHandling

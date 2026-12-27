@@ -32,16 +32,19 @@ func (s *sqlStore) SaveWakewordActivation(ctx context.Context, a WakewordActivat
 	if a.MetadataJSON == "" {
 		a.MetadataJSON = "{}"
 	}
-	if _, err := s.db.ExecContext(ctx, s.dialect.rebind(
-		`INSERT INTO wakeword_activations (
-			id, owner_user_id, owner_org_id, phrase_id, phrase, backend,
-			score, captured_at, uploaded_at, label, audio_path, audio_bytes,
-			sample_rate, pre_roll_ms, post_roll_ms, metadata_json
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?`+s.dialect.jsonbInsert()+`)`),
-		a.ID, a.OwnerUserID, a.OwnerOrgID, a.PhraseID, a.Phrase, a.Backend,
-		a.Score, a.CapturedAt, a.UploadedAt, a.Label, a.AudioPath, a.AudioBytes,
-		a.SampleRate, a.PreRollMs, a.PostRollMs, a.MetadataJSON,
-	); err != nil {
+	if err := s.withQuery(ctx, false, func(q sqlExecutor) error {
+		_, err := q.ExecContext(ctx, s.dialect.rebind(
+			`INSERT INTO wakeword_activations (
+				id, owner_user_id, owner_org_id, phrase_id, phrase, backend,
+				score, captured_at, uploaded_at, label, audio_path, audio_bytes,
+				sample_rate, pre_roll_ms, post_roll_ms, metadata_json
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?`+s.dialect.jsonbInsert()+`)`),
+			a.ID, a.OwnerUserID, a.OwnerOrgID, a.PhraseID, a.Phrase, a.Backend,
+			a.Score, a.CapturedAt, a.UploadedAt, a.Label, a.AudioPath, a.AudioBytes,
+			a.SampleRate, a.PreRollMs, a.PostRollMs, a.MetadataJSON,
+		)
+		return err
+	}); err != nil {
 		return nil, fmt.Errorf("store: insert wakeword_activation: %w", err)
 	}
 	return &a, nil
@@ -54,13 +57,19 @@ func (s *sqlStore) wakewordSelectColumns() string {
 }
 
 func (s *sqlStore) GetWakewordActivation(ctx context.Context, id, ownerUserID, ownerOrgID string) (*WakewordActivation, error) {
-	row := s.db.QueryRowContext(ctx, s.dialect.rebind(
-		`SELECT `+s.wakewordSelectColumns()+`
-		 FROM wakeword_activations
-		 WHERE id = ? AND owner_user_id = ? AND owner_org_id = ?`),
-		id, ownerUserID, ownerOrgID,
-	)
-	return scanWakewordActivation(row)
+	var out *WakewordActivation
+	err := s.withQuery(ctx, true, func(q sqlExecutor) error {
+		row := q.QueryRowContext(ctx, s.dialect.rebind(
+			`SELECT `+s.wakewordSelectColumns()+`
+			 FROM wakeword_activations
+			 WHERE id = ? AND owner_user_id = ? AND owner_org_id = ?`),
+			id, ownerUserID, ownerOrgID,
+		)
+		var innerErr error
+		out, innerErr = scanWakewordActivation(row)
+		return innerErr
+	})
+	return out, err
 }
 
 func (s *sqlStore) ListWakewordActivations(ctx context.Context, ownerUserID, ownerOrgID string, opts ListOpts) ([]WakewordActivation, error) {
@@ -68,41 +77,48 @@ func (s *sqlStore) ListWakewordActivations(ctx context.Context, ownerUserID, own
 	if limit <= 0 || limit > 500 {
 		limit = 50
 	}
-	rows, err := s.db.QueryContext(ctx, s.dialect.rebind(
-		`SELECT `+s.wakewordSelectColumns()+`
-		 FROM wakeword_activations
-		 WHERE owner_user_id = ? AND owner_org_id = ?
-		 ORDER BY captured_at DESC, id DESC
-		 LIMIT ?`),
-		ownerUserID, ownerOrgID, limit,
-	)
-	if err != nil {
-		return nil, fmt.Errorf("store: list wakeword_activations: %w", err)
-	}
-	defer rows.Close() //nolint:errcheck // close error on read-only iterator is not actionable
-	return scanWakewordActivationsRows(rows)
+	var out []WakewordActivation
+	err := s.withQuery(ctx, true, func(q sqlExecutor) error {
+		rows, err := q.QueryContext(ctx, s.dialect.rebind(
+			`SELECT `+s.wakewordSelectColumns()+`
+			 FROM wakeword_activations
+			 WHERE owner_user_id = ? AND owner_org_id = ?
+			 ORDER BY captured_at DESC, id DESC
+			 LIMIT ?`),
+			ownerUserID, ownerOrgID, limit,
+		)
+		if err != nil {
+			return fmt.Errorf("store: list wakeword_activations: %w", err)
+		}
+		defer rows.Close() //nolint:errcheck // close error on read-only iterator is not actionable
+		out, err = scanWakewordActivationsRows(rows)
+		return err
+	})
+	return out, err
 }
 
 func (s *sqlStore) UpdateWakewordActivationLabel(ctx context.Context, id, ownerUserID, ownerOrgID, label string) error {
 	if !ValidWakewordLabel(label) {
 		return fmt.Errorf("store: invalid wakeword label %q", label)
 	}
-	res, err := s.db.ExecContext(ctx, s.dialect.rebind(
-		`UPDATE wakeword_activations SET label = ?
-		 WHERE id = ? AND owner_user_id = ? AND owner_org_id = ?`),
-		label, id, ownerUserID, ownerOrgID,
-	)
-	if err != nil {
-		return fmt.Errorf("store: update wakeword_activation label: %w", err)
-	}
-	n, err := res.RowsAffected()
-	if err != nil {
-		return err
-	}
-	if n == 0 {
-		return sql.ErrNoRows
-	}
-	return nil
+	return s.withQuery(ctx, false, func(q sqlExecutor) error {
+		res, err := q.ExecContext(ctx, s.dialect.rebind(
+			`UPDATE wakeword_activations SET label = ?
+			 WHERE id = ? AND owner_user_id = ? AND owner_org_id = ?`),
+			label, id, ownerUserID, ownerOrgID,
+		)
+		if err != nil {
+			return fmt.Errorf("store: update wakeword_activation label: %w", err)
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if n == 0 {
+			return sql.ErrNoRows
+		}
+		return nil
+	})
 }
 
 // DeleteWakewordActivation removes the row and returns its audio_path via a
@@ -110,12 +126,14 @@ func (s *sqlStore) UpdateWakewordActivationLabel(ctx context.Context, id, ownerU
 // (modernc.org/sqlite), so both backends share one statement.
 func (s *sqlStore) DeleteWakewordActivation(ctx context.Context, id, ownerUserID, ownerOrgID string) (string, error) {
 	var audioPath string
-	err := s.db.QueryRowContext(ctx, s.dialect.rebind(
-		`DELETE FROM wakeword_activations
-		 WHERE id = ? AND owner_user_id = ? AND owner_org_id = ?
-		 RETURNING audio_path`),
-		id, ownerUserID, ownerOrgID,
-	).Scan(&audioPath)
+	err := s.withQuery(ctx, false, func(q sqlExecutor) error {
+		return q.QueryRowContext(ctx, s.dialect.rebind(
+			`DELETE FROM wakeword_activations
+			 WHERE id = ? AND owner_user_id = ? AND owner_org_id = ?
+			 RETURNING audio_path`),
+			id, ownerUserID, ownerOrgID,
+		).Scan(&audioPath)
+	})
 	if err != nil {
 		return "", err
 	}
@@ -124,22 +142,23 @@ func (s *sqlStore) DeleteWakewordActivation(ctx context.Context, id, ownerUserID
 
 func (s *sqlStore) CountWakewordActivationsForUser(ctx context.Context, ownerUserID, ownerOrgID string) (int64, error) {
 	var n int64
-	err := s.db.QueryRowContext(ctx, s.dialect.rebind(
-		`SELECT COUNT(*) FROM wakeword_activations WHERE owner_user_id = ? AND owner_org_id = ?`),
-		ownerUserID, ownerOrgID,
-	).Scan(&n)
-	if err != nil {
-		return 0, err
-	}
-	return n, nil
+	err := s.withQuery(ctx, true, func(q sqlExecutor) error {
+		return q.QueryRowContext(ctx, s.dialect.rebind(
+			`SELECT COUNT(*) FROM wakeword_activations WHERE owner_user_id = ? AND owner_org_id = ?`),
+			ownerUserID, ownerOrgID,
+		).Scan(&n)
+	})
+	return n, err
 }
 
 func (s *sqlStore) SumWakewordActivationBytesForUser(ctx context.Context, ownerUserID, ownerOrgID string) (int64, error) {
 	var n sql.NullInt64
-	err := s.db.QueryRowContext(ctx, s.dialect.rebind(
-		`SELECT SUM(audio_bytes) FROM wakeword_activations WHERE owner_user_id = ? AND owner_org_id = ?`),
-		ownerUserID, ownerOrgID,
-	).Scan(&n)
+	err := s.withQuery(ctx, true, func(q sqlExecutor) error {
+		return q.QueryRowContext(ctx, s.dialect.rebind(
+			`SELECT SUM(audio_bytes) FROM wakeword_activations WHERE owner_user_id = ? AND owner_org_id = ?`),
+			ownerUserID, ownerOrgID,
+		).Scan(&n)
+	})
 	if err != nil {
 		return 0, err
 	}
@@ -212,6 +231,11 @@ func (s *sqlStore) ClearWakewordFileRecord(ctx context.Context, ownerUserID, aud
 	if ownerUserID == "" || audioPath == "" {
 		return nil
 	}
-	_, err := s.db.ExecContext(ctx, s.dialect.rebind(`DELETE FROM subject_erasure_pending_files WHERE kind = 'wakeword' AND subject_ref = ? AND path = ?`), SubjectReference(ownerUserID), FileHandle(audioPath))
-	return err
+	if s.subjectFilesUnavailable {
+		return ErrSubjectFilesUnavailable
+	}
+	return s.withQuery(ctx, false, func(q sqlExecutor) error {
+		_, err := q.ExecContext(ctx, s.dialect.rebind(`DELETE FROM subject_erasure_pending_files WHERE kind = 'wakeword' AND subject_ref = ? AND path = ?`), SubjectReference(ownerUserID), FileHandle(audioPath))
+		return err
+	})
 }

@@ -62,6 +62,7 @@ func NewSelfHostedOpenAI(opts SelfHostedOpenAIOpts) (*SelfHostedOpenAI, error) {
 		Model:  firstNonEmptyTTS(opts.Model, selfHostedOpenAIDefaultModel),
 		Voice:  firstNonEmptyTTS(opts.Voice, selfHostedOpenAIDefaultVoice),
 	})
+	inner.skipLanguageCheck = true
 	inner.BaseURL = base
 	inner.Validation = validation
 	return &SelfHostedOpenAI{inner: inner}, nil
